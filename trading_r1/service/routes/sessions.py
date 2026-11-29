@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
+import time
 import uuid
 from typing import Any
 
@@ -70,7 +72,11 @@ async def compact(req: CompactRequest) -> Any:
 def new_session() -> dict[str, str]:
     """Choose the chat's privacy policy before its first turn can be enrolled for sync."""
     prefix = ISTFIN_SESSION_PREFIX if state.istfin_configured() else ""
-    return {"id": f"{prefix}{uuid.uuid4()}"}
+    # RFC 9562 UUIDv7: Unix milliseconds, version, random bits, variant, random bits.
+    timestamp_ms = time.time_ns() // 1_000_000
+    high = (timestamp_ms << 16) | (7 << 12) | secrets.randbits(12)
+    low = (2 << 62) | secrets.randbits(62)
+    return {"id": f"{prefix}{uuid.UUID(int=(high << 64) | low)}"}
 
 
 def _pdf_state(session_id: str | None) -> dict[str, bool]:

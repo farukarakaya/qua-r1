@@ -55,6 +55,7 @@ import {
 import { InputHistory } from "./lib/input-history"
 import { contextMeter, mergeUsage } from "./lib/context"
 import { day, tokensK } from "./lib/format"
+import { copiedText, copyText, systemWays } from "./lib/clipboard"
 import { loader } from "./lib/load"
 import { type SyncStatus, syncGlyph, syncLines } from "./lib/sync"
 import { DEFAULT_PREFS, SETTING_ROWS, nextValue, prefsFrom } from "./lib/settings"
@@ -164,9 +165,6 @@ function AppInner() {
     setTurns((ts) => (ts.length ? [...ts.slice(0, -1), fn(ts[ts.length - 1])] : ts))
 
   onMount(() => void bootstrap())
-  onMount(() => {
-    if (launchEnv.TR1_LAUNCH_NOTICE) notify(launchEnv.TR1_LAUNCH_NOTICE)
-  })
   // A backbone that did not answer its readiness probe (the endpoint was still starting, a
   // blip) is probed again until it does, so the header does not stay offline for good.
   onMount(() => {
@@ -351,16 +349,21 @@ function AppInner() {
 
   // ----- palette commands ------------------------------------------------- //
 
-  // OSC 52 sends a clipboard request to the terminal, including over SSH.
-  function copyText(text: string, label: string) {
+  function copyToClipboard(text: string, subject: "Answer" | "Selection") {
     if (!text) return
-    const b64 = Buffer.from(text, "utf8").toString("base64")
-    process.stdout.write(`\x1b]52;c;${b64}\x07`)
-    notify(`${label} copied to the clipboard`)
+    notify(
+      copiedText(
+        copyText(
+          text,
+          systemWays((t) => renderer.copyToClipboardOSC52(t)),
+        ),
+        subject,
+      ),
+    )
   }
 
   function copyAnswer() {
-    copyText(lastAnswer(), "Answer")
+    copyToClipboard(lastAnswer(), "Answer")
   }
 
   // /export: the report as a page (html), as markdown, and the full trajectory (json), to cwd.
@@ -782,7 +785,7 @@ function AppInner() {
               <Transcript
                 turns={turns()}
                 scrollRef={(r) => (scroller = r)}
-                onCopy={(text) => copyText(text, "Selection")}
+                onCopy={(text) => copyToClipboard(text, "Selection")}
                 showReasoning={prefs().show_reasoning}
                 toolDetails={prefs().tool_details}
               />

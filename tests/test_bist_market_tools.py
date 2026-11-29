@@ -251,7 +251,15 @@ class BistMarketTests(unittest.IsolatedAsyncioTestCase):
         api.post = AsyncMock(return_value={"quotes": {key: {"price": 100}}})
         api.get = AsyncMock(
             side_effect=[
-                {"data": [{"title": "Tauric article", "id": 42}]},
+                {
+                    "data": [
+                        {
+                            "title": "Tauric article",
+                            "id": 42,
+                            "annotations": {"summary": "A legacy summary."},
+                        }
+                    ]
+                },
                 {"data": [{"key": key, "name": "Tauric listing"}]},
             ]
         )
@@ -271,4 +279,6 @@ class BistMarketTests(unittest.IsolatedAsyncioTestCase):
         api.get.assert_awaited_with("/instruments", q="THYAO", limit=8)
         self.assertEqual(q.output.quotes["THYAO"].price, 100)
         self.assertEqual(n.output.items[0].title, "Tauric article")
+        self.assertEqual(n.output.items[0].id, 42)
+        self.assertEqual(n.output.items[0].summary, "A legacy summary.")
         self.assertEqual(s.output.matches[0].symbol, "THYAO")

@@ -217,11 +217,12 @@ async def _handler(req: MarketQuotesRequest) -> Result:
         raise ToolError("no symbol could be quoted: " + "; ".join(left_out.values()))
 
     body, tauric_error = {}, None
+    tauric_api = None
     if keys := [key for key in asked if key not in tickers and key not in fx_bases]:
         try:
             async with Tauric() as api:
                 body = await api.post("/quotes", {"instruments": keys})
-            notes += api.limits
+            tauric_api = api
         except ToolError as err:
             if not tickers and not fx_bases:
                 raise
@@ -273,6 +274,8 @@ async def _handler(req: MarketQuotesRequest) -> Result:
             left_out.update({symbol: why or "no price right now" for symbol in spellings})
     if not quotes:
         raise ToolError("no quotes available: " + "; ".join(left_out.values()))
+    if tauric_api is not None:
+        notes += tauric_api.limits
     return Result(
         MarketQuotesOutput(quotes=quotes, left_out=left_out, notes=notes),
         Provenance(

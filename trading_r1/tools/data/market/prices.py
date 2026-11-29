@@ -36,7 +36,7 @@ _DESCRIPTION = (
     "splits and dividends (`period_return.total`); other series use the quoted price. "
     "`period` counts back from today; `end` "
     "reads a past window (period '1mo' with end 2020-03-31 is March 2020) and `start` opens one "
-    "on a date, and every figure then describes that window. Intraday 15m and 60m bars are for "
+    "on a date, and every figure then describes that window. Intraday 15m and 1h bars are for "
     "Tauric-listed securities only. Tauric history: ten years for listed securities; "
     "indices, futures and FX "
     "from 2021-09-27 (a future's returns across a roll include the roll; FX has no daily close, "

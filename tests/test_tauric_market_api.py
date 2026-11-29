@@ -147,6 +147,58 @@ class TauricMarketApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bars.rows[0]["date"], "2025-11-18")
         self.assertEqual(bars.rows[-1]["date"], "2026-11-18")
 
+    async def test_hourly_history_pages_with_upstream_interval_for_legacy_requests(self) -> None:
+        api = AsyncMock()
+        api.__aenter__.return_value = api
+        api.limits = []
+        cursor = "2026-11-18T14:30:00Z"
+        api.get.side_effect = [
+            {
+                "data": [
+                    {
+                        "date": "2026-11-18",
+                        "start": "2026-11-18T15:30:00Z",
+                        "open": 100,
+                        "close": 101,
+                    },
+                ],
+                "coverage": {"continue_end": cursor},
+            },
+            {
+                "data": [
+                    {
+                        "date": "2026-11-17",
+                        "start": "2026-11-17T20:30:00Z",
+                        "open": 99,
+                        "close": 100,
+                    },
+                    {
+                        "date": "2026-11-18",
+                        "start": "2026-11-18T14:30:00Z",
+                        "open": 100,
+                        "close": 100,
+                    },
+                ],
+            },
+        ]
+        with patch.object(pricing, "Tauric", return_value=api):
+            bars = await pricing.fetch_bars("AAPL", period="1d", interval="60m")
+
+        self.assertEqual(
+            [row["date"] for row in bars.rows],
+            [
+                "2026-11-18T14:30+00:00",
+                "2026-11-18T15:30+00:00",
+            ],
+        )
+        self.assertEqual(
+            [entry.kwargs for entry in api.get.await_args_list],
+            [
+                {"interval": "1h", "limit": 100, "end": None},
+                {"interval": "1h", "limit": 100, "end": cursor},
+            ],
+        )
+
     def test_stated_limits_tolerates_field_states_without_state_key(self) -> None:
         body = {
             "instrument": {"key": "fx:EURUSD"},

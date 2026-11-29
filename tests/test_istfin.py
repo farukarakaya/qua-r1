@@ -3,6 +3,7 @@
 import os
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from unittest.mock import patch
 
@@ -29,9 +30,11 @@ class IstfinTests(unittest.IsolatedAsyncioTestCase):
     def test_new_chat_policy_uses_backend_key_only_at_creation(self):
         private = new_session()["id"]
         self.assertFalse(is_synced_kind(private))
+        self.assertEqual(uuid.UUID(private.removeprefix("istfin-")).version, 7)
         del os.environ["ISTFIN_API_KEY"]
         ordinary = new_session()["id"]
         self.assertTrue(is_synced_kind(ordinary))
+        self.assertEqual(uuid.UUID(ordinary).version, 7)
         set_value("ISTFIN_API_KEY", "stored-fixture")
         self.assertTrue(new_session()["id"].startswith("istfin-"))
         self.assertTrue(is_synced_kind(ordinary))
