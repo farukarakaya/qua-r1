@@ -22,6 +22,7 @@ from trading_r1.providers import ModelProfile, get_profile
 from trading_r1.providers.discovery import with_context_window
 from trading_r1.providers.health import ensure_local_ready
 from trading_r1.runtime.agent import Agent
+from trading_r1.runtime.elicitation import WaitForAnswers
 from trading_r1.runtime.evidence import EvidenceStore
 from trading_r1.runtime.memory import MemoryStore
 from trading_r1.runtime.modes import get_mode, resolve_mode
@@ -89,6 +90,7 @@ async def run_research(
     on_event: Callable[[str, dict[str, Any]], None] | None = None,
     stream_tokens: bool = False,
     elicit_timeout_s: float = 0.0,
+    wait_for_answers: WaitForAnswers | None = None,
     memory: MemoryStore | None = None,
     evidence: EvidenceStore | None = None,
     policy: RunPolicy = RunPolicy.INTERACTIVE,
@@ -158,9 +160,8 @@ async def run_research(
         # report against the sources it read and grounds any claim it can't support.
         grounding_review=config.grounding.enabled,
         mode=mode_spec,
-        # >0 only for an interactive (streaming) client that can answer an `ask_user`; a
-        # headless run leaves it 0 so clarifications auto-resolve to the recommended option.
         elicit_timeout_s=elicit_timeout_s,
+        wait_for_answers=wait_for_answers,
         memory=memory,
         evidence=evidence,
         policy=policy,

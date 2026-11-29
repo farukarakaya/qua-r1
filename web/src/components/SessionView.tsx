@@ -4,12 +4,14 @@
 import { For, Show, createEffect, createMemo, on } from "solid-js";
 import type {
   AttachmentRef,
+  ClarificationAnswer,
   PlanItemData,
   ReportPayload,
   RunRecord,
   SessionMeta,
   Workspace,
 } from "../lib/types.ts";
+import { ClarificationForm } from "./ClarificationForm.tsx";
 import { MarkdownView } from "./MarkdownView.tsx";
 
 const ATTACHMENT_ACCEPT =
@@ -330,6 +332,7 @@ export function SessionView(props: {
   actionBusyRunId: string | null;
   errorMsg: string | null;
   onFollowUp: () => void;
+  onAnswer: (runId: string, requestId: string, answers: ClarificationAnswer[]) => Promise<void>;
   onCancel: (runId: string) => void;
   onRetry: (runId: string) => void;
   onDownloadMarkdown: (runId: string) => void;
@@ -339,6 +342,7 @@ export function SessionView(props: {
   const hasActiveRun = createMemo(() =>
     props.runs.some((r) => r.status === "queued" || r.status === "running"),
   );
+  const pendingQuestion = () => props.runs.at(-1)?.pending_clarification?.request_id;
   const canDeleteSession = createMemo(
     () =>
       (props.workspace.role === "owner" || props.session.created_by === props.currentUserId) &&
@@ -347,10 +351,14 @@ export function SessionView(props: {
 
   createEffect(
     on(
-      () => ({ session: props.session.id, run: props.runs.at(-1)?.id }),
+      () => ({ session: props.session.id, run: props.runs.at(-1)?.id, question: pendingQuestion() }),
       (next, previous) => {
-        if (!chatHistory || !previous) return;
-        if (next.session !== previous.session) {
+        if (!chatHistory) return;
+        if (next.question && next.question !== previous?.question) {
+          chatHistory.scrollTop = chatHistory.scrollHeight;
+        } else if (!previous) {
+          return;
+        } else if (next.session !== previous.session) {
           chatHistory.scrollTop = 0;
         } else if (previous.run && next.run !== previous.run) {
           chatHistory.scrollTop = chatHistory.scrollHeight;
@@ -369,7 +377,7 @@ export function SessionView(props: {
         <div class="qua-heading-actions">
           <Show when={hasActiveRun()}>
             <span class="qua-status" role="status">
-              Live run in progress
+              {pendingQuestion() ? "Waiting for your answer" : "Live run in progress"}
             </span>
           </Show>
           <Show when={canDeleteSession()}>
@@ -444,6 +452,17 @@ export function SessionView(props: {
                     <p class="qua-muted" role="status">
                       Phase: {livePhase().replace(/_/g, " ")}
                     </p>
+                    <Show when={run.pending_clarification} keyed>
+                      {(request) => (
+                        <ClarificationForm
+                          request={request}
+                          onAnswer={(answers) => props.onAnswer(run.id, request.request_id, answers)}
+                        />
+                      )}
+                    </Show>
+                    <Show when={run.waiting_for_answer && !run.pending_clarification}>
+                      <p class="qua-muted" role="status">Waiting for the run submitter to answer.</p>
+                    </Show>
                     <Show when={planItems().length > 0}>
                       <ol class="qua-steps">
                         <For each={planItems()}>

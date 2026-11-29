@@ -21,6 +21,7 @@ from trading_r1.providers.usage import metered
 from trading_r1.report import snapshot_from_turn
 from trading_r1.research import run_research
 from trading_r1.runtime.checkpoint import DecisionCheckpoint
+from trading_r1.runtime.elicitation import WaitForAnswers
 from trading_r1.runtime.evidence import EvidenceStore
 from trading_r1.runtime.run_state import RunPolicy
 from trading_r1.runtime.session import recorder
@@ -39,6 +40,7 @@ from trading_r1.tools.web.references import validate_and_append_references
 from trading_r1.tools.web.visit_fetch import pin_public_fetches
 
 EventEmit = Callable[[str, dict[str, Any]], None]
+ASK_USER_TIMEOUT_S = 60.0
 _LOG = logging.getLogger(__name__)
 
 
@@ -81,6 +83,7 @@ class EngineRunRequest:
     on_evidence: Callable[[dict[str, Any]], None] | None = None
     per_run_token_limit: int | None = None
     requested_by: str | None = None
+    wait_for_answers: WaitForAnswers | None = None
 
 
 @dataclass
@@ -439,6 +442,7 @@ class HostedResearchEngine:
                 use_wiki = self._wiki_service_factory is not None or (
                     self._worker_db is not None and req.requested_by is not None
                 )
+                interactive = req.wait_for_answers is not None
                 traj = await run_research(
                     req.question,
                     profile=profile,
@@ -449,10 +453,11 @@ class HostedResearchEngine:
                     config=runtime_cfg,
                     on_event=on_event,
                     stream_tokens=False,
-                    elicit_timeout_s=0.0,
+                    elicit_timeout_s=ASK_USER_TIMEOUT_S if interactive else 0.0,
+                    wait_for_answers=req.wait_for_answers,
                     memory=None,
                     evidence=evidence_store,
-                    policy=RunPolicy.UNATTENDED,
+                    policy=RunPolicy.HOSTED if interactive else RunPolicy.UNATTENDED,
                     sources=seed_sources,
                     use_istfin=req.enable_istfin,
                     use_wiki=use_wiki,

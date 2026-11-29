@@ -20,6 +20,7 @@ from trading_r1.contract import events
 from trading_r1.providers import ModelProfile, provider_for
 from trading_r1.providers.base import tool_arguments
 from trading_r1.providers.usage import Usage, metered
+from trading_r1.runtime.elicitation import WaitForAnswers
 from trading_r1.runtime.evidence import EvidenceStore
 from trading_r1.runtime.loop import Run
 from trading_r1.runtime.memory import MemoryStore
@@ -95,6 +96,7 @@ class Agent:
         grounding_review: bool = False,
         mode: ModeSpec | None = None,
         elicit_timeout_s: float = 0.0,
+        wait_for_answers: WaitForAnswers | None = None,
         memory: MemoryStore | None = None,
         evidence: EvidenceStore | None = None,
         policy: RunPolicy = RunPolicy.INTERACTIVE,
@@ -126,6 +128,7 @@ class Agent:
         # recommended option. >0 only for an interactive run (a streaming client that can
         # reply); 0 (default) = non-interactive: questions resolve to defaults immediately.
         self._elicit_timeout_s = elicit_timeout_s
+        self._wait_for_answers = wait_for_answers
         # The user's notes, on a session turn (None elsewhere, so other runs stay reproducible).
         self._memory = memory
         self._policy = policy
@@ -154,6 +157,17 @@ class Agent:
             bound.run = session_state.run
         # tools an earlier turn loaded stay callable
         session_state.load(loaded_earlier(history, self.skill_registry), self.registry)
+        limits = self.config.limits
+        loop = asyncio.get_running_loop()
+        wrap_up_at = loop.time() + wrap_up_offset(limits)
+        wait_for_answers = self._wait_for_answers
+
+        async def ask_questions(questions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            remaining = min(self._elicit_timeout_s, wrap_up_at - loop.time())
+            if wait_for_answers is None or remaining <= 0:
+                return []
+            return await wait_for_answers(questions, remaining)
+
         context = RunContext(
             session_state,
             SkillSessionState(),
@@ -161,6 +175,7 @@ class Agent:
             elicit_timeout_s=self._elicit_timeout_s,
             memory=self._memory,
             policy=self._policy,
+            ask_questions=ask_questions if wait_for_answers is not None else None,
         )
         registry = self._bind(self.registry, context) if self._bind else self.registry
         system_prompt = build_system_prompt(
@@ -175,7 +190,6 @@ class Agent:
             policy=self._policy,
             delivery=self._delivery,
         )
-        limits = self.config.limits
         att_list = list(attachments) if attachments else []
         prompt_text = f"{question}\n\n{reference_data}" if reference_data else question
         user_content: Any = (
@@ -187,7 +201,7 @@ class Agent:
         }
         state = RunState(
             messages=[{"role": "system", "content": system_prompt}, *(history or []), user_message],
-            wrap_up_at=asyncio.get_running_loop().time() + wrap_up_offset(limits),
+            wrap_up_at=wrap_up_at,
             evidence_from=len(self.evidence),
             turn_from=1 + len(history or []),
         )

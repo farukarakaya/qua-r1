@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from functools import partial
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import sqlalchemy as sa
 from dbos import DBOS, DBOSClient, DBOSConfig, EnqueueOptions, WorkflowHandle
@@ -44,7 +44,7 @@ from trading_r1.saas.engine import (
     StubResearchEngine,
     _total_tokens,
 )
-from trading_r1.saas.events import PROVIDER_FAILURE_MESSAGE, sanitize_event
+from trading_r1.saas.events import PROVIDER_FAILURE_MESSAGE, sanitize_event, sanitize_questions
 from trading_r1.saas.models import (
     evidence_records,
     reports,
@@ -158,6 +158,78 @@ async def _append_events(
         )
     await conn.execute(pg.insert(run_events).values(rows))
     return seq
+
+
+async def _wait_for_answers(
+    db: AsyncEngine,
+    workspace_id: UUID,
+    run_id: UUID,
+    poll_s: float,
+    questions: list[dict[str, Any]],
+    timeout_s: float,
+) -> list[dict[str, Any]]:
+    scope = (runs.c.workspace_id == workspace_id, runs.c.id == run_id)
+    select = (
+        sa.select(runs.c.status, runs.c.cancel_requested_at, runs.c.clarification)
+        .where(*scope)
+        .with_for_update()
+    )
+    update = sa.update(runs).where(*scope)
+    request_id = uuid4().hex
+    expires_at = utc_now() + timedelta(seconds=timeout_s)
+    clarification = {
+        "request_id": request_id,
+        "expires_at": expires_at.isoformat(),
+        "questions": sanitize_questions(questions),
+    }
+    async with workspace_tx(db, workspace_id) as conn:
+        row = (await conn.execute(select)).one_or_none()
+        if row is None or row.status != "running" or row.cancel_requested_at is not None:
+            raise asyncio.CancelledError
+        await conn.execute(update.values(clarification=clarification))
+        await _append_events(
+            conn, workspace_id=workspace_id, run_id=run_id, items=[("clarification_changed", {})]
+        )
+
+    try:
+        while True:
+            delay = max(0.0, (expires_at - utc_now()).total_seconds())
+            await asyncio.sleep(min(poll_s, delay))
+            async with workspace_tx(db, workspace_id) as conn:
+                row = (await conn.execute(select)).one_or_none()
+                if row is None or row.status != "running" or row.cancel_requested_at is not None:
+                    raise asyncio.CancelledError
+                current = row.clarification
+                if not isinstance(current, dict) or current.get("request_id") != request_id:
+                    return []
+                answers = current.get("answers")
+                if answers is not None or utc_now() >= expires_at:
+                    await conn.execute(update.values(clarification=None))
+                    await _append_events(
+                        conn,
+                        workspace_id=workspace_id,
+                        run_id=run_id,
+                        items=[("clarification_changed", {})],
+                    )
+                    return answers or []
+    except Exception as exc:
+        _LOG.warning("Clarification polling failed for run %s (%s).", run_id, type(exc).__name__)
+        with contextlib.suppress(Exception):
+            async with workspace_tx(db, workspace_id) as conn:
+                row = (await conn.execute(select)).one_or_none()
+                if (
+                    row is not None
+                    and isinstance(row.clarification, dict)
+                    and row.clarification.get("request_id") == request_id
+                ):
+                    await conn.execute(update.values(clarification=None))
+                    await _append_events(
+                        conn,
+                        workspace_id=workspace_id,
+                        run_id=run_id,
+                        items=[("clarification_changed", {})],
+                    )
+        return []
 
 
 async def _persist_live_items(
@@ -361,7 +433,13 @@ async def _finish_unfinished_run(
     await conn.execute(
         sa.update(runs)
         .where(runs.c.workspace_id == workspace_id, runs.c.id == run_id)
-        .values(status=status, error_code=code, error_message=message, finished_at=utc_now())
+        .values(
+            status=status,
+            error_code=code,
+            error_message=message,
+            clarification=None,
+            finished_at=utc_now(),
+        )
     )
     items = [] if cancelled else [("error", {"code": code, "message": message})]
     items.append(("done", {"status": status, "report_available": False, "error_code": code}))
@@ -820,6 +898,7 @@ async def _finalize_run(
                 .values(
                     status="completed",
                     continuation_messages=outcome.continuation_messages,
+                    clarification=None,
                     error_code=None,
                     error_message=None,
                     finished_at=now,
@@ -833,6 +912,7 @@ async def _finalize_run(
                     status=final_status,
                     error_code=error_code,
                     error_message=error_message,
+                    clarification=None,
                     finished_at=now,
                 )
             )
@@ -904,7 +984,11 @@ async def execute_run_async(runtime: WorkerRuntime, workspace_id: str, run_id: s
                 except asyncio.QueueEmpty:
                     return out
 
-        req = dataclasses.replace(claimed, on_evidence=on_evidence)
+        req = dataclasses.replace(
+            claimed,
+            on_evidence=on_evidence,
+            wait_for_answers=partial(_wait_for_answers, db, wid, rid, runtime.config.cancel_poll_s),
+        )
         if (
             runtime.engine_factory is build_research_engine
             and runtime.config.engine_mode == "research"

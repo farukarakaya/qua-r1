@@ -202,6 +202,7 @@ runs = sa.Table(
     sa.Column("usage_status", sa.Text, nullable=False, server_default=sa.text("'pending'")),
     sa.Column("token_usage", pg.JSONB, nullable=True),
     sa.Column("continuation_messages", pg.JSONB, nullable=True),
+    sa.Column("clarification", pg.JSONB(none_as_null=True), nullable=True),
     sa.Column("error_code", sa.Text, nullable=True),
     sa.Column("error_message", sa.Text, nullable=True),
     sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),

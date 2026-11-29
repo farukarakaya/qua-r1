@@ -3,7 +3,32 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ApiError, parseErrorResponse, parseSseFrames, streamRunEvents } from "./api.ts";
+import { ApiError, answerRun, parseErrorResponse, parseSseFrames, setCsrfToken, streamRunEvents } from "./api.ts";
+
+test("answerRun sends a scoped reply with CSRF and preserves stale-question errors", async () => {
+  const original = globalThis.fetch;
+  setCsrfToken("right-token");
+  const answers = [{ id: "0", answer: "In real terms" }];
+  globalThis.fetch = async (input, init) => {
+    assert.equal(input, "/api/v1/workspaces/workspace/runs/run/answer");
+    assert.equal(init?.method, "POST");
+    assert.equal(new Headers(init?.headers).get("X-CSRF-Token"), "right-token");
+    assert.deepEqual(JSON.parse(String(init?.body)), { request_id: "question", answers });
+    return Response.json(
+      { detail: { code: "clarification_closed", message: "This question is no longer open." } },
+      { status: 409 },
+    );
+  };
+  try {
+    await assert.rejects(answerRun("workspace", "run", "question", answers), {
+      status: 409,
+      code: "clarification_closed",
+    });
+  } finally {
+    globalThis.fetch = original;
+    setCsrfToken("");
+  }
+});
 
 test("parseSseFrames parses multi-chunk frames and skips keepalive comments", () => {
   const first = parseSseFrames(': ping\n\nid: 1\nevent: phase\ndata: {"label":"gathering_sources"}\n\nid: 2\nev');

@@ -363,6 +363,35 @@ textarea {
   text-transform: capitalize;
 }
 
+.qua-clarification {
+  display: grid;
+  justify-items: start;
+  gap: 0.75rem;
+  margin: 0.75rem 0;
+}
+
+.qua-clarification fieldset {
+  min-width: 0;
+  margin: 0;
+  border: 1px solid var(--qua-border);
+}
+
+.qua-clarification legend {
+  overflow-wrap: anywhere;
+}
+
+.qua-clarification label {
+  display: flex;
+  align-items: baseline;
+  gap: 0.4rem;
+  margin: 0.35rem 0;
+  overflow-wrap: anywhere;
+}
+
+.qua-clarification small {
+  display: block;
+}
+
 .qua-status[data-tone="warning"] {
   background: var(--qua-warning-soft);
   color: var(--qua-warning);

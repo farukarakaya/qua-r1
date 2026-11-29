@@ -9,6 +9,7 @@ import { SettingsView } from "./components/SettingsView.tsx";
 import { SourcesRail } from "./components/SourcesRail.tsx";
 import {
   ApiError,
+  answerRun,
   cancelRun,
   createRun,
   createSession,
@@ -18,6 +19,7 @@ import {
   getAuthConfig,
   getMe,
   getReport,
+  getRun,
   getRunSources,
   getSession,
   listSessions,
@@ -33,6 +35,7 @@ import type {
   AttachmentRef,
   AuthConfig,
   AuthResponse,
+  ClarificationAnswer,
   ConnectionState,
   HostedEventFrame,
   PlanItemData,
@@ -86,6 +89,7 @@ export function App() {
   let workspaceLoadGen = 0;
   let sessionLoadGen = 0;
   let sourcesLoadGen = 0;
+  let clarificationLoadGen = 0;
   let loadedSessionsWid: string | null = null;
   let pendingSubmission: { input: string; key: string } | undefined;
   let pendingFollowUp: { input: string; key: string } | undefined;
@@ -93,6 +97,7 @@ export function App() {
   const removingAttachmentIds = new Set<string>();
 
   function abortStream() {
+    clarificationLoadGen += 1;
     if (streamAbort) {
       streamAbort.abort();
       streamAbort = null;
@@ -279,23 +284,16 @@ export function App() {
       }
       setActiveSession(detail.session);
       setSessionRuns(detail.runs);
-
-      await loadMissingReports(workspaceId, detail.runs, () => gen !== sessionLoadGen);
-      if (gen !== sessionLoadGen) {
-        return;
-      }
-
+      void loadMissingReports(workspaceId, detail.runs, () => gen !== sessionLoadGen);
       const latest = detail.runs[detail.runs.length - 1];
       if (latest) {
+        const active = latest.status === "queued" || latest.status === "running";
+        startRunStream(workspaceId, sessionId, latest.id, latest.cursor, !active);
+        const srcGen = ++sourcesLoadGen;
         const srcData = await getRunSources(workspaceId, latest.id).catch(() => null);
-        if (gen !== sessionLoadGen) {
-          return;
-        }
-        if (srcData) {
+        if (gen === sessionLoadGen && srcGen === sourcesLoadGen && srcData) {
           setTrail({ sources: srcData.sources, publications: srcData.publications ?? [] });
         }
-        const active = latest.status === "queued" || latest.status === "running";
-        startRunStream(workspaceId, sessionId, latest.id, 0, !active);
       }
     } catch (err) {
       if (gen !== sessionLoadGen) {
@@ -305,11 +303,39 @@ export function App() {
     }
   }
 
+  async function refreshClarification(workspaceId: string, runId: string) {
+    const gen = ++clarificationLoadGen;
+    try {
+      const snapshot = await getRun(workspaceId, runId);
+      if (gen !== clarificationLoadGen) return;
+      setSessionRuns((prev) =>
+        prev.map((run) => {
+          if (run.id !== runId || run.cancel_requested_at || !["queued", "running"].includes(run.status)) {
+            return run;
+          }
+          if (
+            run.pending_clarification?.request_id === snapshot.pending_clarification?.request_id &&
+            run.waiting_for_answer === snapshot.waiting_for_answer
+          ) {
+            return run;
+          }
+          return {
+            ...run,
+            waiting_for_answer: snapshot.waiting_for_answer,
+            pending_clarification: snapshot.pending_clarification,
+          };
+        }),
+      );
+    } catch (err) {
+      if (gen === clarificationLoadGen) await handleUnauthorizedOrAccessLost(err);
+    }
+  }
+
   function startRunStream(
     workspaceId: string,
     sessionId: string,
     runId: string,
-    initialCursor: number,
+    snapshotCursor = 0,
     replayOnly = false,
   ) {
     abortStream();
@@ -319,16 +345,22 @@ export function App() {
     void streamRunEvents({
       workspaceId,
       runId,
-      initialCursor,
       replayOnly,
       signal: ac.signal,
       onConnectionState: (state) => {
         if (!ac.signal.aborted) {
+          const wasReconnecting = connectionState() === "reconnecting";
           setConnectionState(state === "closed" ? "idle" : state);
+          if (state === "live" && wasReconnecting && !replayOnly) {
+            void refreshClarification(workspaceId, runId);
+          }
         }
       },
       onEvent: (frame) => {
-        if (ac.signal.aborted) {
+        if (
+          ac.signal.aborted ||
+          (frame.kind === "clarification_changed" && frame.seq <= snapshotCursor)
+        ) {
           return;
         }
         setEvents((prev) => [...prev, frame]);
@@ -348,6 +380,8 @@ export function App() {
             ...prev,
             [runId]: frame.data.items as PlanItemData[],
           }));
+        } else if (frame.kind === "clarification_changed") {
+          void refreshClarification(workspaceId, runId);
         } else if (frame.kind === "source") {
           const srcGen = ++sourcesLoadGen;
           void getRunSources(workspaceId, runId)
@@ -358,6 +392,8 @@ export function App() {
             })
             .catch(() => {});
         } else if (frame.kind === "done") {
+          clarificationLoadGen += 1;
+          clearClarification(runId);
           void (async () => {
             try {
               const [detail, srcData, sessList] = await Promise.all([
@@ -672,7 +708,7 @@ export function App() {
       });
       syncSidebarLatestRun(s.id, res.run);
       setEvents([]);
-      startRunStream(w.id, s.id, res.run.id, 0);
+      startRunStream(w.id, s.id, res.run.id);
     } catch (err) {
       reportActionError(err, "Could not start follow-up run.", true);
     } finally {
@@ -696,6 +732,33 @@ export function App() {
     } finally {
       setActionBusyRunId(null);
     }
+  }
+
+  function clearClarification(runId: string, requestId?: string) {
+    setSessionRuns((prev) => prev.map((run) =>
+      run.id === runId && run.waiting_for_answer &&
+      (requestId === undefined || run.pending_clarification?.request_id === requestId)
+        ? { ...run, waiting_for_answer: false, pending_clarification: null }
+        : run,
+    ));
+  }
+
+  async function onAnswerRun(runId: string, requestId: string, answers: ClarificationAnswer[]) {
+    const workspaceId = currentWorkspaceId();
+    const sessionId = activeSession()?.id;
+    if (!workspaceId || !sessionId) return;
+    try {
+      await answerRun(workspaceId, runId, requestId, answers);
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 404)) {
+        await handleUnauthorizedOrAccessLost(err);
+        return;
+      }
+      if (!(err instanceof ApiError && err.code === "clarification_closed")) throw err;
+    }
+    if (workspaceId !== currentWorkspaceId() || sessionId !== activeSession()?.id) return;
+    clearClarification(runId, requestId);
+    void refreshClarification(workspaceId, runId);
   }
 
   async function onRetryRun(runId: string) {
@@ -724,7 +787,7 @@ export function App() {
       });
       syncSidebarLatestRun(s.id, res.run);
       setEvents([]);
-      startRunStream(w.id, s.id, res.run.id, 0);
+      startRunStream(w.id, s.id, res.run.id);
     } catch (err) {
       reportActionError(err, "Could not retry run.", true);
     } finally {
@@ -1045,6 +1108,7 @@ export function App() {
                                 actionBusyRunId={actionBusyRunId()}
                                 errorMsg={composerError()}
                                 onFollowUp={() => void onSubmitFollowUp()}
+                                onAnswer={onAnswerRun}
                                 onCancel={(rid) => void onCancelRun(rid)}
                                 onRetry={(rid) => void onRetryRun(rid)}
                                 onDownloadMarkdown={(rid) => void onDownloadMarkdown(rid)}

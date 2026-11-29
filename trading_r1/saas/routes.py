@@ -13,7 +13,7 @@ import logging
 import secrets
 import uuid
 from collections.abc import Sequence
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Annotated, Any, Literal
 from urllib.parse import quote
 from uuid import UUID
@@ -22,7 +22,7 @@ import sqlalchemy as sa
 from dbos import DBOSClient
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, StringConstraints, field_validator
 from sqlalchemy.dialects import postgresql as pg
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
@@ -183,15 +183,31 @@ async def _run_attachments_map(
     return out
 
 
+def _pending_clarification(row: sa.RowMapping) -> dict[str, Any] | None:
+    clarification = row.get("clarification")
+    if (
+        row["status"] == "running"
+        and row.get("cancel_requested_at") is None
+        and clarification
+        and "answers" not in clarification
+        and datetime.fromisoformat(clarification["expires_at"]) > utc_now()
+    ):
+        return clarification
+    return None
+
+
 def _run_payload(
     row: sa.RowMapping,
     cursor: int = 0,
     attachments: list[dict[str, Any]] | None = None,
+    *,
+    viewer_id: UUID | None = None,
 ) -> dict[str, Any]:
     wid = str(row["workspace_id"])
     rid = str(row["id"])
     status = str(row["status"])
     base = f"/api/v1/workspaces/{wid}/runs/{rid}"
+    clarification = _pending_clarification(row)
     return {
         "id": rid,
         "workspace_id": wid,
@@ -205,6 +221,8 @@ def _run_payload(
         "base_context_version": int(row["base_context_version"]),
         "cursor": cursor,
         "attachments": attachments or [],
+        "waiting_for_answer": clarification is not None,
+        "pending_clarification": clarification if row["requested_by"] == viewer_id else None,
         "error_code": row["error_code"],
         "error_message": (
             PROVIDER_FAILURE_MESSAGE
@@ -312,6 +330,16 @@ class RetryRunRequest(BaseModel):
     request_key: str = Field(..., min_length=1, max_length=128)
 
     _check_nonempty = field_validator("request_key")(_strip_nonempty)
+
+
+class ClarificationAnswer(BaseModel):
+    id: Literal["0", "1", "2"]
+    answer: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
+
+
+class AnswerRunRequest(BaseModel):
+    request_id: UUID
+    answers: list[ClarificationAnswer] = Field(min_length=1, max_length=3)
 
 
 class CreateInviteRequest(BaseModel):
@@ -902,6 +930,7 @@ async def create_session(
                 existing,
                 cursor=cursor,
                 attachments=att_map.get(existing["id"]),
+                viewer_id=member.user_id,
             )
         else:
             sess_row = (
@@ -939,7 +968,12 @@ async def create_session(
                     attachment_ids=req.attachment_ids,
                 )
                 att_map = await _run_attachments_map(conn, member.workspace_id, [run_row["id"]])
-                run_out = _run_payload(run_row, cursor=1, attachments=att_map.get(run_row["id"]))
+                run_out = _run_payload(
+                    run_row,
+                    cursor=1,
+                    attachments=att_map.get(run_row["id"]),
+                    viewer_id=member.user_id,
+                )
 
     return {
         "session": _session_payload(sess_row),
@@ -1016,8 +1050,16 @@ async def get_session(
     member: MemberDep,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
+    recent: bool = False,
 ) -> dict[str, Any]:
     engine: AsyncEngine = request.app.state.engine
+    # The clarification and its cursor must come from the same database snapshot.
+    cursor = (
+        sa.select(sa.func.max(run_events.c.seq))
+        .where(run_events.c.workspace_id == runs.c.workspace_id, run_events.c.run_id == runs.c.id)
+        .scalar_subquery()
+        .label("cursor")
+    )
     async with workspace_tx(engine, member.workspace_id) as conn:
         sess_row = (
             (
@@ -1036,12 +1078,12 @@ async def get_session(
         run_rows = (
             (
                 await conn.execute(
-                    sa.select(runs)
+                    sa.select(runs, cursor)
                     .where(
                         runs.c.workspace_id == member.workspace_id,
                         runs.c.session_id == session_id,
                     )
-                    .order_by(runs.c.session_seq.asc())
+                    .order_by(runs.c.session_seq.desc() if recent else runs.c.session_seq.asc())
                     .limit(limit)
                     .offset(offset)
                 )
@@ -1049,30 +1091,17 @@ async def get_session(
             .mappings()
             .all()
         )
-        cursors: dict[UUID, int] = {}
-        att_map: dict[UUID, list[dict[str, Any]]] = {}
-        if run_rows:
-            run_ids = [r["id"] for r in run_rows]
-            c_rows = (
-                await conn.execute(
-                    sa.select(
-                        run_events.c.run_id,
-                        sa.func.coalesce(sa.func.max(run_events.c.seq), 0).label("cur"),
-                    )
-                    .where(
-                        run_events.c.workspace_id == member.workspace_id,
-                        run_events.c.run_id.in_(run_ids),
-                    )
-                    .group_by(run_events.c.run_id)
-                )
-            ).all()
-            cursors = {r.run_id: int(r.cur) for r in c_rows}
-            att_map = await _run_attachments_map(conn, member.workspace_id, run_ids)
+        att_map = await _run_attachments_map(conn, member.workspace_id, [r["id"] for r in run_rows])
     return {
         "session": _session_payload(sess_row),
         "runs": [
-            _run_payload(r, cursor=cursors.get(r["id"], 0), attachments=att_map.get(r["id"]))
-            for r in run_rows
+            _run_payload(
+                r,
+                cursor=int(r["cursor"] or 0),
+                attachments=att_map.get(r["id"]),
+                viewer_id=member.user_id,
+            )
+            for r in (reversed(run_rows) if recent else run_rows)
         ],
     }
 
@@ -1415,13 +1444,21 @@ async def create_run(
                     )
                     return {
                         "run": _run_payload(
-                            existing, cursor=cursor, attachments=att_map.get(existing["id"])
+                            existing,
+                            cursor=cursor,
+                            attachments=att_map.get(existing["id"]),
+                            viewer_id=member.user_id,
                         ),
                         "deduplicated": True,
                     }
         raise
     return {
-        "run": _run_payload(run_row, cursor=cursor, attachments=att_map.get(run_row["id"])),
+        "run": _run_payload(
+            run_row,
+            cursor=cursor,
+            attachments=att_map.get(run_row["id"]),
+            viewer_id=member.user_id,
+        ),
         "deduplicated": not created,
     }
 
@@ -1450,7 +1487,48 @@ async def get_run(
             raise HTTPException(status_code=404, detail="Resource not found.")
         cursor = await _run_cursor(conn, member.workspace_id, run_id)
         att_map = await _run_attachments_map(conn, member.workspace_id, [row["id"]])
-    return {"run": _run_payload(row, cursor=cursor, attachments=att_map.get(row["id"]))}
+    return {
+        "run": _run_payload(
+            row, cursor=cursor, attachments=att_map.get(row["id"]), viewer_id=member.user_id
+        )
+    }
+
+
+@router.post("/api/v1/workspaces/{workspace_id}/runs/{run_id}/answer")
+async def answer_run(
+    run_id: UUID,
+    req: AnswerRunRequest,
+    request: Request,
+    member: MemberDep,
+    _csrf: CsrfDep,
+) -> dict[str, bool]:
+    engine: AsyncEngine = request.app.state.engine
+    scope = (runs.c.workspace_id == member.workspace_id, runs.c.id == run_id)
+    async with workspace_tx(engine, member.workspace_id, member.user_id) as conn:
+        await _require_active_member_in_tx(conn, member.workspace_id, member.user_id)
+        row = (
+            (await conn.execute(sa.select(runs).where(*scope).with_for_update())).mappings().first()
+        )
+        if row is None:
+            raise HTTPException(status_code=404, detail="Resource not found.")
+        if row["requested_by"] != member.user_id:
+            raise _api_error(403, "answer_forbidden", "Only the run submitter can answer.")
+        clarification = _pending_clarification(row)
+        if clarification is None or clarification["request_id"] != req.request_id.hex:
+            raise _api_error(409, "clarification_closed", "This question is no longer open.")
+        questions = clarification["questions"]
+        answers = {item.id: item.answer for item in req.answers}
+        if len(req.answers) != len(questions) or answers.keys() != {q["id"] for q in questions}:
+            raise _api_error(422, "invalid_answers", "Provide one answer for each question.")
+        clarification = {
+            **clarification,
+            "answers": [
+                {"id": q["id"], "question": q["question"], "answer": answers[q["id"]]}
+                for q in questions
+            ],
+        }
+        await conn.execute(sa.update(runs).where(*scope).values(clarification=clarification))
+    return {"answered": True}
 
 
 @router.get("/api/v1/workspaces/{workspace_id}/runs/{run_id}/events")
@@ -1670,18 +1748,34 @@ async def cancel_run(
             )
             cancel_wf_id = str(run_row["workflow_id"])
         elif status == "running":
+            had_clarification = run_row["clarification"] is not None
             run_row = (
                 (
                     await conn.execute(
                         sa.update(runs)
                         .where(runs.c.workspace_id == member.workspace_id, runs.c.id == run_id)
-                        .values(cancel_requested_at=run_row["cancel_requested_at"] or now)
+                        .values(
+                            cancel_requested_at=run_row["cancel_requested_at"] or now,
+                            clarification=None,
+                        )
                         .returning(runs)
                     )
                 )
                 .mappings()
                 .one()
             )
+            if had_clarification:
+                max_seq = await _run_cursor(conn, member.workspace_id, run_id)
+                await conn.execute(
+                    pg.insert(run_events).values(
+                        workspace_id=member.workspace_id,
+                        run_id=run_id,
+                        seq=max_seq + 1,
+                        kind="clarification_changed",
+                        data={},
+                        created_at=now,
+                    )
+                )
         cursor = await _run_cursor(conn, member.workspace_id, run_id)
         att_map = await _run_attachments_map(conn, member.workspace_id, [run_id])
 
@@ -1691,7 +1785,11 @@ async def cancel_run(
         except Exception as exc:
             _LOG.warning("DBOS cancel_workflow(%s) returned warning: %s", cancel_wf_id, exc)
 
-    return {"run": _run_payload(run_row, cursor=cursor, attachments=att_map.get(run_id))}
+    return {
+        "run": _run_payload(
+            run_row, cursor=cursor, attachments=att_map.get(run_id), viewer_id=member.user_id
+        )
+    }
 
 
 @router.post("/api/v1/workspaces/{workspace_id}/runs/{run_id}/retry", status_code=202)
@@ -1795,13 +1893,21 @@ async def retry_run(
                     )
                     return {
                         "run": _run_payload(
-                            existing, cursor=cursor, attachments=att_map.get(existing["id"])
+                            existing,
+                            cursor=cursor,
+                            attachments=att_map.get(existing["id"]),
+                            viewer_id=member.user_id,
                         ),
                         "deduplicated": True,
                     }
         raise
     return {
-        "run": _run_payload(run_row, cursor=cursor, attachments=att_map.get(run_row["id"])),
+        "run": _run_payload(
+            run_row,
+            cursor=cursor,
+            attachments=att_map.get(run_row["id"]),
+            viewer_id=member.user_id,
+        ),
         "deduplicated": not created,
     }
 

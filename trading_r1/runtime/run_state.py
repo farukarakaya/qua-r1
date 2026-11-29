@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
+from trading_r1.runtime.elicitation import AskQuestions
 from trading_r1.runtime.memory import MemoryStore
 from trading_r1.runtime.skill_registry import SkillSessionState
 from trading_r1.runtime.tool_registry import ToolSessionState
@@ -82,6 +83,7 @@ class RunPolicy(StrEnum):
     scheduled run has nobody there at all, so it cannot change the user's notes either."""
 
     INTERACTIVE = "interactive"
+    HOSTED = "hosted"
     UNATTENDED = "unattended"
     SCHEDULED = "scheduled"
 
@@ -96,6 +98,7 @@ class RunContext:
     elicit_timeout_s: float = 0.0
     memory: MemoryStore | None = None
     policy: RunPolicy = RunPolicy.INTERACTIVE
+    ask_questions: AskQuestions | None = None
 
 
 @dataclass

@@ -707,7 +707,11 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
                     await conn.execute(
                         sa.update(runs)
                         .where(runs.c.workspace_id == ws, runs.c.id == rid)
-                        .values(status="running", started_at=now)
+                        .values(
+                            status="running",
+                            started_at=now,
+                            clarification={"request_id": uuid.uuid4().hex},
+                        )
                     )
                     await conn.execute(
                         sa.insert(evidence_records).values(
@@ -745,6 +749,10 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
                 run_after = (await client.get(f"/api/v1/workspaces/{ws}/runs/{rid}")).json()["run"]
                 self.assertEqual(run_after["status"], "interrupted")
                 self.assertEqual(run_after["error_code"], "worker_interrupted")
+                async with admin_engine.connect() as conn:
+                    self.assertIsNone(
+                        await conn.scalar(sa.select(runs.c.clarification).where(runs.c.id == rid))
+                    )
                 self.assertEqual(
                     (await client.get(f"/api/v1/workspaces/{ws}/usage")).json()["reserved"], 0
                 )
@@ -1057,7 +1065,7 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
 
                 self.assertIn("search", observed_tool_names[0])
                 self.assertIn("visit", observed_tool_names[0])
-                self.assertNotIn("ask_user", observed_tool_names[0])
+                self.assertIn("ask_user", observed_tool_names[0])
                 self.assertNotIn("remember", observed_tool_names[0])
                 self.assertNotIn("read_doc", observed_tool_names[0])
                 self.assertNotIn("data_macro_turkey", observed_tool_names[0])
@@ -1081,6 +1089,192 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
                 usage = (await client.get(f"/api/v1/workspaces/{ws}/usage")).json()
                 self.assertEqual(usage["reserved"], 0)
                 self.assertEqual(usage["used"], 800)
+
+    async def test_clarification_lifecycle(self) -> None:
+        ws, _ = self._provision("clarification", "clarification-owner", "Clarifications")
+        other_ws, _ = self._provision("other", "clarification-analyst", "Other workspace")
+        questions = [
+            {
+                "header": "Currency",
+                "question": "Which reporting currency?",
+                "options": [
+                    {"label": "USD"},
+                    {"label": "TRY"},
+                ],
+            },
+            {
+                "header": "Horizon",
+                "question": "Which review horizon?",
+                "options": [
+                    {"label": "One year"},
+                    {"label": "Three years"},
+                ],
+            },
+        ]
+        tool_results = []
+
+        async def complete(*, messages, **_kwargs):
+            if messages[-1]["role"] == "user":
+                msg = types.SimpleNamespace(
+                    content="",
+                    tool_calls=[
+                        types.SimpleNamespace(
+                            id="clarification_call",
+                            function=types.SimpleNamespace(
+                                name="ask_user",
+                                arguments=json.dumps({"questions": questions}),
+                            ),
+                        )
+                    ],
+                )
+                reason = "tool_calls"
+            else:
+                tool_results.append(messages[-1]["content"])
+                msg = types.SimpleNamespace(content="Research is complete.", tool_calls=None)
+                reason = "stop"
+            return types.SimpleNamespace(
+                choices=[types.SimpleNamespace(message=msg, finish_reason=reason)],
+                usage=types.SimpleNamespace(prompt_tokens=80, completion_tokens=20),
+            )
+
+        fake = types.SimpleNamespace(
+            chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=complete))
+        )
+        cfg = self._config(
+            engine_mode="research", model_profile="tauric", per_run_token_limit=30_000
+        )
+
+        async def pending(client, path):
+            async with asyncio.timeout(5):
+                while True:
+                    run = (await client.get(path)).json()["run"]
+                    if run["pending_clarification"]:
+                        return run["pending_clarification"]
+                    if run["status"] not in ("queued", "running"):
+                        self.fail(f"Run exited before asking a question: {run['error_code']}")
+                    await asyncio.sleep(0.05)
+
+        async with (
+            self._worker_ctx(cfg, engine_factory=lambda _: HostedResearchEngine(client=fake)),
+            self._client_ctx(cfg) as analyst,
+            self._client_ctx(cfg) as owner,
+        ):
+            analyst_token, _ = await self._dev_login(
+                analyst, subject="clarification-analyst", display_name="Analyst"
+            )
+            owner_token, _ = await self._dev_login(
+                owner, subject="clarification-owner", display_name="Owner"
+            )
+            analyst_headers = {"X-CSRF-Token": analyst_token}
+            owner_headers = {"X-CSRF-Token": owner_token}
+            base = f"/api/v1/workspaces/{ws}"
+            invite = await owner.post(f"{base}/invites", headers=owner_headers, json={})
+            self.assertEqual(invite.status_code, 201, invite.text)
+            accepted = await analyst.post(
+                "/api/v1/invites/accept",
+                headers=analyst_headers,
+                json={"token": invite.json()["token"]},
+            )
+            self.assertEqual(accepted.status_code, 200, accepted.text)
+            created = await analyst.post(
+                f"{base}/sessions",
+                headers=analyst_headers,
+                json={"question": "Review the portfolio", "request_key": "with-answer"},
+            )
+            self.assertEqual(created.status_code, 201, created.text)
+            sid = created.json()["session"]["id"]
+            run_id = created.json()["run"]["id"]
+            run_path = f"{base}/runs/{run_id}"
+            request = await pending(analyst, run_path)
+            session_path = f"{base}/sessions/{sid}"
+            replayed = (await analyst.get(session_path)).json()["runs"][0]
+            self.assertEqual(replayed["pending_clarification"], request)
+            owner_view = (await owner.get(run_path)).json()["run"]
+            self.assertTrue(owner_view["waiting_for_answer"])
+            self.assertIsNone(owner_view["pending_clarification"])
+
+            payload = {
+                "request_id": request["request_id"],
+                "answers": [
+                    {"id": "0", "answer": "EUR in real terms"},
+                    {"id": "1", "answer": "One year"},
+                ],
+            }
+            answer_path = f"{run_path}/answer"
+            forbidden = await owner.post(answer_path, json=payload, headers=owner_headers)
+            self.assertEqual(forbidden.status_code, 403, forbidden.text)
+            cross_workspace = await analyst.post(
+                f"/api/v1/workspaces/{other_ws}/runs/{run_id}/answer",
+                json=payload,
+                headers=analyst_headers,
+            )
+            self.assertEqual(cross_workspace.status_code, 404, cross_workspace.text)
+            self.assertEqual((await analyst.post(answer_path, json=payload)).status_code, 403)
+            invalid = await analyst.post(
+                answer_path,
+                headers=analyst_headers,
+                json={**payload, "answers": [payload["answers"][0]] * 2},
+            )
+            self.assertEqual(invalid.status_code, 422, invalid.text)
+
+            replies = await asyncio.gather(
+                *(
+                    analyst.post(answer_path, json=payload, headers=analyst_headers)
+                    for _ in range(2)
+                )
+            )
+            self.assertEqual(sorted(reply.status_code for reply in replies), [200, 409])
+            finished = await self._poll_run(analyst, ws, run_id, target={"completed"})
+            self.assertIsNone(finished["pending_clarification"])
+            self.assertIn("EUR in real terms", tool_results[0])
+            replay = await analyst.get(f"{run_path}/events")
+            signals = [
+                frame["data"]
+                for frame in _parse_sse(replay.text)
+                if frame["event"] == "clarification_changed"
+            ]
+            self.assertEqual(signals, [{}, {}])
+            self.assertNotIn(questions[0]["question"], replay.text)
+            self.assertNotIn("EUR in real terms", replay.text)
+
+            async def followup(key):
+                response = await analyst.post(
+                    f"{session_path}/runs",
+                    headers=analyst_headers,
+                    json={"question": "Check the mandate", "request_key": key},
+                )
+                self.assertEqual(response.status_code, 202, response.text)
+                return response.json()["run"]["id"]
+
+            with patch("trading_r1.saas.engine.ASK_USER_TIMEOUT_S", 0.4):
+                timeout_id = await followup("timeout")
+                await self._poll_run(analyst, ws, timeout_id, target={"completed"})
+            self.assertIn("No answer was provided", tool_results[1])
+            self.assertNotIn("USD", tool_results[1])
+
+            cancel_id = await followup("cancel")
+            cancel_path = f"{base}/runs/{cancel_id}"
+            cancel_request = await pending(analyst, cancel_path)
+            recent = (await analyst.get(f"{session_path}?recent=true&limit=1")).json()["runs"]
+            self.assertEqual(recent[0]["pending_clarification"], cancel_request)
+            cancelled = await analyst.post(f"{cancel_path}/cancel", headers=analyst_headers)
+            self.assertEqual(cancelled.status_code, 200, cancelled.text)
+            cancelled_run = cancelled.json()["run"]
+            self.assertIsNone(cancelled_run["pending_clarification"])
+            self.assertFalse(cancelled_run["waiting_for_answer"])
+            await self._poll_run(analyst, ws, cancel_id, target={"cancelled"})
+            replay = await analyst.get(f"{cancel_path}/events")
+            self.assertIn(
+                {"id": cancelled_run["cursor"], "event": "clarification_changed", "data": {}},
+                _parse_sse(replay.text),
+            )
+            late = await analyst.post(
+                f"{cancel_path}/answer",
+                headers=analyst_headers,
+                json={**payload, "request_id": cancel_request["request_id"]},
+            )
+            self.assertEqual(late.status_code, 409, late.text)
+            self.assertEqual(len(tool_results), 2)
 
     async def test_09_auth_csrf_origin_and_health(self) -> None:
         ws, _ = self._provision("sec", "alice-09", "Sec Ws")

@@ -37,6 +37,24 @@ def _safe_text(value: Any, limit: int = _MAX_TEXT) -> str:
     return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."
 
 
+def sanitize_questions(questions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": question["id"],
+            "question": _safe_text(question["question"], 500),
+            "header": _safe_text(question["header"], 16),
+            "options": [
+                {
+                    "label": _safe_text(option["label"], 120),
+                    "description": _safe_text(option["description"]),
+                }
+                for option in question["options"]
+            ],
+        }
+        for question in questions
+    ]
+
+
 def _safe_url(value: Any) -> str:
     raw = str(value or "").strip()
     if not raw:
@@ -119,10 +137,15 @@ def sanitize_event(kind: str, data: dict[str, Any]) -> tuple[str, dict[str, Any]
             "source": _safe_text(data.get("source"), 80) if data.get("source") else None,
         }
     if kind == "tool_call":
+        name = str(data.get("name") or "")
         return kind, {
-            "name": str(data.get("name") or ""),
+            "name": name,
             "call_id": str(data.get("call_id") or ""),
-            "args": _safe_args(data.get("args")),
+            "args": (
+                {}
+                if name in {"ask_user", "core.ask_user", "core_ask_user"}
+                else _safe_args(data.get("args"))
+            ),
             "round": int(data.get("round") or 0),
         }
     if kind == "tool_progress":

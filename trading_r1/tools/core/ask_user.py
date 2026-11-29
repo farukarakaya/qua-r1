@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 
 from trading_r1.contract.spec import Output, Result, ToolSpec
 from trading_r1.contract.units import Text
-from trading_r1.runtime.elicitation import Elicitor
+from trading_r1.runtime.elicitation import AskQuestions
 
 
 class AskOption(BaseModel):
@@ -57,8 +57,8 @@ _DESCRIPTION = (
     "that would change the work materially (unclear scope, a consequential choice); "
     "strongly prefer proceeding on sensible defaults over asking, and ask early, before the "
     "bulk of the work. Each question needs a short "
-    "header and 2-4 options with the recommended one first. If no one is available to answer "
-    "(e.g. a scripted run), it resolves to the recommended option so the run never stalls."
+    "header and 2-4 options with the recommended one first. If no one answers, "
+    "the result follows the run's timeout policy."
 )
 
 
@@ -79,15 +79,15 @@ _NO_ANSWER = (
 )
 
 
-def build_ask_user_spec(elicitor: Elicitor) -> ToolSpec:
-    """Build the per-run ``ask_user`` tool bound to this run's elicitor (emit + timeout)."""
+def build_ask_user_spec(ask_questions: AskQuestions) -> ToolSpec:
+    """Build ``ask_user`` with this run's way of getting answers."""
 
     async def handler(req: AskUserRequest) -> Result:
         # Index-based ids let the client pair answers back to questions unambiguously.
         questions = [{"id": str(i), **q.model_dump()} for i, q in enumerate(req.questions)]
         answers = [
             Answer(question=str(a.get("question", "")), answer=str(a["answer"]))
-            for a in await elicitor.ask(questions)
+            for a in await ask_questions(questions)
             if a.get("answer")
         ]
         return Result(AskUserOutput(answers=answers, note=None if answers else _NO_ANSWER))

@@ -6,6 +6,7 @@ import type {
   AuditEvent,
   AuthConfig,
   AuthResponse,
+  ClarificationAnswer,
   HostedEventFrame,
   InviteResponse,
   MemberRecord,
@@ -166,7 +167,7 @@ export async function getSession(
   sessionId: string,
 ): Promise<SessionDetailResponse> {
   return apiJson(
-    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/sessions/${encodeURIComponent(sessionId)}`,
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/sessions/${encodeURIComponent(sessionId)}?recent=true`,
   );
 }
 
@@ -237,6 +238,18 @@ export async function getRun(workspaceId: string, runId: string): Promise<RunRec
     `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/runs/${encodeURIComponent(runId)}`,
   );
   return data.run;
+}
+
+export async function answerRun(
+  workspaceId: string,
+  runId: string,
+  requestId: string,
+  answers: ClarificationAnswer[],
+): Promise<void> {
+  await apiJson(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/runs/${encodeURIComponent(runId)}/answer`, {
+    method: "POST",
+    body: JSON.stringify({ request_id: requestId, answers }),
+  });
 }
 
 export async function getRunSources(workspaceId: string, runId: string): Promise<RunSourcesResponse> {

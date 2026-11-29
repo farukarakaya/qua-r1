@@ -18,6 +18,7 @@ from typing import Any
 from trading_r1.providers import ModelProfile, get_profile
 from trading_r1.runtime.agent import Bind, loaded_earlier
 from trading_r1.runtime.context_budget import estimate_tokens, schema_tokens
+from trading_r1.runtime.elicitation import AskQuestions, Elicitor
 from trading_r1.runtime.memory import MemoryStore
 from trading_r1.runtime.modes import get_mode
 from trading_r1.runtime.prompts import build_system_prompt
@@ -112,15 +113,15 @@ def build_run_registry(
     elicit_timeout_s: float = 0.0,
     memory: MemoryStore | None = None,
     policy: RunPolicy = RunPolicy.INTERACTIVE,
+    ask_questions: AskQuestions | None = None,
 ) -> ToolRegistry:
     """The registry the model sees in one run: a clone of ``base`` plus the per-run tools bound to
     this run's state: evidence (reading back recorded results), discovery verdicts, the
     sensitivity sweep (when there are compute tools; it dispatches within this registry),
     load_tool (when there are deferred tools), load_skill (when there are skills), ask_user
-    (mid-run clarification, in the terminal only) and remember/forget (when ``memory`` is given,
+    (mid-run clarification) and remember/forget (when ``memory`` is given,
     in a conversation with the user: a scheduled run reads the notes but cannot change them).
     Never mutates ``base``."""
-    from trading_r1.runtime.elicitation import Elicitor
     from trading_r1.tools.compute.modeling.sensitivity import build_sensitivity_spec
     from trading_r1.tools.core import (
         build_ask_user_spec,
@@ -143,7 +144,9 @@ def build_run_registry(
             build_load_skill_spec(skill_state, session_state, skill_registry, registry)
         )
     if policy is RunPolicy.INTERACTIVE:
-        registry.register(build_ask_user_spec(Elicitor(emit, elicit_timeout_s)))
+        ask_questions = Elicitor(emit, elicit_timeout_s).ask
+    if ask_questions is not None:
+        registry.register(build_ask_user_spec(ask_questions))
     if memory is not None and policy is not RunPolicy.SCHEDULED:  # the user is there to tell it
         for spec in build_memory_specs(memory):
             registry.register(spec)
@@ -163,6 +166,7 @@ def run_binder(skill_registry: SkillRegistry | None) -> Bind:
             elicit_timeout_s=run.elicit_timeout_s,
             memory=run.memory,
             policy=run.policy,
+            ask_questions=run.ask_questions,
         )
 
     return bind

@@ -69,6 +69,22 @@ export interface AttachmentRef {
   created_at: string;
 }
 
+export interface PendingClarification {
+  request_id: string;
+  expires_at: string;
+  questions: {
+    id: string;
+    question: string;
+    header: string;
+    options: { label: string; description: string }[];
+  }[];
+}
+
+export interface ClarificationAnswer {
+  id: string;
+  answer: string;
+}
+
 export interface RunRecord {
   id: string;
   workspace_id: string;
@@ -82,6 +98,8 @@ export interface RunRecord {
   base_context_version: number;
   cursor: number;
   attachments?: AttachmentRef[];
+  waiting_for_answer?: boolean;
+  pending_clarification?: PendingClarification | null;
   error_code: string | null;
   error_message: string | null;
   created_at: string;

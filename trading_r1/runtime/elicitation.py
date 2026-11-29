@@ -21,13 +21,15 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
 from trading_r1.contract import events
 
 EventEmit = Callable[[str, dict[str, Any]], None]
+type AskQuestions = Callable[[list[dict[str, Any]]], Awaitable[list[dict[str, Any]]]]
+type WaitForAnswers = Callable[[list[dict[str, Any]], float], Awaitable[list[dict[str, Any]]]]
 
 # request_id -> the future the ask_user handler is awaiting. Process-wide so the reply
 # endpoint (a separate request) can resolve the in-flight run's question.

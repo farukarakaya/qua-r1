@@ -348,6 +348,12 @@ _WHERE_YOU_ARE = {
         "they arrive and can follow up or redirect you, and earlier turns and their records stay "
         "available to you."
     ),
+    RunPolicy.HOSTED: (
+        "You are in a browser research session. The person who started the run can answer "
+        "clarifying questions while you work. If they do not answer in time, state your "
+        "assumptions and keep conclusions that require their approval conditional. "
+        "Silence does not grant approval. Your final answer is saved as a report."
+    ),
     RunPolicy.UNATTENDED: (
         "You are in a chat with the user, who reads on a phone. This is a conversation: they can "
         "reply, and earlier turns and their records stay available to you. What you say last in a "

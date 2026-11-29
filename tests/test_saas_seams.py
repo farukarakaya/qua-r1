@@ -2,14 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import tempfile
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, call, patch
+from uuid import uuid4
 
-from trading_r1.assembly import build_tool_registry, builtin_skill_registry
+from sqlalchemy.exc import SQLAlchemyError
+
+from trading_r1.assembly import (
+    build_run_registry,
+    build_tool_registry,
+    builtin_skill_registry,
+    catalog_tool_registry,
+    run_binder,
+)
 from trading_r1.contract.spec import Output, Provenance, Result, ToolSpec
 from trading_r1.providers import ModelProfile
 from trading_r1.providers.base import AssistantTurn, ToolCall
@@ -18,10 +28,14 @@ from trading_r1.report import render_html, snapshot_from_turn
 from trading_r1.research import run_research
 from trading_r1.runtime.agent import Agent
 from trading_r1.runtime.auto_compact import _failures, compact_before_turn
+from trading_r1.runtime.elicitation import resolve
 from trading_r1.runtime.run_state import RunPolicy, Termination
 from trading_r1.runtime.session import recorder
 from trading_r1.runtime.session.store import SessionStore
-from trading_r1.runtime.tool_registry import ToolRegistry
+from trading_r1.runtime.skill_registry import SkillSessionState
+from trading_r1.runtime.tool_registry import ToolRegistry, ToolSessionState
+from trading_r1.saas.config import HostedConfig
+from trading_r1.saas.worker import _wait_for_answers
 from trading_r1.state import credentials
 from trading_r1.state import runtime_config as rc_mod
 from trading_r1.state.runtime_config import LimitsConfig, ReaderConfig, RuntimeConfig
@@ -272,6 +286,167 @@ class SaasSeamsTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("data.market.istfin_news", seen_prompts[1])
         self.assertNotIn("ask_user", seen_tools[0])
         self.assertNotIn("remember", seen_tools[0])
+
+    def test_hosted_defaults_include_terminal_data_and_compute(self) -> None:
+        hosted = build_tool_registry(
+            FetchCache(),
+            ModelProfile(name="reader", model="mock"),
+            use_wiki=True,
+            allowed_tools=HostedConfig().allowed_tools,
+        )
+        local_names = set(catalog_tool_registry().names())
+        hosted_names = set(hosted.names())
+        self.assertEqual(local_names - hosted_names, set())
+        self.assertEqual(
+            hosted_names - local_names,
+            {f"data_market_wiki_{name}" for name in ("brief", "changes", "note", "scan")},
+        )
+        run_registry = build_run_registry(
+            hosted,
+            builtin_skill_registry(),
+            ToolSessionState(),
+            SkillSessionState(),
+            lambda *_: None,
+            policy=RunPolicy.HOSTED,
+            ask_questions=AsyncMock(return_value=[]),
+        )
+        self.assertIn("ask_user", run_registry.names())
+        self.assertEqual(len(run_registry.names()), 76)
+
+    async def test_hosted_clarification_respects_wrap_up_deadline(self) -> None:
+        ask = ToolCall(
+            id="ask",
+            name="ask_user",
+            arguments=(
+                '{"questions": [{"header": "Currency", "question": "Which currency?", '
+                '"options": [{"label": "USD"}, {"label": "TRY"}]}]}'
+            ),
+        )
+        profile = ModelProfile(name="gpt", model="gpt-4o", context_window=128_000)
+        cfg = RuntimeConfig(limits=LimitsConfig(run_timeout_s=20, wrap_up_reserve_s=10))
+        started = int(asyncio.get_running_loop().time())
+        for elapsed in (3, 10):
+            with self.subTest(elapsed=elapsed):
+                provider = _FakeProvider(
+                    [
+                        AssistantTurn(content="", tool_calls=[ask], finish_reason="tool_calls"),
+                        AssistantTurn(content="Done.", tool_calls=[], finish_reason="stop"),
+                    ]
+                )
+                wait_for_answers = AsyncMock(return_value=[])
+                clock = Mock()
+                clock.time.side_effect = [started, started + elapsed]
+                with (
+                    patch("trading_r1.runtime.agent.provider_for", return_value=provider),
+                    patch("trading_r1.runtime.agent.asyncio", wraps=asyncio) as agent_asyncio,
+                ):
+                    agent_asyncio.get_running_loop.return_value = clock
+                    trajectory = await Agent(
+                        profile=profile,
+                        registry=ToolRegistry(),
+                        config=cfg,
+                        client=object(),
+                        bind=run_binder(None),
+                        policy=RunPolicy.HOSTED,
+                        elicit_timeout_s=30,
+                        wait_for_answers=wait_for_answers,
+                    ).run("Review the portfolio")
+                if elapsed == 3:
+                    wait_for_answers.assert_awaited_once()
+                    self.assertEqual(wait_for_answers.await_args.args[1], 7)
+                else:
+                    wait_for_answers.assert_not_called()
+                tool_message = next(m for m in trajectory["messages"] if m["role"] == "tool")
+                self.assertIn("No answer was provided", tool_message["content"])
+
+    async def test_worker_clarification_poll_error_and_cleared_request(self) -> None:
+        workspace_id, run_id, request_id = uuid4(), uuid4(), uuid4()
+        row = types.SimpleNamespace(status="running", cancel_requested_at=None, clarification=None)
+        open_row = types.SimpleNamespace(**vars(row))
+        open_row.clarification = {"request_id": request_id.hex}
+        initial = Mock(one_or_none=lambda: row)
+        cleanup = Mock(one_or_none=lambda: open_row)
+        for poll_error in (True, False):
+            with self.subTest(poll_error=poll_error):
+                conn = AsyncMock()
+                if poll_error:
+                    conn.execute.side_effect = [
+                        initial,
+                        None,
+                        SQLAlchemyError("private database detail"),
+                        cleanup,
+                        None,
+                    ]
+                else:
+                    conn.execute.side_effect = [initial, None, initial]
+                with (
+                    patch("trading_r1.saas.worker.uuid4", return_value=request_id),
+                    patch("trading_r1.saas.worker.workspace_tx") as tx,
+                    patch("trading_r1.saas.worker._append_events") as append_events,
+                    patch("trading_r1.saas.worker._LOG.warning") as warning,
+                ):
+                    tx.return_value.__aenter__.return_value = conn
+                    answers = await _wait_for_answers(Mock(), workspace_id, run_id, 0, [], 30)
+                self.assertEqual(answers, [])
+                event = call(
+                    conn,
+                    workspace_id=workspace_id,
+                    run_id=run_id,
+                    items=[("clarification_changed", {})],
+                )
+                if poll_error:
+                    statement = conn.execute.await_args.args[0]
+                    self.assertTrue(statement.is_update)
+                    self.assertIsNone(statement.compile().params["clarification"])
+                    self.assertEqual(append_events.await_args_list, [event, event])
+                    warning.assert_called_once()
+                    self.assertNotIn("private database detail", str(warning.call_args))
+                else:
+                    self.assertEqual(conn.execute.await_count, 3)
+                    self.assertEqual(append_events.await_args_list, [event])
+                    warning.assert_not_called()
+
+    async def test_terminal_clarification_can_reply_and_has_its_original_fallback(self) -> None:
+        def emit(kind, data):
+            self.assertEqual(kind, "ask_user")
+            question = data["questions"][0]
+            resolve(
+                data["request_id"],
+                [{"id": question["id"], "question": question["question"], "answer": "TRY"}],
+            )
+
+        for timeout, expected in ((1.0, "TRY"), (0.0, "USD")):
+            with self.subTest(timeout=timeout):
+                tools = build_run_registry(
+                    ToolRegistry(),
+                    None,
+                    ToolSessionState(),
+                    SkillSessionState(),
+                    emit,
+                    elicit_timeout_s=timeout,
+                )
+                ask = tools.get("ask_user")
+                args = ask.request_schema.model_validate(
+                    {
+                        "questions": [
+                            {
+                                "header": "Currency",
+                                "question": "Which currency?",
+                                "options": [{"label": "USD"}, {"label": "TRY"}],
+                            }
+                        ]
+                    }
+                )
+                result = await ask.handler(args)
+                self.assertEqual(
+                    result.payload["answers"],
+                    [
+                        {
+                            "question": "Which currency?",
+                            "answer": expected,
+                        }
+                    ],
+                )
 
     async def test_loop_enforces_max_tool_calls_and_pairs_tool_messages(self) -> None:
         class _EchoOut(Output):
