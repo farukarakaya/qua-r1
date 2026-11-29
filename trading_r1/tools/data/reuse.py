@@ -12,10 +12,13 @@ served to another and a different query is a different entry.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import time
 from collections import OrderedDict
+from collections.abc import Iterator
+from contextvars import ContextVar
 from typing import Any
 
 import httpx
@@ -67,7 +70,7 @@ class Reuse:
         return copy.deepcopy(item[1])
 
     def put(self, key: Key, body: Any, seconds: int) -> None:
-        if seconds <= 0:
+        if seconds <= 0 or self._max <= 0:
             return
         self._items[key] = (time.monotonic() + seconds, copy.deepcopy(body))
         self._items.move_to_end(key)
@@ -79,3 +82,20 @@ class Reuse:
 
 
 REUSE = Reuse()
+_scoped_reuse: ContextVar[Reuse | None] = ContextVar("tr1_reuse", default=None)
+
+
+def current_reuse() -> Reuse:
+    """Return the active request-scoped Reuse cache if set, else the process cache."""
+    scoped = _scoped_reuse.get()
+    return scoped if scoped is not None else REUSE
+
+
+@contextlib.contextmanager
+def reuse_scope(store: Reuse | None = None) -> Iterator[None]:
+    """Bind a run-scoped Reuse cache (disabled by default when ``store`` is None)."""
+    token = _scoped_reuse.set(store if store is not None else Reuse(max_entries=0))
+    try:
+        yield
+    finally:
+        _scoped_reuse.reset(token)

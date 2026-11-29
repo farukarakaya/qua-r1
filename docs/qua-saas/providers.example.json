@@ -1,0 +1,35 @@
+{
+  "profiles": {
+    "research-analyst": {
+      "provider": "chat",
+      "base_url": "https://openrouter.ai/api/v1",
+      "model": "vendor/your-analyst-model-id",
+      "api_key_env": "OPENROUTER_API_KEY",
+      "reader_profile": "web-reader"
+    },
+    "web-reader": {
+      "provider": "chat",
+      "role": "reader",
+      "base_url": "https://openrouter.ai/api/v1",
+      "model": "vendor/your-reader-model-id",
+      "api_key_env": "OPENROUTER_API_KEY"
+    },
+    "news-summary": {
+      "provider": "gemini",
+      "model": "your-gemini-model-id",
+      "api_key_env": "GEMINI_API_KEY"
+    },
+    "news-cluster": {
+      "provider": "chat",
+      "base_url": "https://openrouter.ai/api/v1",
+      "model": "vendor/your-clustering-model-id",
+      "api_key_env": "OPENROUTER_API_KEY"
+    },
+    "company-brief": {
+      "provider": "chat",
+      "base_url": "https://gateway.example/v1",
+      "model": "your-brief-model-id",
+      "api_key_env": "BRIEF_API_KEY"
+    }
+  }
+}

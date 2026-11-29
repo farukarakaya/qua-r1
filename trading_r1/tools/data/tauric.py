@@ -25,7 +25,7 @@ from trading_r1 import USER_AGENT
 from trading_r1.contract.spec import ToolError
 from trading_r1.runtime.retry import RETRYABLE_STATUS, is_quota, is_transient_http, with_retry
 from trading_r1.state.runtime_config import runtime_config
-from trading_r1.tools.data.reuse import REUSE, key_for, lifetime
+from trading_r1.tools.data.reuse import current_reuse, key_for, lifetime
 
 
 def _failure(resp: Any, wrap: str = "{}", retry: str | None = None) -> ToolError:
@@ -258,11 +258,12 @@ class Tauric:
         """GET `path` (under `/v1`) with the non-None params; the JSON body."""
         query = {k: v for k, v in params.items() if v is not None}
         key = key_for(self._base, self._key, path, query)
-        if (kept := REUSE.get(key)) is not None:
+        reuse = current_reuse()
+        if (kept := reuse.get(key)) is not None:
             return self._keep_limits(kept, dated="end" in query or "date" in query)
         resp, body = await self._send("GET", path, params=query)
         if resp.status_code == 200:
-            REUSE.put(
+            reuse.put(
                 key, body, lifetime(resp.headers.get("cache-control"), resp.headers.get("age"))
             )
         return self._keep_limits(body, dated="end" in query or "date" in query)

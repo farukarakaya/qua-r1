@@ -67,7 +67,30 @@ def _to_tools(tools: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
 
 
 def _blocks(content: Any) -> list[dict[str, Any]]:
-    return [{"type": "text", "text": content}] if isinstance(content, str) else list(content)
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    blocks: list[dict[str, Any]] = []
+    for b in content:
+        if not isinstance(b, dict):
+            continue
+        btype = b.get("type")
+        if btype == "text":
+            blocks.append({"type": "text", "text": b.get("text") or ""})
+        elif btype in ("image", "document") and "data_b64" in b:
+            if b.get("data_b64") and b.get("media_type"):
+                blocks.append(
+                    {
+                        "type": btype,
+                        "source": {
+                            "type": "base64",
+                            "media_type": b["media_type"],
+                            "data": b["data_b64"],
+                        },
+                    }
+                )
+        else:
+            blocks.append(b)
+    return blocks
 
 
 def _to_messages(

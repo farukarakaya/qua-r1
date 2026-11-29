@@ -104,11 +104,31 @@ def _compaction_plan(
     return to_fold, [messages[users[-1]], messages[ans]]  # latest question + answer, verbatim
 
 
+def _render_content(content: Any) -> str:
+    if isinstance(content, str):
+        return content.strip()
+    if not isinstance(content, list):
+        return ""
+    parts: list[str] = []
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type")
+        if btype == "text":
+            if text := str(block.get("text") or "").strip():
+                parts.append(text)
+        elif btype in ("image", "document", "attachment_ref"):
+            label = "attachment" if btype == "attachment_ref" else str(btype)
+            filename = str(block.get("filename") or "attachment")
+            parts.append(f"[{label}: {filename}]")
+    return "\n".join(parts)
+
+
 def _render(messages: list[dict[str, Any]], budget: int) -> str:
     lines: list[str] = []
     for m in messages:
         role = m.get("role", "?")
-        content = (m.get("content") or "").strip()
+        content = _render_content(m.get("content"))
         if not content and m.get("tool_calls"):
             calls = ", ".join(tc["function"]["name"] for tc in m["tool_calls"])
             content = f"(calls: {calls})"

@@ -36,6 +36,11 @@ dependencies = [
     "reportlab>=5.1.0",
     "svgelements>=1.9.6",
     "borsapy @ git+https://github.com/farukarakaya/borsapy.git@a7078e15691a30f61b023037b9dedf06e90e9315",
+    "dbos>=3.7.0",
+    "sqlalchemy[asyncio]>=2.1.9",
+    "psycopg[binary]>=3.3.9",
+    "alembic>=1.20.1",
+    "playwright>=1.65.2",
 ]
 
 [tool.hatch.metadata]

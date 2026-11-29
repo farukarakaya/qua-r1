@@ -48,6 +48,36 @@ def _to_tools(tools: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
     return [{"type": "function", **fn, "strict": False} for fn in function_schemas(tools)]
 
 
+def _user_content_to_input(content: Any) -> Any:
+    if not isinstance(content, list):
+        return content or ""
+    blocks: list[dict[str, Any]] = []
+    for b in content:
+        if not isinstance(b, dict):
+            continue
+        btype = b.get("type")
+        if btype == "text":
+            blocks.append({"type": "input_text", "text": b.get("text") or ""})
+        elif btype == "image" and b.get("data_b64"):
+            blocks.append(
+                {
+                    "type": "input_image",
+                    "image_url": f"data:{b['media_type']};base64,{b['data_b64']}",
+                }
+            )
+        elif btype == "document" and b.get("data_b64"):
+            blocks.append(
+                {
+                    "type": "input_file",
+                    "filename": b.get("filename") or "document.pdf",
+                    "file_data": f"data:{b['media_type']};base64,{b['data_b64']}",
+                }
+            )
+        else:
+            blocks.append(b)
+    return blocks
+
+
 def _to_input(profile: ModelProfile, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Normalized chat history -> Responses ``input`` items.
 
@@ -57,8 +87,10 @@ def _to_input(profile: ModelProfile, messages: list[dict[str, Any]]) -> list[dic
     items: list[dict[str, Any]] = []
     for m in messages:
         role = m.get("role")
-        if role in ("system", "developer", "user"):
+        if role in ("system", "developer"):
             items.append({"role": role, "content": m.get("content") or ""})
+        elif role == "user":
+            items.append({"role": "user", "content": _user_content_to_input(m.get("content"))})
         elif role == "assistant":
             native = native_items(profile, m)
             if native:

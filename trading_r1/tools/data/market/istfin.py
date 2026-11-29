@@ -18,6 +18,7 @@ from trading_r1.runtime.sources import cite_source
 from trading_r1.state.credentials import overlay
 from trading_r1.tools.data.bist import bist_ticker, istanbul
 from trading_r1.tools.data.common import Symbol, SymbolList
+from trading_r1.tools.data.wiki_port import current_wiki_port
 
 _BIST = "Borsa İstanbul via IstFin"
 _KAP = "KAP via IstFin"
@@ -188,6 +189,7 @@ class Disclosure(ProviderRow):
     summary: Text = None
     is_update: bool = Field(validation_alias="isUpdate")
     is_correction: bool = Field(validation_alias="isCorrection")
+    updated_at: Day = Field(None, validation_alias="updatedAt")
     url: Code = None
     citation: int | None = None
 
@@ -215,7 +217,7 @@ class NewsOutput(IstfinOutput):
     coverage: Coverage
 
 
-async def _news(req: NewsRequest) -> Result:
+async def fetch_news(req: NewsRequest) -> NewsOutput:
     params = req.date_params()
     params["limit"] = req.limit
     if req.symbols:
@@ -233,13 +235,20 @@ async def _news(req: NewsRequest) -> Result:
         if not isinstance(raw_cursor, str) or not re.fullmatch(r"[1-9][0-9]{0,15}", raw_cursor):
             raise ToolError("IstFin did not provide the next KAP page cursor.")
         cursor = int(raw_cursor)
-    for item in items:
+    return NewsOutput(items=items, next_cursor=cursor, coverage=coverage)
+
+
+async def _news(req: NewsRequest) -> Result:
+    output = await fetch_news(req)
+    for item in output.items:
         _cite(item)
-    as_of = items[0].published_at if items else None
-    return Result(
-        NewsOutput(items=items, next_cursor=cursor, coverage=coverage),
-        Provenance(source=_KAP, as_of=as_of),
-    )
+    as_of = output.items[0].published_at if output.items else None
+    result = Result(output, Provenance(source=_KAP, as_of=as_of))
+    if port := current_wiki_port():
+        await port.record_tool_fetch(
+            "data.market.istfin_news", req.model_dump(mode="json"), result.payload, as_of=as_of
+        )
+    return result
 
 
 class DisclosureRequest(IstfinRequest):
@@ -260,7 +269,6 @@ class Attachment(ProviderRow):
 class DisclosureDetail(Disclosure):
     content: Annotated[list[ContentBlock], hint(rows=24)]
     attachments: list[Attachment]
-    updated_at: Day = Field(None, validation_alias="updatedAt")
 
 
 class DisclosureOutput(IstfinOutput):
@@ -272,10 +280,18 @@ async def _disclosure(req: DisclosureRequest) -> Result:
     if detail.id != req.disclosure_id:
         raise ToolError("IstFin returned a different disclosure ID.")
     _cite(detail)
-    return Result(
+    result = Result(
         DisclosureOutput(disclosure=detail),
         Provenance(source=_KAP, subject=f"KAP {detail.id}", as_of=detail.published_at),
     )
+    if port := current_wiki_port():
+        await port.record_tool_fetch(
+            "data.market.istfin_disclosure",
+            req.model_dump(mode="json"),
+            result.payload,
+            as_of=detail.published_at,
+        )
+    return result
 
 
 Metric = Literal["pe", "pb", "evSales", "evEbitda", "peg"]
@@ -300,7 +316,7 @@ class RatiosOutput(IstfinOutput):
     coverage: Coverage
 
 
-async def _ratios(req: RatiosRequest) -> Result:
+async def fetch_ratios(req: RatiosRequest) -> RatiosOutput:
     ticker = _qualified_code(req.symbol)
     metrics = dict.fromkeys(req.metrics)
     params = {**req.date_params(), "limit": req.limit, "metrics": ",".join(metrics)}
@@ -313,11 +329,18 @@ async def _ratios(req: RatiosRequest) -> Result:
     rows.sort(key=lambda row: row.day)
     for row in rows:
         row.values = {metric: row.values.get(metric) for metric in metrics}
-    symbol = f"XIST:{ticker}"
-    return Result(
-        RatiosOutput(symbol=symbol, rows=rows, coverage=coverage),
-        Provenance(source=_BIST, subject=symbol, as_of=rows[-1].day),
-    )
+    return RatiosOutput(symbol=f"XIST:{ticker}", rows=rows, coverage=coverage)
+
+
+async def _ratios(req: RatiosRequest) -> Result:
+    output = await fetch_ratios(req)
+    as_of = output.rows[-1].day
+    result = Result(output, Provenance(source=_BIST, subject=output.symbol, as_of=as_of))
+    if port := current_wiki_port():
+        await port.record_tool_fetch(
+            "data.market.istfin_ratios", req.model_dump(mode="json"), result.payload, as_of=as_of
+        )
+    return result
 
 
 ISTFIN_SPECS = (

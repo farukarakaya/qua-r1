@@ -174,12 +174,13 @@ class ModelCaller:
         )
         with usage.captured() as used:
             try:
-                response = await asyncio.wait_for(
-                    self.provider.generate(
-                        messages, tools=tools or None, max_tokens=max_tokens, on_delta=on_delta
-                    ),
-                    cap,
-                )
+                with usage.reserve_request(messages, tools, max_tokens) as allowed:
+                    response = await asyncio.wait_for(
+                        self.provider.generate(
+                            messages, tools=tools or None, max_tokens=allowed, on_delta=on_delta
+                        ),
+                        cap,
+                    )
             except TimeoutError as err:
                 if call:
                     call.end("incomplete", error=err, usage=used)
@@ -260,6 +261,10 @@ class ModelCaller:
             try:
                 response = await self._attempt(work, tools, max_tokens, on_delta, cap)
             except Exception as err:  # noqa: BLE001 (classified, then acted on)
+                if isinstance(err, usage.TokenBudgetExceeded):
+                    if purpose is Purpose.OPTIONAL:
+                        return None
+                    raise
                 if isinstance(err, TimeoutError):
                     if bounded:
                         raise WrapUpDue from None
@@ -367,9 +372,10 @@ async def _recorded_completion(
     call = rec.model_call(profile, messages, settings=settings) if rec else None
     with usage.captured() as used:
         try:
-            done = await provider.complete(
-                messages, max_tokens=max_tokens, response_schema=response_schema
-            )
+            with usage.reserve_request(messages, response_schema, max_tokens) as allowed:
+                done = await provider.complete(
+                    messages, max_tokens=allowed, response_schema=response_schema
+                )
         except Exception as err:
             if call:
                 call.end("failed", error=err, usage=used)

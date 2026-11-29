@@ -23,7 +23,16 @@ from trading_r1.runtime.tool_events import emit_tool_event
 
 
 class Bibliography(Protocol):
-    def add_citation(self, url: str, title: str | None = None) -> int: ...
+    def add_citation(
+        self,
+        url: str,
+        title: str | None = None,
+        *,
+        revision_tag: str | None = None,
+        wiki_source_revision_id: str | None = None,
+    ) -> int:
+        """Add a source, optionally pinned to a wiki source revision."""
+        ...
 
     def link(self, index: int, record: str) -> None:
         """Link source `index` to the evidence record that produced it (the first one wins)."""
@@ -32,6 +41,14 @@ class Bibliography(Protocol):
 
 _active: ContextVar[Bibliography | None] = ContextVar("tr1_sources", default=None)
 _batch: ContextVar[list[tuple[Bibliography, int]] | None] = ContextVar("tr1_batch", default=None)
+_emitting_revision: ContextVar[tuple[str | None, str | None]] = ContextVar(
+    "tr1_source_revision", default=(None, None)
+)
+
+
+def source_event_revision() -> tuple[str | None, str | None]:
+    """Return the revision pin while the source event callback is running."""
+    return _emitting_revision.get()
 
 
 @contextlib.contextmanager
@@ -61,15 +78,36 @@ def in_run() -> bool:
 
 
 def cite_source(
-    url: str, title: str | None, headline: str, bibliography: Bibliography | None = None
+    url: str,
+    title: str | None,
+    headline: str,
+    bibliography: Bibliography | None = None,
+    *,
+    revision_tag: str | None = None,
+    wiki_source_revision_id: str | None = None,
 ) -> int | None:
-    """Add a source to the run's bibliography (deduped by URL) and show it in the rail: its
-    `[N]`, or None outside a run (a tool called on its own)."""
+    """Cite a source in the run's bibliography and show its number in the rail."""
     bib = bibliography or _active.get()
     if bib is None or not url:
         return None
-    index = bib.add_citation(url, title)
+    pin: dict[str, str] = {}
+    if revision_tag is not None:
+        pin["revision_tag"] = revision_tag
+    if wiki_source_revision_id is not None:
+        pin["wiki_source_revision_id"] = wiki_source_revision_id
+    if pin:
+        try:
+            index = bib.add_citation(url, title, **pin)
+        except TypeError:
+            pin.clear()
+            index = bib.add_citation(url, title)
+    else:
+        index = bib.add_citation(url, title)
     if (cited := _batch.get()) is not None:
         cited.append((bib, index))
-    emit_tool_event(events.Source(index=index, url=url, title=title or url, headline=headline))
+    token = _emitting_revision.set((pin.get("revision_tag"), pin.get("wiki_source_revision_id")))
+    try:
+        emit_tool_event(events.Source(index=index, url=url, title=title or url, headline=headline))
+    finally:
+        _emitting_revision.reset(token)
     return index

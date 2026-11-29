@@ -22,11 +22,31 @@ _PER_MESSAGE_OVERHEAD_TOKENS = 4
 _REASONING_ITEMS = frozenset({"thinking", "redacted_thinking", "reasoning"})
 
 
+def _list_content_chars(blocks: list[Any]) -> int:
+    total = 0
+    for b in blocks:
+        if isinstance(b, dict):
+            btype = b.get("type")
+            if btype == "text":
+                total += len(b.get("text") or "")
+            elif btype == "image":
+                total += 4_000
+            elif btype == "document":
+                total += min(max(len(b.get("data_b64") or "") // 8, 4_000), 64_000)
+            else:
+                total += len(json.dumps(b, ensure_ascii=False))
+        else:
+            total += len(json.dumps(b, ensure_ascii=False))
+    return total
+
+
 def _message_chars(message: dict[str, Any]) -> int:
     total = 0
     content = message.get("content")
     if isinstance(content, str):
         total += len(content)
+    elif isinstance(content, list):
+        total += _list_content_chars(content)
     elif content is not None:
         total += len(json.dumps(content, ensure_ascii=False))
     tcs = message.get("tool_calls")

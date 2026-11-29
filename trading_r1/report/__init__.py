@@ -5,6 +5,13 @@
 
 from trading_r1.report.html import render_html
 from trading_r1.report.pdf import PdfTextError, render_pdf
-from trading_r1.report.snapshot import ReportSnapshot, snapshot_from_session
+from trading_r1.report.snapshot import ReportSnapshot, snapshot_from_session, snapshot_from_turn
 
-__all__ = ["PdfTextError", "ReportSnapshot", "render_html", "render_pdf", "snapshot_from_session"]
+__all__ = [
+    "PdfTextError",
+    "ReportSnapshot",
+    "render_html",
+    "render_pdf",
+    "snapshot_from_session",
+    "snapshot_from_turn",
+]

@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, FiniteFloat
 from trading_r1.contract.spec import Output, Provenance, Result, ToolError, ToolSpec, hint
 from trading_r1.tools.data import bist
 from trading_r1.tools.data.common import Symbol
+from trading_r1.tools.data.wiki_port import current_wiki_port
 
 _STATEMENTS = {
     "balance_sheet": "get_balance_sheet",
@@ -316,10 +317,15 @@ async def _handler(req: BistDataRequest) -> Result:
         notes.append("Native İş Yatırım line items and reporting periods; not normalized SEC data.")
     if note := _NOTES.get(dataset):
         notes.append(note)
-    return Result(
+    result = Result(
         BistDataOutput(dataset=dataset, symbol=subject if ticker else None, rows=rows, notes=notes),
         Provenance(source=source, subject=subject, view=dataset),
     )
+    if port := current_wiki_port():
+        await port.record_tool_fetch(
+            "data.market.bist", req.model_dump(mode="json"), result.payload
+        )
+    return result
 
 
 SPEC = ToolSpec(

@@ -247,6 +247,31 @@ They are not shared memory.
 
 ## Configuration
 
+### YAML configuration
+
+Copy [qua.example.yaml](qua.example.yaml) to `qua.yaml` and edit only the keys you need. Select it with `--config qua.yaml` or `TR1_CONFIG`:
+
+```sh
+uv run trading-r1 --config qua.yaml
+uv run trading-r1 --config qua.yaml serve
+uv run trading-r1 --config qua.yaml --env-file .env saas dev
+```
+
+`saas dev` runs migrations, the API, and the worker with dev auth; in production run `saas migrate`, `saas api`, and `saas worker` separately (news crawls also require Chromium and a display or Xvfb).
+
+| YAML section | Configures |
+|---|---|
+| `env` | Paths, terminal profile (`TR1_PROFILE`), logging, and credential references |
+| `profiles` | Named analyst, `reader`, wiki, and OCR models (inline alternative to providers JSON) |
+| `runtime` | Generation, retries, compaction, fetching, local scheduler, and delivery limits |
+| `saas` | PostgreSQL, API/OIDC, tools, DBOS queues, wiki feeds/schedules, and token budgets |
+
+Precedence is `built-in defaults < legacy JSON < YAML < .env < exported shell variables`; CLI `--profile`, `--host`, and `--port` override file settings. The terminal loads `.env` only with `--env-file`, while `saas` commands load `./.env` by default when `--env-file` is omitted. Move non-secret settings out of `.env` if you want YAML values to take effect.
+
+Use `${NAME}` for required env vars or `${NAME:-fallback}` for defaults; relative paths resolve against the YAML file directory. Invalid YAML, duplicate keys, and unknown fields fail fast without echoing secret values. For hosted runs, `saas.per_run_timeout_s` and `saas.per_run_tool_limit` override `runtime.limits`, and `saas.wiki_*_model_profile` fall back to `saas.wiki_model_profile`. Saved UI preferences, channels, and schedules stay in their existing stores. Restart processes after config changes.
+
+### Environment and existing JSON files
+
 Keys are read from the environment, then from `~/.trading-r1/credentials.json`. Settings, channels
 and model profiles are in the same folder (`TR1_HOME` moves it).
 

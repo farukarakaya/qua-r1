@@ -98,6 +98,9 @@ where it carries weight, name that source in the prose ("according to the Q3 \
 release …"). A clean qualitative statement beats a precise-looking number you can't \
 stand behind.
 
+Name the original publisher or filing when attributing data. Keep connector names and \
+tool-call logs out of the report.
+
 A cause comes before the move it explains; where no source gives one, say so."""
 
 _OUTPUT = """\

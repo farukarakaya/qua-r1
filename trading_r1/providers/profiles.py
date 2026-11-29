@@ -32,6 +32,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from trading_r1.providers.builtins import builtin_profiles, supplied_provider
 from trading_r1.state import credentials
+from trading_r1.state.config_file import config_from_env
 from trading_r1.state.paths import state_dir
 from trading_r1.state.settings import persisted_backbone
 
@@ -148,11 +149,21 @@ def default_providers_file() -> Path:
     return Path(env).expanduser() if env else state_dir() / "providers.json"
 
 
-def _layers(path: str | Path | None) -> list[dict[str, Any]]:
-    """The providers file: an explicit ``path``, else
-    this machine's."""
-    paths = [Path(path) if path is not None else default_providers_file()]
-    return [_read_file(p) for p in paths if p.exists()]
+def _layers(path: str | Path | None, env: Mapping[str, str] | None = None) -> list[dict[str, Any]]:
+    """Load explicit deployment profiles; hosted scopes exclude implicit machine files."""
+    source = credentials.overlay() if env is None else env
+    if path is not None:
+        return [_read_file(Path(path))] if Path(path).exists() else []
+    if credentials.is_scoped() or env is not None:
+        # Explicit env or hosted scopes may load a configured file, never the user's implicit file.
+        configured = source.get("TR1_PROVIDERS_CONFIG", "").strip()
+        layers = [_read_file(Path(configured).expanduser())] if configured else []
+    else:
+        file = default_providers_file()
+        layers = [_read_file(file)] if file.exists() else []
+    if document := config_from_env(source):
+        layers.append({"profiles": document["profiles"]})
+    return layers
 
 
 def load_profiles(
@@ -164,7 +175,7 @@ def load_profiles(
     profile raises :class:`ProfileSelectionError`."""
     raw: dict[str, dict[str, Any]] = {k: dict(v) for k, v in _BUILTIN_PROFILES.items()}
 
-    for layer in _layers(path):
+    for layer in _layers(path, env):
         named = layer.get("profiles") or {}
         if not isinstance(named, dict):
             raise ProfileSelectionError('the providers file\'s "profiles" must be an object')
@@ -237,9 +248,9 @@ NO_MODEL = (
 )
 
 
-def _file_default(path: str | Path | None) -> str | None:
+def _file_default(path: str | Path | None, env: Mapping[str, str] | None = None) -> str | None:
     """The ``"default"`` selection of the last providers file that sets one."""
-    return next((d for layer in reversed(_layers(path)) if (d := layer.get("default"))), None)
+    return next((d for layer in reversed(_layers(path, env)) if (d := layer.get("default"))), None)
 
 
 def default_backbone_choice(
@@ -265,10 +276,10 @@ def default_backbone_choice(
 
     if env_sel := _explicit(e.get("TR1_PROFILE"), "TR1_PROFILE"):
         return env_sel, "env"
-    persisted = persisted_backbone()  # sticky /model choice; fail-soft (ignored if not a backbone)
+    persisted = None if credentials.is_scoped() else persisted_backbone()
     if persisted and persisted in names:
         return persisted, "chosen"
-    if file_sel := _explicit(_file_default(path), 'file "default"'):
+    if file_sel := _explicit(_file_default(path, e), 'file "default"'):
         return file_sel, "file"
     usable = {r["name"] for r in rows if r["configured"]}
     if (provider := supplied_provider(e, usable)) is not None:

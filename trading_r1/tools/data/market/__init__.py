@@ -20,6 +20,7 @@ from trading_r1.tools.data.market import (
     sectors,
     symbol_search,
     volatility,
+    wiki,
 )
 
 MARKET_DATA_SPECS = [
@@ -55,4 +56,5 @@ __all__ = [
     "sectors",
     "symbol_search",
     "volatility",
+    "wiki",
 ]

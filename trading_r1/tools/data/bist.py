@@ -5,12 +5,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import datetime as dt
 import json
 import math
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from threading import Lock
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -30,6 +33,19 @@ _POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bist")
 _SCREEN_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bist-screen")
 _SCREEN_SESSION_LOCK = Lock()
 _EVDS_LOCK = Lock()
+_bypass_screen_cache: ContextVar[bool] = ContextVar("tr1_bist_bypass_screen_cache", default=False)
+
+
+@contextlib.contextmanager
+def disable_screen_cache() -> Iterator[None]:
+    """Bypass the shared borsapy screener cache within the active context."""
+    token = _bypass_screen_cache.set(True)
+    try:
+        yield
+    finally:
+        _bypass_screen_cache.reset(token)
+
+
 _TRY_FX = re.compile(r"^([A-Z]{3})[-/_]?TRY$")
 
 SCREEN_SOURCE = "İş Yatırım stock screener via borsapy"
@@ -95,7 +111,8 @@ async def run[T](subject: str, dataset: str, fetch: Callable[[Any], T]) -> T:
         except Exception:
             raise ToolError(f"borsapy could not fetch {dataset} for {subject}.") from None
 
-    return await asyncio.get_running_loop().run_in_executor(_POOL, call)
+    ctx = contextvars.copy_context()
+    return await asyncio.get_running_loop().run_in_executor(_POOL, ctx.run, call)
 
 
 async def fetch_turkey_macro(
@@ -174,7 +191,12 @@ def _finite_number(value: Any) -> float | None:
 
 
 def _screen_metric(
-    provider: Any, metric: str, sector_id: str | None, recommendation: str | None
+    provider: Any,
+    metric: str,
+    sector_id: str | None,
+    recommendation: str | None,
+    *,
+    use_cache: bool = True,
 ) -> dict[str, tuple[str, float | None]]:
     criterion = _SCREEN_CRITERIA[metric]
     payload = {
@@ -187,7 +209,7 @@ def _screen_metric(
     }
     # Do not use borsapy's parsed cache: a missing `d` field is cached there as an empty list.
     key = f"qua-r1:bist-screen:{json.dumps(payload, sort_keys=True)}"
-    if (cached := provider._cache_get(key)) is not None:
+    if use_cache and (cached := provider._cache_get(key)) is not None:
         return cached
     try:
         response = provider._post(
@@ -222,7 +244,8 @@ def _screen_metric(
         raise ToolError(f"{SCREEN_SOURCE} could not fetch {metric}.") from None
     if metric == "market_cap_usd" and not rows and not sector_id and not recommendation:
         raise ToolError(f"{SCREEN_SOURCE} returned an empty BIST universe.")
-    provider._cache_set(key, rows, 900)
+    if use_cache:
+        provider._cache_set(key, rows, 900)
     return rows
 
 
@@ -235,6 +258,7 @@ def _screen_stocks(
 ) -> tuple[list[dict[str, Any]], list[str]]:
     from borsapy._providers.isyatirim_screener import get_screener_provider
 
+    use_cache = not _bypass_screen_cache.get()
     members = None
     if index:
         name = index.upper().replace(" ", "").removeprefix("XIST:")
@@ -249,7 +273,9 @@ def _screen_stocks(
 
     # İş Yatırım intersects criteria even with required=False. Left-join separate requests
     # onto the market-cap universe, keeping outages distinct from missing observations.
-    universe = _screen_metric(provider, "market_cap_usd", sector_id, recommendation)
+    universe = _screen_metric(
+        provider, "market_cap_usd", sector_id, recommendation, use_cache=use_cache
+    )
     rows = {
         ticker: {
             "symbol": f"XIST:{ticker}",
@@ -265,7 +291,7 @@ def _screen_stocks(
 
     def fetch(metric: str) -> dict[str, tuple[str, float | None]] | None:
         try:
-            return _screen_metric(provider, metric, sector_id, recommendation)
+            return _screen_metric(provider, metric, sector_id, recommendation, use_cache=use_cache)
         except ToolError:
             if metric in required:
                 raise

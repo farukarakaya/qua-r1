@@ -36,11 +36,13 @@ async def compact_before_turn(
     config: RuntimeConfig,
     emit: Callable[[str, dict[str, Any]], None],
     overhead: int = 0,
+    failure_key: str | None = None,
 ) -> None:
     """Summarize the session's history when it, with the new question and the ``overhead`` of
     tokens each request carries beside them (system prompt, tool schemas), is past the threshold."""
+    key = failure_key or session_id
     threshold = compact_at(profile, config.recovery)
-    if threshold is None or _failures.get(session_id, 0) >= _MAX_FAILURES:
+    if threshold is None or _failures.get(key, 0) >= _MAX_FAILURES:
         return
     history = store.history(session_id) or []
     before = overhead + estimate_tokens([*history, {"role": "user", "content": question}])
@@ -51,10 +53,10 @@ async def compact_before_turn(
     with recorder.bind(store.recording(session_id)):
         new_history, stats = await summarize_history(history, profile=profile, config=config)
     if not stats.get("compacted"):
-        _failures[session_id] = _failures.get(session_id, 0) + 1
+        _failures[key] = _failures.get(key, 0) + 1
         events.send(emit, events.Compaction(stage="failed", how="summary", tokens_before=before))
         return
-    _failures.pop(session_id, None)
+    _failures.pop(key, None)
     store.compact(session_id, new_history, stats, trigger="auto")
     after = overhead + estimate_tokens([*new_history, {"role": "user", "content": question}])
     events.send(

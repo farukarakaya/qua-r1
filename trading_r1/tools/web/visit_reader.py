@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
 from trading_r1.providers import ModelProfile
 from trading_r1.runtime.model_call import completion
 from trading_r1.runtime.session.recorder import redact
-from trading_r1.state.runtime_config import RuntimeConfig, runtime_config
+from trading_r1.state.runtime_config import RuntimeConfig
 
 
 class ReaderOutput(BaseModel):
@@ -56,7 +56,7 @@ async def read_page(
     config: RuntimeConfig,
 ) -> dict[str, Any]:
     """Run the reader-model extraction over page text."""
-    snippet = text[: runtime_config().reader.char_budget]
+    snippet = text[: config.reader.char_budget]
     user = (f"Research goal: {goal}\n\n" if goal else "") + f"Webpage content:\n\n{snippet}"
     try:
         resp = await completion(

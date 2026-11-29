@@ -16,14 +16,112 @@ are not counted.
 from __future__ import annotations
 
 import contextlib
+import json
 from collections.abc import Iterator
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any
 
 Usage = dict[str, dict[str, int]]  # profile -> {"calls", "prompt", "completion"}
 
 # the meters open in this context, outermost first: a call is counted in every one
 _meter: ContextVar[tuple[Usage, ...]] = ContextVar("tr1_usage", default=())
+
+
+class TokenBudgetExceeded(Exception):
+    """The run cannot reserve another model request."""
+
+
+@dataclass
+class TokenBudget:
+    limit: int
+    charged: int = 0
+    unknown: bool = False
+    attempted: bool = False
+
+
+_budget: ContextVar[TokenBudget | None] = ContextVar("tr1_token_budget", default=None)
+_request_usage: ContextVar[list[int | None] | None] = ContextVar("tr1_request_usage", default=None)
+
+
+@contextlib.contextmanager
+def bounded(limit: int) -> Iterator[TokenBudget]:
+    budget = TokenBudget(limit)
+    token = _budget.set(budget)
+    try:
+        yield budget
+    finally:
+        _budget.reset(token)
+
+
+def _strip_content_for_estimate(content: Any) -> tuple[Any, int]:
+    if not isinstance(content, list):
+        return content, 0
+    extra_tokens = 0
+    blocks: list[Any] = []
+    for b in content:
+        if isinstance(b, dict) and b.get("type") in ("image", "document") and "data_b64" in b:
+            btype = b.get("type")
+            data_len = len(str(b.get("data_b64") or ""))
+            if btype == "image":
+                extra_tokens += 1_000
+            else:
+                extra_tokens += min(max(data_len // 32, 1_000), 16_000)
+            blocks.append({k: ("<b64>" if k == "data_b64" else v) for k, v in b.items()})
+        else:
+            blocks.append(b)
+    return blocks, extra_tokens
+
+
+def _estimate_input_tokens(messages: list[dict[str, Any]], schema: Any) -> int:
+    """Estimate input tokens conservatively without inflating base64 or native reasoning."""
+    extra_tokens = 0
+    cleaned: list[Any] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            cleaned.append(msg)
+            continue
+        stripped: dict[str, Any] = {}
+        for k, v in msg.items():
+            if k == "_native":
+                continue
+            if k == "content":
+                norm_content, add = _strip_content_for_estimate(v)
+                extra_tokens += add
+                stripped[k] = norm_content
+            else:
+                stripped[k] = v
+        cleaned.append(stripped)
+    payload_bytes = len(json.dumps((cleaned, schema), ensure_ascii=False).encode())
+    return (payload_bytes + 3) // 4 + 64 + extra_tokens
+
+
+@contextlib.contextmanager
+def reserve_request(messages: list[dict[str, Any]], schema: Any, max_tokens: int) -> Iterator[int]:
+    """Reserve estimated input and bounded output before a billable request starts."""
+    budget = _budget.get()
+    if budget is None:
+        yield max_tokens
+        return
+
+    input_bound = _estimate_input_tokens(messages, schema)
+    allowed = min(max_tokens, budget.limit - budget.charged - input_bound)
+    if allowed <= 0:
+        raise TokenBudgetExceeded("Run does not have enough tokens for another model request.")
+    reservation = input_bound + allowed
+    budget.charged += reservation
+    budget.attempted = True
+    counts: list[int | None] = []
+    token = _request_usage.set(counts)
+    try:
+        yield allowed
+    finally:
+        _request_usage.reset(token)
+        reported = sum(count for count in counts if count is not None)
+        if not counts or None in counts:
+            budget.unknown = True
+            reported = max(reservation, reported)
+        budget.charged += reported - reservation
 
 
 @contextlib.contextmanager
@@ -58,6 +156,10 @@ def record(profile: str, prompt: int | None, completion: int | None) -> None:
     the call is still counted)."""
     if (calls := _capture.get()) is not None and (prompt is not None or completion is not None):
         calls.append({"prompt_tokens": prompt or 0, "completion_tokens": completion or 0})
+    if (request_usage := _request_usage.get()) is not None:
+        request_usage.append(
+            prompt + completion if prompt is not None and completion is not None else None
+        )
     for usage in _meter.get():
         row = usage.setdefault(profile, {"calls": 0, "prompt": 0, "completion": 0})
         row["calls"] += 1
@@ -68,6 +170,10 @@ def record(profile: str, prompt: int | None, completion: int | None) -> None:
 def record_openai(profile: str, response: Any) -> None:
     """Counts from an OpenAI-style response or stream chunk (Chat Completions or Responses)."""
     usage = getattr(response, "usage", None)
-    prompt = getattr(usage, "prompt_tokens", None) or getattr(usage, "input_tokens", None)
-    completion = getattr(usage, "completion_tokens", None) or getattr(usage, "output_tokens", None)
+    prompt = getattr(usage, "prompt_tokens", None)
+    completion = getattr(usage, "completion_tokens", None)
+    if prompt is None:
+        prompt = getattr(usage, "input_tokens", None)
+    if completion is None:
+        completion = getattr(usage, "output_tokens", None)
     record(profile, prompt, completion)

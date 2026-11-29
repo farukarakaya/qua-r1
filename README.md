@@ -68,9 +68,12 @@ servers and gateways, see [Custom model endpoints](docs/custom-model-endpoints.m
 ```bash
 uv run trading-r1                                          # open the terminal
 uv run trading-r1 -e .env                                  # load settings from .env
+uv run trading-r1 --config qua.yaml                       # load YAML configuration
 uv run trading-r1 "What's NVDA's last quarterly revenue?"  # and ask a first question
 uv run trading-r1 --mode analytical                        # start in a mode
 ```
+
+Copy [qua.example.yaml](qua.example.yaml) to `qua.yaml` to configure model profiles, runtime limits, and hosted SaaS settings for terminal or `saas` commands. Keep credentials in environment variables or `--env-file .env`; see [YAML configuration](MANUAL.md#yaml-configuration).
 
 | Key | Does |
 |---|---|

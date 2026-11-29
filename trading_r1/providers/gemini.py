@@ -57,6 +57,26 @@ def _to_tools(tools: list[dict[str, Any]] | None) -> list[types.Tool] | None:
     return [types.Tool(function_declarations=decls)] if decls else None
 
 
+def _user_parts(content: Any) -> list[types.Part]:
+    if not isinstance(content, list):
+        return [types.Part(text=content or "")]
+    parts: list[types.Part] = []
+    for b in content:
+        if not isinstance(b, dict):
+            continue
+        btype = b.get("type")
+        if btype == "text":
+            parts.append(types.Part(text=b.get("text") or ""))
+        elif btype in ("image", "document") and b.get("data_b64"):
+            parts.append(
+                types.Part.from_bytes(
+                    data=base64.b64decode(b["data_b64"]),
+                    mime_type=b["media_type"],
+                )
+            )
+    return parts or [types.Part(text="")]
+
+
 def _to_contents(messages: list[dict[str, Any]]) -> tuple[str | None, list[types.Content]]:
     """Normalized chat history -> (system_instruction, contents).
 
@@ -89,9 +109,7 @@ def _to_contents(messages: list[dict[str, Any]]) -> tuple[str | None, list[types
             continue
         flush_results()
         if role == "user":
-            contents.append(
-                types.Content(role="user", parts=[types.Part(text=m.get("content") or "")])
-            )
+            contents.append(types.Content(role="user", parts=_user_parts(m.get("content"))))
         elif role == "assistant":
             parts: list[types.Part] = []
             if m.get("content"):

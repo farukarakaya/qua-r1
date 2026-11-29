@@ -13,6 +13,8 @@ node_modules/
 # Environment
 .env
 .env.*
+/qua.yaml
+/qua.local.yaml
 
 # Local report downloads
 custom_report_feed/
@@ -21,3 +23,6 @@ custom_report_feed/
 .idea/
 .vscode/
 .DS_Store
+
+# Archify artifacts
+.archify/

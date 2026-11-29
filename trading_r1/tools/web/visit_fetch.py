@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import io
 import ipaddress
 import socket
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 import httpx
@@ -92,6 +94,19 @@ class BlockedAddressError(Exception):
     """The page is on this machine or a private network: not a public page to read."""
 
 
+_pin_public_fetches: ContextVar[bool] = ContextVar("tr1_pin_public_fetches", default=False)
+
+
+@contextlib.contextmanager
+def pin_public_fetches() -> Iterator[None]:
+    """Require the hosted run to connect only to validated public addresses."""
+    token = _pin_public_fetches.set(True)
+    try:
+        yield
+    finally:
+        _pin_public_fetches.reset(token)
+
+
 def _non_public(address: str) -> bool:
     ip = ipaddress.ip_address(address.split("%")[0])
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
@@ -125,10 +140,45 @@ async def _resolve(host: str) -> list[str]:
     return [str(info[4][0]) for info in infos]
 
 
+class _PublicTransport(httpx.AsyncBaseTransport):
+    def __init__(self) -> None:
+        # A pinned connection must not be reused for a different DNS name at the same IP.
+        self._transport = httpx.AsyncHTTPTransport(limits=httpx.Limits(max_keepalive_connections=0))
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        host = request.url.raw_host.decode("ascii")
+        try:
+            addresses = [host] if _is_ip(host) else await _resolve(host)
+        except OSError as exc:
+            raise httpx.ConnectError("Could not resolve public address.", request=request) from exc
+        if not addresses or any(_non_public(address) for address in addresses):
+            raise BlockedAddressError(host)
+        last_error: httpx.TransportError | None = None
+        for address in dict.fromkeys(addresses):
+            pinned = httpx.Request(
+                request.method,
+                request.url.copy_with(host=address),
+                headers=request.headers,
+                stream=request.stream,
+                extensions={**request.extensions, "sni_hostname": host},
+            )
+            try:
+                return await self._transport.handle_async_request(pinned)
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                last_error = exc
+        raise httpx.ConnectError(
+            "Could not connect to public address.", request=request
+        ) from last_error
+
+    async def aclose(self) -> None:
+        await self._transport.aclose()
+
+
 async def _fetch_once(url: str, timeout: float) -> FetchedPage:
     """One GET -> extracted text; retryable failures carry a ``retryable:`` prefix."""
     import trafilatura
 
+    pinned = _pin_public_fetches.get()
     try:
         async with asyncio.timeout(timeout):
             async with (
@@ -136,7 +186,9 @@ async def _fetch_once(url: str, timeout: float) -> FetchedPage:
                     follow_redirects=True,
                     timeout=timeout,
                     headers=_FETCH_HEADERS,
-                    event_hooks={"request": [_public_only]},
+                    event_hooks=None if pinned else {"request": [_public_only]},
+                    transport=_PublicTransport() if pinned else None,
+                    trust_env=not pinned,
                 ) as client,
                 client.stream("GET", url) as resp,
             ):

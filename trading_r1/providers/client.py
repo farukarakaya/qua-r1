@@ -54,6 +54,38 @@ def client_for(profile: ModelProfile) -> AsyncOpenAI:
     )
 
 
+def _normalize_chat_content(content: Any) -> Any:
+    if not isinstance(content, list):
+        return content
+    blocks: list[dict[str, Any]] = []
+    for b in content:
+        if not isinstance(b, dict):
+            continue
+        btype = b.get("type")
+        if btype == "text":
+            blocks.append({"type": "text", "text": b.get("text") or ""})
+        elif btype == "image" and b.get("data_b64"):
+            blocks.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{b['media_type']};base64,{b['data_b64']}"},
+                }
+            )
+        elif btype == "document" and b.get("data_b64"):
+            blocks.append(
+                {
+                    "type": "file",
+                    "file": {
+                        "filename": b.get("filename") or "document.pdf",
+                        "file_data": f"data:{b['media_type']};base64,{b['data_b64']}",
+                    },
+                }
+            )
+        else:
+            blocks.append(b)
+    return blocks
+
+
 def build_create_kwargs(
     profile: ModelProfile,
     messages: list[dict[str, Any]],
@@ -76,7 +108,14 @@ def build_create_kwargs(
     g = profile.generation
     # Strip "_"-prefixed history keys (opaque provider state, e.g. another provider's
     # "_native" threading items): they're not valid wire fields for Chat Completions.
-    messages = [{k: v for k, v in m.items() if not k.startswith("_")} for m in messages]
+    messages = [
+        {
+            k: (_normalize_chat_content(v) if k == "content" and m.get("role") == "user" else v)
+            for k, v in m.items()
+            if not k.startswith("_")
+        }
+        for m in messages
+    ]
     kwargs: dict[str, Any] = {
         "model": profile.model,
         "messages": messages,

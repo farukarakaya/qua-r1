@@ -54,6 +54,8 @@ main{max-width:46rem;margin:0 auto;padding:2.5rem 1rem 4rem}
 "Segoe UI",Helvetica,Arial,sans-serif}
 .logo{display:block;height:3.6rem;max-width:100%;width:auto;margin:0 0 1.8rem}
 .logo [stroke="#E2E2E2"]{stroke:var(--dots)}
+.brand-qua{margin:0 0 1.4rem;font:700 1.25rem/1 ui-sans-serif,system-ui,-apple-system,
+"Segoe UI",Helvetica,Arial,sans-serif;letter-spacing:.04em;color:var(--brandink)}
 .kicker{margin:0;color:var(--muted);font-size:.8rem;letter-spacing:.08em;text-transform:uppercase}
 .question{margin:.4rem 0 1rem;font-size:1.1rem;color:var(--muted);font-style:italic}
 .meta{display:flex;flex-wrap:wrap;gap:.3rem 1.6rem;margin:0 0 2rem;padding:.8rem 0;
@@ -163,7 +165,15 @@ def _esc(value: object) -> str:
     return html.escape(str(value), quote=True)
 
 
-def render_html(snap: ReportSnapshot, *, links: Literal["web", "cited"] = "web") -> str:
+_QUA_HEADER_BRAND = '<p class="brand-qua">Qua</p>'
+
+
+def render_html(
+    snap: ReportSnapshot,
+    *,
+    links: Literal["web", "cited"] = "web",
+    brand: Literal["trading-r1", "qua"] = "trading-r1",
+) -> str:
     """The report as an HTML document. ``links="cited"`` (a page that is sent to someone) keeps
     only the links to pages the report cites; ``"web"`` keeps every http(s) link."""
     cited = link_scope(snap, links)
@@ -226,16 +236,18 @@ def render_html(snap: ReportSnapshot, *, links: Literal["web", "cited"] = "web")
     if len(sections) > 1:
         entries = "".join(f'<li><a href="#{i}">{_esc(t)}</a></li>' for i, t in sections)
         contents = f'<nav class="contents" aria-label="Contents"><ol>{entries}</ol></nav>'
+    header_logo = _LOGO if brand == "trading-r1" else _QUA_HEADER_BRAND
+    footer_links = f'<p class="links">{_LINKS}</p>' if brand == "trading-r1" else ""
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
         '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; '
         "style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">"
         f"<title>{_esc(title)}</title><style>{_CSS}</style></head><body><main>"
-        f'<header id="top">{_LOGO}<p class="kicker">Research report</p>'
+        f'<header id="top">{header_logo}<p class="kicker">Research report</p>'
         f'<p class="question">{_esc(snap.question)}</p><dl class="meta">{facts}</dl></header>'
         f'{contents}<article>{body}</article>{sources}{data}<a class="top" href="#top">Top</a>'
-        f'<footer><p class="links">{_LINKS}</p>{_esc(DISCLAIMER)}</footer>'
+        f"<footer>{footer_links}{_esc(DISCLAIMER)}</footer>"
         "</main></body></html>"
     )
 

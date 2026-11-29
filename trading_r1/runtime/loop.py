@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 from trading_r1.contract import events
 from trading_r1.providers.base import AssistantTurn, tool_arguments
+from trading_r1.providers.usage import TokenBudgetExceeded
 from trading_r1.runtime.checkpoint import DecisionCheckpoint, DecisionNotes
 from trading_r1.runtime.context_budget import estimate_tokens, schema_tokens
 from trading_r1.runtime.dispatch import DispatchResult, dispatch_json_args
@@ -119,6 +120,10 @@ class Run:
             # from what it has rather than ending with none.
             if state.rounds and (
                 state.rounds >= limits.max_rounds
+                or (
+                    limits.max_tool_calls is not None
+                    and len(state.tool_log) >= limits.max_tool_calls
+                )
                 or asyncio.get_running_loop().time() >= state.wrap_up_at
             ):
                 await self.wrap_up()
@@ -199,6 +204,8 @@ class Run:
             state.error = CONTEXT_FULL
             self.send(events.RunError(error=CONTEXT_FULL))
             return None
+        except TokenBudgetExceeded:
+            raise
         except Exception as exc:  # noqa: BLE001 (backstop; recovery normally returns None)
             state.termination = Termination.ERROR
             state.error = recorder.failure_text(exc)
@@ -215,9 +222,22 @@ class Run:
     async def tool_step(self, turn: AssistantTurn) -> None:
         """Dispatch the message's calls and append their results."""
         state = self.state
+        max_calls = self.cfg.limits.max_tool_calls
         notes: DecisionNotes | None = None
         checkpoint_call_id = ""
         for tc in turn.tool_calls:
+            if max_calls is not None and len(state.tool_log) >= max_calls:
+                state.messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": "Error: per-run tool call limit reached.",
+                    }
+                )
+                state.tool_log.append(
+                    {"name": tc.name, "args": {}, "ok": False, "error": "tool_limit_reached"}
+                )
+                continue
             result = await self._execute(tc)
             message = result.to_message(tc.id)
             if result.ok and result.name == "update_plan":
@@ -370,6 +390,10 @@ class Run:
         at = (
             Termination.MAX_ROUNDS
             if state.rounds >= self.cfg.limits.max_rounds
+            or (
+                self.cfg.limits.max_tool_calls is not None
+                and len(state.tool_log) >= self.cfg.limits.max_tool_calls
+            )
             else Termination.TIMEOUT
         )
         self.send(events.Phase(label="report"))
@@ -378,6 +402,8 @@ class Run:
             response = await self.agent.caller.turn(
                 [*self.model_messages(), prompt], None, purpose=Purpose.FINAL, keep_recent=0
             )
+        except TokenBudgetExceeded:
+            raise
         except Exception:  # noqa: BLE001 (best-effort)
             _LOG.warning("wrap-up call failed; the run ends at its %s", at.value, exc_info=True)
             state.termination = at

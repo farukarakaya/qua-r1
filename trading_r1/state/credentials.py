@@ -21,6 +21,7 @@ import logging
 import os
 import re
 from collections.abc import Iterator, Mapping
+from contextvars import ContextVar
 from typing import Any
 
 from trading_r1.state.fileio import (
@@ -40,6 +41,22 @@ MAX_VALUE = 8192
 
 _cache: tuple[tuple[Any, ...], dict[str, str]] | None = None
 _warned: set[str] = set()
+_scoped_env: ContextVar[Mapping[str, str] | None] = ContextVar("tr1_scoped_env", default=None)
+
+
+def is_scoped() -> bool:
+    """Whether an explicit request-scoped credential mapping is active."""
+    return _scoped_env.get() is not None
+
+
+@contextlib.contextmanager
+def scoped(env: Mapping[str, str]) -> Iterator[None]:
+    """Bind an explicit credential mapping for the current async/thread context."""
+    token = _scoped_env.set(dict(env))
+    try:
+        yield
+    finally:
+        _scoped_env.reset(token)
 
 
 class CredentialsError(Exception):
@@ -107,6 +124,8 @@ def problem() -> str | None:
 def overlay(env: Mapping[str, str] | None = None) -> dict[str, str]:
     """``env`` (default the process environment) with the store's values where it has none. An
     unusable store is reported once in the log and contributes nothing."""
+    if env is None and (scoped_env := _scoped_env.get()) is not None:
+        return dict(scoped_env)
     base = dict(os.environ if env is None else env)
     try:
         stored = read_store()

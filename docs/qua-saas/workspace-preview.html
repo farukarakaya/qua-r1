@@ -1,0 +1,1296 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Qua Research Workspace Preview</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      font-family: "Inter", system-ui, -apple-system, sans-serif;
+    }
+    body {
+      margin: 0;
+      padding: 20px 16px;
+      background: light-dark(#eef2f0, #0c1011);
+      color: light-dark(#182625, #edf4f1);
+    }
+    #qua-workspace-preview {
+      --qua-bg: light-dark(#f8faf9, #131819);
+      --qua-surface: light-dark(#ffffff, #1a2021);
+      --qua-nav: light-dark(#f1f5f3, #171d1e);
+      --qua-text: light-dark(#182625, #edf4f1);
+      --qua-muted: light-dark(#526662, #a9bcb6);
+      --qua-border: light-dark(#d8e3de, #354443);
+      --qua-accent: light-dark(#146453, #8cdbc4);
+      --qua-accent-text: light-dark(#ffffff, #142f27);
+      --qua-accent-soft: light-dark(#e2f3ec, #223a34);
+      --qua-warning: light-dark(#854b18, #edbc85);
+      --qua-warning-soft: light-dark(#fff1df, #382b21);
+      --qua-danger: light-dark(#8f2424, #f4a4a4);
+      --qua-danger-soft: light-dark(#fdecec, #3b2022);
+      container: qua-workspace / inline-size;
+      max-inline-size: 1180px;
+      margin: 0 auto;
+      overflow-wrap: anywhere;
+      border: 1px solid var(--qua-border);
+      border-radius: 14px;
+      background: var(--qua-bg);
+      color: var(--qua-text);
+      font: 14px/1.5 "Inter", system-ui, -apple-system, sans-serif;
+    }
+    #qua-workspace-preview * { box-sizing: border-box; }
+    #qua-workspace-preview [hidden] { display: none !important; }
+    #qua-workspace-preview h2,
+    #qua-workspace-preview h3,
+    #qua-workspace-preview p,
+    #qua-workspace-preview ol,
+    #qua-workspace-preview dl,
+    #qua-workspace-preview dd { margin: 0; }
+    #qua-workspace-preview .qua-bar {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 14px 24px;
+      min-height: 63px;
+      padding: 12px 18px;
+      background: var(--qua-surface);
+      border-block-end: 1px solid var(--qua-border);
+      border-radius: 14px 14px 0 0;
+    }
+    #qua-workspace-preview .qua-brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 19px;
+      font-weight: 720;
+      letter-spacing: -.04em;
+    }
+    #qua-workspace-preview .qua-mark {
+      display: grid;
+      place-items: center;
+      inline-size: 29px;
+      block-size: 29px;
+      border-radius: 8px;
+      background: var(--qua-accent);
+      color: var(--qua-accent-text);
+    }
+    #qua-workspace-preview svg { inline-size: 15px; block-size: 15px; flex: none; }
+    #qua-workspace-preview .qua-workspace {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px 8px;
+      color: var(--qua-muted);
+      font-size: 12px;
+    }
+    #qua-workspace-preview select,
+    #qua-workspace-preview textarea,
+    #qua-workspace-preview button { font: inherit; }
+    #qua-workspace-preview select {
+      max-inline-size: 100%;
+      padding: 6px 8px;
+      border: 1px solid var(--qua-border);
+      border-radius: 7px;
+      background-color: var(--qua-surface);
+      color: var(--qua-text);
+      font-size: 13px;
+    }
+    #qua-workspace-preview .qua-bar-meta {
+      margin-inline-start: auto;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    #qua-workspace-preview .qua-sample {
+      color: var(--qua-muted);
+      font-size: 12px;
+    }
+    #qua-workspace-preview .qua-conn {
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--qua-warning-soft);
+      color: var(--qua-warning);
+      font-size: 11px;
+      font-weight: 650;
+    }
+    #qua-workspace-preview .qua-layout {
+      display: grid;
+      grid-template-columns: minmax(165px, .82fr) minmax(0, 2.35fr) minmax(195px, 1.02fr);
+      min-block-size: 620px;
+    }
+    #qua-workspace-preview .qua-sidebar {
+      min-inline-size: 0;
+      padding: 17px 12px;
+      background: var(--qua-nav);
+      border-inline-end: 1px solid var(--qua-border);
+      border-end-start-radius: 14px;
+    }
+    #qua-workspace-preview .qua-sidebar h2 {
+      margin: 22px 6px 8px;
+      color: var(--qua-muted);
+      font-size: 12px;
+      font-weight: 650;
+    }
+    #qua-workspace-preview .qua-action {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      min-block-size: 35px;
+      padding: 5px 10px;
+      border: 1px solid var(--qua-border);
+      border-radius: 7px;
+      background: var(--qua-surface);
+      color: var(--qua-text);
+      font-size: 13px;
+      font-weight: 600;
+      text-align: center;
+      cursor: pointer;
+    }
+    #qua-workspace-preview .qua-action:hover { border-color: var(--qua-accent); }
+    #qua-workspace-preview .qua-action:disabled { cursor: default; opacity: .55; }
+    #qua-workspace-preview .qua-action[aria-pressed="true"] {
+      border-color: var(--qua-warning);
+      background: var(--qua-warning-soft);
+      color: var(--qua-warning);
+    }
+    #qua-workspace-preview .qua-primary {
+      border-color: var(--qua-accent);
+      background: var(--qua-accent);
+      color: var(--qua-accent-text);
+    }
+    #qua-workspace-preview .qua-primary:hover:not(:disabled) { filter: saturate(1.22); }
+    #qua-workspace-preview .qua-new { inline-size: 100%; }
+    #qua-workspace-preview .qua-sessions { display: grid; gap: 4px; }
+    #qua-workspace-preview .qua-session {
+      display: grid;
+      inline-size: 100%;
+      gap: 2px;
+      padding: 8px 7px;
+      border: 1px solid transparent;
+      border-radius: 7px;
+      background: transparent;
+      color: inherit;
+      text-align: start;
+      cursor: pointer;
+    }
+    #qua-workspace-preview .qua-session:hover,
+    #qua-workspace-preview .qua-session[aria-current="true"] {
+      border-color: var(--qua-border);
+      background: var(--qua-surface);
+    }
+    #qua-workspace-preview .qua-session[aria-current="true"] {
+      border-inline-start: 3px solid var(--qua-accent);
+      padding-inline-start: 5px;
+    }
+    #qua-workspace-preview .qua-session strong {
+      display: -webkit-box;
+      overflow: hidden;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 2;
+      font-size: 13px;
+      font-weight: 640;
+    }
+    #qua-workspace-preview .qua-secondary,
+    #qua-workspace-preview .qua-session small { color: var(--qua-muted); font-size: 12px; }
+    #qua-workspace-preview .qua-main {
+      display: grid;
+      align-content: space-between;
+      gap: 18px;
+      min-inline-size: 0;
+      padding: 19px;
+    }
+    #qua-workspace-preview .qua-reading { min-inline-size: 0; display: grid; gap: 14px; }
+    #qua-workspace-preview .qua-heading {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      flex-wrap: wrap;
+      gap: 8px 12px;
+    }
+    #qua-workspace-preview .qua-heading-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    #qua-workspace-preview .qua-heading h2 {
+      font-size: 25px;
+      line-height: 1.16;
+      font-weight: 710;
+      letter-spacing: -.035em;
+    }
+    #qua-workspace-preview .qua-context {
+      margin-block-end: 5px;
+      color: var(--qua-accent);
+      font: 600 11px/1.45 ui-monospace, monospace;
+      letter-spacing: .02em;
+    }
+    #qua-workspace-preview .qua-context:empty { display: none; }
+    #qua-workspace-preview .qua-status {
+      padding: 3px 8px;
+      border-radius: 5px;
+      background: var(--qua-accent-soft);
+      color: var(--qua-accent);
+      font-size: 11px;
+      font-weight: 675;
+    }
+    #qua-workspace-preview .qua-status[data-tone="warning"] {
+      background: var(--qua-warning-soft);
+      color: var(--qua-warning);
+    }
+    #qua-workspace-preview .qua-status[data-tone="danger"] {
+      background: var(--qua-danger-soft);
+      color: var(--qua-danger);
+    }
+    #qua-workspace-preview .qua-status:empty { display: none; }
+    #qua-workspace-preview .qua-turns { display: grid; gap: 14px; }
+    #qua-workspace-preview .qua-turn {
+      display: grid;
+      gap: 10px;
+      padding: 14px;
+      border: 1px solid var(--qua-border);
+      border-radius: 10px;
+      background: var(--qua-surface);
+    }
+    #qua-workspace-preview .qua-turn-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    #qua-workspace-preview .qua-turn-label {
+      color: var(--qua-muted);
+      font: 600 11px/1.4 ui-monospace, monospace;
+    }
+    #qua-workspace-preview .qua-question { color: var(--qua-text); font-size: 14px; font-weight: 640; }
+    #qua-workspace-preview .qua-metrics {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+      padding-block: 10px;
+      border-block: 1px solid var(--qua-border);
+    }
+    #qua-workspace-preview .qua-metrics dt { color: var(--qua-muted); font-size: 11px; }
+    #qua-workspace-preview .qua-metrics dd {
+      margin-block-start: 2px;
+      font-size: 17px;
+      font-weight: 660;
+      letter-spacing: -.025em;
+      font-variant-numeric: tabular-nums;
+    }
+    #qua-workspace-preview .qua-reading h3 { margin-block: 11px 3px; font-size: 14px; font-weight: 690; }
+    #qua-workspace-preview .qua-reading article p { font-size: 13px; }
+    #qua-workspace-preview .qua-cite {
+      min-inline-size: 21px;
+      padding: 1px 5px;
+      border: 1px solid transparent;
+      border-radius: 4px;
+      background: var(--qua-accent-soft);
+      color: var(--qua-accent);
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    #qua-workspace-preview .qua-cite:hover { border-color: var(--qua-accent); }
+    #qua-workspace-preview .qua-progress-panel,
+    #qua-workspace-preview .qua-outcome-panel {
+      display: grid;
+      gap: 10px;
+      font-size: 13px;
+    }
+    #qua-workspace-preview .qua-progress-actions,
+    #qua-workspace-preview .qua-outcome-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    #qua-workspace-preview .qua-steps { padding-inline-start: 20px; color: var(--qua-muted); font-size: 13px; }
+    #qua-workspace-preview .qua-steps li { padding-block: 3px; }
+    #qua-workspace-preview .qua-steps [aria-current="step"] { color: var(--qua-accent); font-weight: 690; }
+    #qua-workspace-preview .qua-error-box {
+      padding: 9px 11px;
+      border-radius: 7px;
+      border: 1px solid var(--qua-border);
+      background: var(--qua-bg);
+      font-size: 12px;
+    }
+    #qua-workspace-preview .qua-composer {
+      display: grid;
+      gap: 7px;
+      padding: 11px;
+      border: 1px solid var(--qua-border);
+      border-radius: 10px;
+      background: var(--qua-surface);
+    }
+    #qua-workspace-preview .qua-composer label { font-size: 12px; font-weight: 650; }
+    #qua-workspace-preview .qua-composer textarea {
+      inline-size: 100%;
+      padding: 8px;
+      border: 1px solid var(--qua-border);
+      border-radius: 6px;
+      resize: vertical;
+      background: var(--qua-bg);
+      color: var(--qua-text);
+      font-size: 13px;
+    }
+    #qua-workspace-preview .qua-composer textarea::placeholder { color: var(--qua-muted); }
+    #qua-workspace-preview .qua-form-actions {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 5px;
+    }
+    #qua-workspace-preview .qua-error { color: var(--qua-warning); font-size: 12px; }
+    #qua-workspace-preview .qua-evidence {
+      min-inline-size: 0;
+      padding: 18px 12px;
+      border-inline-start: 1px solid var(--qua-border);
+      border-end-end-radius: 14px;
+      background: var(--qua-surface);
+    }
+    #qua-workspace-preview .qua-evidence h2 { font-size: 15px; font-weight: 690; }
+    #qua-workspace-preview .qua-rail-controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-block: 9px 12px;
+    }
+    #qua-workspace-preview .qua-rail-controls .qua-action {
+      min-block-size: 30px;
+      padding: 3px 7px;
+      font-size: 12px;
+    }
+    #qua-workspace-preview .qua-rail-controls [aria-pressed="true"] {
+      background: var(--qua-accent-soft);
+      color: var(--qua-accent);
+      border-color: transparent;
+    }
+    #qua-workspace-preview .qua-sources,
+    #qua-workspace-preview .qua-activity { display: grid; padding: 0; gap: 5px; list-style: none; }
+    #qua-workspace-preview .qua-activity li {
+      padding: 7px 0;
+      border-block-end: 1px solid var(--qua-border);
+      font-size: 12px;
+    }
+    #qua-workspace-preview .qua-source {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      gap: 2px 7px;
+      inline-size: 100%;
+      padding: 7px 5px;
+      border: 1px solid transparent;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--qua-text);
+      text-align: start;
+      cursor: pointer;
+    }
+    #qua-workspace-preview .qua-source[aria-pressed="true"],
+    #qua-workspace-preview .qua-source:hover {
+      background: var(--qua-bg);
+      border-color: var(--qua-border);
+    }
+    #qua-workspace-preview .qua-source strong { font-size: 12px; font-weight: 650; }
+    #qua-workspace-preview .qua-source small { grid-column: 2; color: var(--qua-muted); font-size: 11px; }
+    #qua-workspace-preview .qua-source-index {
+      min-inline-size: 18px;
+      text-align: center;
+      border-radius: 4px;
+      background: var(--qua-accent-soft);
+      color: var(--qua-accent);
+      font: 700 11px/1.7 ui-monospace, monospace;
+    }
+    #qua-workspace-preview .qua-source-detail {
+      margin-block-start: 12px;
+      padding-block-start: 10px;
+      border-block-start: 1px solid var(--qua-border);
+      display: grid;
+      gap: 4px;
+    }
+    #qua-workspace-preview .qua-source-detail h3 { font-size: 13px; font-weight: 690; }
+    #qua-workspace-preview .qua-source-type { color: var(--qua-accent); font-size: 11px; font-weight: 650; }
+    #qua-workspace-preview .qua-source-date { color: var(--qua-muted); font: 600 11px/1.4 ui-monospace, monospace; }
+    #qua-workspace-preview button:focus-visible,
+    #qua-workspace-preview select:focus-visible,
+    #qua-workspace-preview textarea:focus-visible { outline: 2px solid var(--qua-accent); outline-offset: 2px; }
+
+    @container qua-workspace (max-width: 735px) {
+      #qua-workspace-preview .qua-layout { grid-template-columns: minmax(145px, .8fr) minmax(0, 2.4fr); }
+      #qua-workspace-preview .qua-sidebar { grid-row: span 2; }
+      #qua-workspace-preview .qua-evidence {
+        grid-column: 2;
+        border-inline-start: 0;
+        border-block-start: 1px solid var(--qua-border);
+        padding: 14px 17px;
+      }
+    }
+    @container qua-workspace (max-width: 500px) {
+      #qua-workspace-preview .qua-bar { gap: 7px 12px; padding: 10px; }
+      #qua-workspace-preview .qua-bar-meta { margin-inline-start: 0; }
+      #qua-workspace-preview .qua-layout { grid-template-columns: minmax(0, 1fr); }
+      #qua-workspace-preview .qua-sidebar {
+        grid-row: auto;
+        border-inline-end: 0;
+        border-block-end: 1px solid var(--qua-border);
+        padding: 10px;
+        border-radius: 0;
+      }
+      #qua-workspace-preview .qua-sidebar h2 { margin-block-start: 10px; }
+      #qua-workspace-preview .qua-new { inline-size: auto; }
+      #qua-workspace-preview .qua-sessions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      #qua-workspace-preview .qua-main { padding: 13px; }
+      #qua-workspace-preview .qua-evidence { grid-column: 1; border-end-start-radius: 14px; }
+    }
+    @media (pointer: coarse) {
+      #qua-workspace-preview .qua-action,
+      #qua-workspace-preview .qua-rail-controls .qua-action,
+      #qua-workspace-preview .qua-session,
+      #qua-workspace-preview .qua-source,
+      #qua-workspace-preview select,
+      #qua-workspace-preview .qua-cite { min-block-size: 44px; }
+      #qua-workspace-preview .qua-cite { min-inline-size: 44px; }
+      #qua-workspace-preview textarea,
+      #qua-workspace-preview select { font-size: 16px; }
+    }
+  </style>
+</head>
+<body>
+  <section id="qua-workspace-preview" aria-label="Qua research workspace preview">
+    <header class="qua-bar">
+      <div class="qua-brand">
+        <span class="qua-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 17l6-6 4 4 8-8"></path>
+            <path d="M17 7h4v4"></path>
+          </svg>
+        </span>
+        Qua
+      </div>
+      <label class="qua-workspace">
+        <span>Workspace</span>
+        <select data-workspace>
+          <option value="marmara">Marmara Research</option>
+          <option value="bosphorus">Bosphorus Research</option>
+        </select>
+      </label>
+      <div class="qua-bar-meta">
+        <span class="qua-conn" data-conn hidden role="status">Reconnecting</span>
+        <span class="qua-sample">Fictional sample data</span>
+      </div>
+    </header>
+
+    <div class="qua-layout">
+      <nav class="qua-sidebar" aria-label="Research sessions">
+        <button class="qua-action qua-primary qua-new" type="button" data-new>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 5v14"></path>
+            <path d="M5 12h14"></path>
+          </svg>
+          New research
+        </button>
+        <h2>Recent sessions</h2>
+        <div class="qua-sessions" data-sessions></div>
+      </nav>
+
+      <div class="qua-main">
+        <section class="qua-reading" aria-labelledby="qua-preview-title">
+          <div class="qua-heading">
+            <div>
+              <p class="qua-context" data-context></p>
+              <h2 id="qua-preview-title" data-title>Atlas Industrials</h2>
+            </div>
+            <div class="qua-heading-actions">
+              <button class="qua-action" type="button" data-download hidden>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 3v12"></path>
+                  <path d="M7 10l5 5 5-5"></path>
+                  <path d="M5 21h14"></path>
+                </svg>
+                Download Markdown
+              </button>
+              <p class="qua-status" data-status role="status"></p>
+            </div>
+          </div>
+
+          <p class="qua-secondary" data-empty-prompt hidden>
+            Start a new session in this workspace. Completed answers advance session context for follow-ups.
+          </p>
+          <div class="qua-turns" data-turns></div>
+        </section>
+
+        <form class="qua-composer" data-form>
+          <label for="qua-preview-question" data-composer-label>Follow-up question</label>
+          <textarea id="qua-preview-question" data-input rows="2" maxlength="600" placeholder="Ask a follow-up in this session..."></textarea>
+          <div class="qua-form-actions">
+            <button class="qua-action" type="button" data-example>Use example</button>
+            <button class="qua-action qua-primary" type="submit" data-submit>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 19V5"></path>
+                <path d="M5 12l7-7 7 7"></path>
+              </svg>
+              <span data-submit-label>Run research</span>
+            </button>
+          </div>
+          <p class="qua-error" data-error role="alert" hidden></p>
+        </form>
+      </div>
+
+      <aside class="qua-evidence" aria-label="Research evidence and activity">
+        <h2>Evidence</h2>
+        <div class="qua-rail-controls" role="group" aria-label="Evidence view">
+          <button class="qua-action" data-rail="sources" type="button" aria-pressed="true">Sources</button>
+          <button class="qua-action" data-rail="activity" type="button" aria-pressed="false">Activity</button>
+        </div>
+        <section aria-label="Sources" data-source-panel>
+          <p class="qua-secondary" data-source-empty hidden>Sources will appear as research runs.</p>
+          <ol class="qua-sources" data-sources></ol>
+          <div class="qua-source-detail" data-source-detail hidden>
+            <p class="qua-source-type" data-source-type></p>
+            <p class="qua-source-date" data-source-date></p>
+            <h3 data-source-title></h3>
+            <p class="qua-secondary" data-source-description></p>
+          </div>
+        </section>
+        <section aria-label="Run activity" data-activity-panel hidden>
+          <ol class="qua-activity" data-activity></ol>
+          <p class="qua-secondary" data-activity-empty hidden>Activity begins when you submit a question.</p>
+        </section>
+      </aside>
+    </div>
+  </section>
+
+  <script>
+  (() => {
+    const root = document.getElementById("qua-workspace-preview")
+    const find = (selector) => root.querySelector(selector)
+
+    const stateLabels = {
+      queued: "Queued",
+      running: "Running",
+      completed: "Completed",
+      failed: "Failed",
+      interrupted: "Interrupted",
+      cancelled: "Cancelled",
+    }
+
+    const sourceCatalog = {
+      atlas: [
+        {
+          title: "KAP Q3 2026 financial statements",
+          type: "KAP filing",
+          asOf: "Published 2026-10-30",
+          url: "https://www.kap.org.tr/tr/Bildirim/100001",
+          description: "Consolidated revenue, EBITDA, and short-term debt notes from the issuer Q3 filing.",
+        },
+        {
+          title: "XIST:ATLAS daily price series",
+          type: "BIST market data",
+          asOf: "As of 2026-11-25, TRY split-adjusted",
+          url: "https://example.invalid/bist/ATLAS/prices",
+          description: "Split-adjusted daily close history and trading volume in TRY.",
+        },
+      ],
+      aegean: [
+        {
+          title: "KAP Q3 2026 port throughput report",
+          type: "KAP disclosure",
+          asOf: "Published 2026-11-04",
+          url: "https://www.kap.org.tr/tr/Bildirim/100002",
+          description: "Container vs spot freight mix and EBITDA margin disclosure.",
+        },
+        {
+          title: "XIST:AEGEAN valuation summary",
+          type: "IstFin ratios",
+          asOf: "As of 2026-11-25, TRY",
+          url: "https://example.invalid/istfin/AEGEAN",
+          description: "Trailing EV/EBITDA and net debt summary anchored to Q3 statements.",
+        },
+      ],
+      anatolia: [
+        {
+          title: "KAP plant maintenance announcement",
+          type: "KAP disclosure",
+          asOf: "Published 2026-10-18",
+          url: "https://www.kap.org.tr/tr/Bildirim/100003",
+          description: "Unit availability restart date captured before the worker was interrupted.",
+        },
+      ],
+      marmara_bank: [
+        {
+          title: "BRSA Q3 2026 banking filing",
+          type: "KAP disclosure",
+          asOf: "Published 2026-11-06",
+          url: "https://www.kap.org.tr/tr/Bildirim/100004",
+          description: "Initial disclosure fetched before the data provider rate limit failed the run.",
+        },
+      ],
+      north: [
+        {
+          title: "KAP Q3 2026 operating review",
+          type: "KAP filing",
+          asOf: "Published 2026-11-01",
+          url: "https://www.kap.org.tr/tr/Bildirim/100005",
+          description: "Resin input cost trends and packaging capacity utilization summary.",
+        },
+        {
+          title: "XIST:NORTH daily price series",
+          type: "BIST market data",
+          asOf: "As of 2026-11-25, TRY split-adjusted",
+          url: "https://example.invalid/bist/NORTH/prices",
+          description: "Split-adjusted daily BIST price history in TRY.",
+        },
+      ],
+    }
+
+    const companyTemplates = {
+      atlas: {
+        name: "Atlas Industrials",
+        context: "XIST:ATLAS / BIST / Q3 2026",
+        example: "How sensitive is free cash flow to receivables if domestic orders stay flat?",
+        metrics: ["TRY 6.8B", "18.2%", "2.1x"],
+        takeaway: "Higher export volume supported revenue. Domestic demand was flat and input costs limited margin gains.",
+        watch: "Track cash conversion and short-term refinancing. Growing receivables would pressure free cash flow.",
+      },
+      aegean: {
+        name: "Aegean Logistics",
+        context: "XIST:AEGEAN / BIST / Q3 2026",
+        example: "Compare contracted container yields against spot freight over the last two quarters.",
+        metrics: ["TRY 4.2B", "12.6%", "1.6x"],
+        takeaway: "Port throughput rose, while a higher share of lower-margin spot freight diluted unit margins.",
+        watch: "Watch annual contract resets and debt service coverage.",
+      },
+      anatolia: {
+        name: "Anatolia Power",
+        context: "XIST:ANATOLIA / BIST / Q3 2026",
+        example: "What operating risks remain after scheduled maintenance?",
+        metrics: ["TRY 5.1B", "22.4%", "2.8x"],
+        takeaway: "Generation recovered after maintenance ended while financing costs remained elevated.",
+        watch: "Monitor plant availability and refinancing costs during peak winter demand.",
+      },
+      marmara_bank: {
+        name: "Anadolu Bank",
+        context: "XIST:ANBNK / BIST / BRSA Q3 2026",
+        example: "Summarize net interest margin trends and deposit funding costs in Q3.",
+        metrics: ["TRY 19.4B", "26.1%", "N/A"],
+        takeaway: "Deposit repricing narrowed core spreads while fee income partially cushioned net income.",
+        watch: "Review BRSA capital adequacy buffers separately from TMS 29 industrial peers.",
+      },
+      north: {
+        name: "Northstar Packaging",
+        context: "XIST:NORTH / BIST / Q3 2026",
+        example: "Is the Q3 margin improvement sustainable under higher resin prices?",
+        metrics: ["TRY 2.6B", "15.1%", "1.9x"],
+        takeaway: "Lower commodity costs and higher line utilization supported gross and EBITDA margins.",
+        watch: "Review customer pass-through lags and input-cost sensitivity.",
+      },
+    }
+
+    const workspaces = {
+      marmara: [
+        {
+          id: "sess-atlas",
+          title: "Atlas Industrials",
+          company: "atlas",
+          contextVersion: 1,
+          turns: [
+            {
+              seq: 1,
+              question: "What changed in Atlas Industrials' latest quarter?",
+              status: "completed",
+              stage: 3,
+              metrics: companyTemplates.atlas.metrics,
+              takeaway: companyTemplates.atlas.takeaway,
+              watch: companyTemplates.atlas.watch,
+              sources: sourceCatalog.atlas,
+              events: ["Research submitted", "Worker started research", "Sources attached", "Report saved"],
+            },
+          ],
+        },
+        {
+          id: "sess-aegean",
+          title: "Aegean Logistics",
+          company: "aegean",
+          contextVersion: 1,
+          turns: [
+            {
+              seq: 1,
+              question: "How have freight volumes affected margins?",
+              status: "completed",
+              stage: 3,
+              metrics: companyTemplates.aegean.metrics,
+              takeaway: companyTemplates.aegean.takeaway,
+              watch: companyTemplates.aegean.watch,
+              sources: sourceCatalog.aegean,
+              events: ["Research submitted", "Worker started research", "Sources attached", "Report saved"],
+            },
+          ],
+        },
+        {
+          id: "sess-anatolia",
+          title: "Anatolia Power",
+          company: "anatolia",
+          contextVersion: 0,
+          turns: [
+            {
+              seq: 1,
+              question: "Which operating risks should we monitor next quarter?",
+              status: "interrupted",
+              stage: 1,
+              reason: "Worker stopped before saving a report. Retry to start a new run against the same session context.",
+              sources: sourceCatalog.anatolia,
+              events: ["Research submitted", "Worker started research", "Partial source captured", "Worker interrupted before completion"],
+            },
+          ],
+        },
+        {
+          id: "sess-bank",
+          title: "Anadolu Bank",
+          company: "marmara_bank",
+          contextVersion: 0,
+          turns: [
+            {
+              seq: 1,
+              question: "Summarize net interest margin and funding costs in Q3.",
+              status: "failed",
+              stage: 1,
+              reason: "Market data provider rate limit reached (provider_unavailable). Recorded progress is preserved; retry when quota resets.",
+              sources: sourceCatalog.marmara_bank,
+              events: ["Research submitted", "Worker started research", "BRSA filing attached", "Provider error: rate limit reached"],
+            },
+          ],
+        },
+      ],
+      bosphorus: [
+        {
+          id: "sess-north",
+          title: "Northstar Packaging",
+          company: "north",
+          contextVersion: 1,
+          turns: [
+            {
+              seq: 1,
+              question: "Is the quarter's margin improvement sustainable?",
+              status: "completed",
+              stage: 3,
+              metrics: companyTemplates.north.metrics,
+              takeaway: companyTemplates.north.takeaway,
+              watch: companyTemplates.north.watch,
+              sources: sourceCatalog.north,
+              events: ["Research submitted", "Worker started research", "Sources attached", "Report saved"],
+            },
+          ],
+        },
+      ],
+    }
+
+    let workspace = "marmara"
+    let selectedSession = workspaces[workspace][0]
+    let rail = "sources"
+    let sourceIndex = 0
+    let serial = 0
+    let reconnecting = false
+
+    const workspaceSelect = find("[data-workspace]")
+    const history = find("[data-sessions]")
+    const turnsContainer = find("[data-turns]")
+    const form = find("[data-form]")
+    const input = find("[data-input]")
+    const statusBadge = find("[data-status]")
+    const connBadge = find("[data-conn]")
+    const downloadBtn = find("[data-download]")
+    const submitBtn = find("[data-submit]")
+    const errorEl = find("[data-error]")
+    const sourceList = find("[data-sources]")
+    const railButtons = root.querySelectorAll("[data-rail]")
+
+    function latestTurn(session = selectedSession) {
+      return session?.turns[session.turns.length - 1]
+    }
+
+    function activeCompanyKey() {
+      return selectedSession?.company ?? (workspace === "marmara" ? "atlas" : "north")
+    }
+
+    function currentTemplate() {
+      return companyTemplates[activeCompanyKey()]
+    }
+
+    function currentSources() {
+      const turn = latestTurn()
+      if (!turn) return []
+      return turn.sources || []
+    }
+
+    function svgIcon(kind) {
+      const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg")
+      svg.setAttribute("viewBox", "0 0 24 24")
+      svg.setAttribute("fill", "none")
+      svg.setAttribute("stroke", "currentColor")
+      svg.setAttribute("stroke-width", "2")
+      svg.setAttribute("stroke-linecap", "round")
+      svg.setAttribute("stroke-linejoin", "round")
+      svg.setAttribute("aria-hidden", "true")
+      const paths = kind === "retry"
+        ? ["M3 12a9 9 0 1 0 3-6.7L3 8", "M3 3v5h5"]
+        : ["M3 12a9 9 0 0 1 9-9", "M21 12a9 9 0 0 1-9 9"]
+      for (const d of paths) {
+        const p = document.createElementNS("http://www.w3.org/2000/svg", "path")
+        p.setAttribute("d", d)
+        svg.append(p)
+      }
+      return svg
+    }
+
+    function renderHistory(restoreFocus = false) {
+      const buttons = workspaces[workspace].map((session) => {
+        const latest = latestTurn(session)
+        const button = document.createElement("button")
+        button.type = "button"
+        button.className = "qua-session"
+        button.dataset.session = session.id
+        button.setAttribute("aria-current", String(session === selectedSession))
+        const title = document.createElement("strong")
+        title.textContent = session.title
+        const meta = document.createElement("small")
+        meta.textContent = `${stateLabels[latest.status]} (${session.turns.length} ${session.turns.length === 1 ? "run" : "runs"})`
+        button.append(title, meta)
+        return button
+      })
+      history.replaceChildren(...buttons)
+      if (restoreFocus) {
+        buttons.find((button) => button.dataset.session === selectedSession?.id)?.focus()
+      }
+    }
+
+    function renderEvidence() {
+      const turn = latestTurn()
+      const sources = currentSources()
+      if (sourceIndex >= sources.length) sourceIndex = 0
+      const events = turn ? turn.events : []
+      const showSources = Boolean(
+        turn &&
+        sources.length > 0 &&
+        (turn.status !== "queued" && (turn.status !== "running" || turn.stage >= 2))
+      )
+
+      railButtons.forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.rail === rail)))
+      find("[data-source-panel]").hidden = rail !== "sources"
+      find("[data-activity-panel]").hidden = rail !== "activity"
+      find("[data-source-empty]").hidden = showSources
+      find("[data-source-detail]").hidden = !showSources
+      sourceList.replaceChildren()
+
+      if (showSources) {
+        sources.forEach((source, index) => {
+          const item = document.createElement("li")
+          const button = document.createElement("button")
+          button.type = "button"
+          button.className = "qua-source"
+          button.dataset.source = String(index)
+          button.setAttribute("aria-pressed", String(index === sourceIndex))
+          const number = document.createElement("span")
+          number.className = "qua-source-index"
+          number.textContent = String(index + 1)
+          const title = document.createElement("strong")
+          title.textContent = source.title
+          const sub = document.createElement("small")
+          sub.textContent = `${source.type} (${source.asOf})`
+          button.append(number, title, sub)
+          item.append(button)
+          sourceList.append(item)
+        })
+        const activeSource = sources[sourceIndex]
+        find("[data-source-type]").textContent = activeSource.type
+        find("[data-source-date]").textContent = activeSource.asOf
+        find("[data-source-title]").textContent = activeSource.title
+        find("[data-source-description]").textContent = activeSource.description
+      }
+
+      const items = events.map((event) => {
+        const item = document.createElement("li")
+        item.textContent = event
+        return item
+      })
+      find("[data-activity]").replaceChildren(...items)
+      find("[data-activity-empty]").hidden = items.length > 0
+    }
+
+    function renderTurnCard(turn, session) {
+      const card = document.createElement("section")
+      card.className = "qua-turn"
+
+      const header = document.createElement("div")
+      header.className = "qua-turn-header"
+      const label = document.createElement("span")
+      label.className = "qua-turn-label"
+      label.textContent = `Run #${turn.seq} / ${stateLabels[turn.status]}`
+      header.append(label)
+
+      const q = document.createElement("p")
+      q.className = "qua-question"
+      q.textContent = turn.question
+      card.append(header, q)
+
+      if (turn.status === "completed") {
+        const article = document.createElement("article")
+        const dl = document.createElement("dl")
+        dl.className = "qua-metrics"
+        const metricLabels = ["Revenue", "EBITDA margin", "Net debt / EBITDA"]
+        turn.metrics.forEach((val, idx) => {
+          const box = document.createElement("div")
+          const dt = document.createElement("dt")
+          dt.textContent = metricLabels[idx]
+          const dd = document.createElement("dd")
+          dd.textContent = val
+          box.append(dt, dd)
+          dl.append(box)
+        })
+
+        const hTake = document.createElement("h3")
+        hTake.textContent = "Quarterly takeaway"
+        const pTake = document.createElement("p")
+        pTake.append(document.createTextNode(turn.takeaway + " "))
+        if (turn.sources[0]) {
+          const c1 = document.createElement("button")
+          c1.type = "button"
+          c1.className = "qua-cite"
+          c1.dataset.cite = "0"
+          c1.setAttribute("aria-label", "Open source 1")
+          c1.textContent = "1"
+          pTake.append(c1)
+        }
+
+        const hWatch = document.createElement("h3")
+        hWatch.textContent = "What to watch"
+        const pWatch = document.createElement("p")
+        pWatch.append(document.createTextNode(turn.watch + " "))
+        if (turn.sources[1] || turn.sources[0]) {
+          const citeIdx = turn.sources[1] ? 1 : 0
+          const c2 = document.createElement("button")
+          c2.type = "button"
+          c2.className = "qua-cite"
+          c2.dataset.cite = String(citeIdx)
+          c2.setAttribute("aria-label", `Open source ${citeIdx + 1}`)
+          c2.textContent = String(citeIdx + 1)
+          pWatch.append(c2)
+        }
+
+        article.append(dl, hTake, pTake, hWatch, pWatch)
+        card.append(article)
+      } else if (turn.status === "queued" || turn.status === "running") {
+        const panel = document.createElement("div")
+        panel.className = "qua-progress-panel"
+        const steps = document.createElement("ol")
+        steps.className = "qua-steps"
+        const labels = [
+          "Queued in workspace partition",
+          "Collecting approved disclosures and market context",
+          "Checking citations and publishing report",
+        ]
+        labels.forEach((text, idx) => {
+          const li = document.createElement("li")
+          li.textContent = text
+          if (idx === turn.stage) li.setAttribute("aria-current", "step")
+          steps.append(li)
+        })
+        const detail = document.createElement("p")
+        detail.className = "qua-secondary"
+        detail.textContent = reconnecting
+          ? "Connection dropped. Reconnecting with Last-Event-ID while worker continues."
+          : [
+              "The question is saved and waiting for worker claim.",
+              "Gathering evidence and checking source dates.",
+              "Preparing report and frozen citations.",
+            ][turn.stage]
+
+        const actions = document.createElement("div")
+        actions.className = "qua-progress-actions"
+
+        const cancelBtn = document.createElement("button")
+        cancelBtn.type = "button"
+        cancelBtn.className = "qua-action"
+        cancelBtn.textContent = "Cancel run"
+        cancelBtn.addEventListener("click", () => {
+          turn.status = "cancelled"
+          turn.reason = "Cancelled cooperatively by analyst. Retry to start a new run."
+          turn.events = [...turn.events, "Cancellation requested", "Run cancelled and quota settled"]
+          reconnecting = false
+          render()
+        })
+
+        const reconnBtn = document.createElement("button")
+        reconnBtn.type = "button"
+        reconnBtn.className = "qua-action"
+        reconnBtn.setAttribute("aria-pressed", String(reconnecting))
+        reconnBtn.textContent = reconnecting ? "Resume stream" : "Simulate reconnect"
+        reconnBtn.addEventListener("click", () => {
+          reconnecting = !reconnecting
+          render()
+        })
+
+        actions.append(cancelBtn, reconnBtn)
+        panel.append(steps, detail, actions)
+        card.append(panel)
+      } else {
+        const outcome = document.createElement("div")
+        outcome.className = "qua-outcome-panel"
+        const msg = document.createElement("p")
+        msg.className = "qua-error-box"
+        msg.textContent = turn.reason || "Run ended before saving a report."
+
+        const actions = document.createElement("div")
+        actions.className = "qua-outcome-actions"
+        const canRetry = turn.seq === session.turns.length
+        if (canRetry) {
+          const retryBtn = document.createElement("button")
+          retryBtn.type = "button"
+          retryBtn.className = "qua-action"
+          retryBtn.append(svgIcon("retry"), document.createTextNode("Retry research"))
+          retryBtn.addEventListener("click", () => {
+            startResearch(turn.question, session.company, session)
+          })
+          actions.append(retryBtn)
+        }
+        outcome.append(msg, actions)
+        card.append(outcome)
+      }
+
+      return card
+    }
+
+    function render(restoreSessionFocus = false) {
+      const tpl = currentTemplate()
+      const latest = latestTurn()
+      const active = Boolean(latest && (latest.status === "queued" || latest.status === "running"))
+      const hasCompleted = Boolean(selectedSession?.turns.some((t) => t.status === "completed"))
+
+      workspaceSelect.value = workspace
+      renderHistory(restoreSessionFocus)
+
+      find("[data-context]").textContent = selectedSession ? tpl.context : "NEW SESSION"
+      find("[data-title]").textContent = selectedSession ? selectedSession.title : "New research"
+      statusBadge.textContent = latest ? stateLabels[latest.status] : ""
+      statusBadge.dataset.tone = latest?.status === "failed"
+        ? "danger"
+        : (latest?.status === "interrupted" || latest?.status === "cancelled" ? "warning" : "normal")
+      connBadge.hidden = !(active && reconnecting)
+      downloadBtn.hidden = !hasCompleted
+      find("[data-empty-prompt]").hidden = Boolean(selectedSession)
+
+      if (selectedSession) {
+        turnsContainer.replaceChildren(...selectedSession.turns.map((t) => renderTurnCard(t, selectedSession)))
+        find("[data-composer-label]").textContent = hasCompleted ? "Follow-up question" : "Research question"
+        input.placeholder = hasCompleted
+          ? `Ask a follow-up in ${selectedSession.title}...`
+          : "Enter a new question for this session..."
+        find("[data-submit-label]").textContent = hasCompleted ? "Run follow-up" : "Run research"
+      } else {
+        turnsContainer.replaceChildren()
+        find("[data-composer-label]").textContent = "Research question"
+        input.placeholder = "What changed in Atlas Industrials' latest quarter?"
+        find("[data-submit-label]").textContent = "Run research"
+      }
+
+      submitBtn.disabled = active
+      renderEvidence()
+    }
+
+    function clearError() {
+      errorEl.hidden = true
+      input.removeAttribute("aria-invalid")
+    }
+
+    function startResearch(question, companyKey, targetSession = selectedSession) {
+      const tpl = companyTemplates[companyKey]
+      const sources = sourceCatalog[companyKey] || sourceCatalog.atlas
+      const isNewSession = !targetSession
+      let session = targetSession
+      if (isNewSession) {
+        session = {
+          id: `sess-preview-${++serial}`,
+          title: question.length > 42 ? question.slice(0, 40) + "..." : question,
+          company: companyKey,
+          contextVersion: 0,
+          turns: [],
+        }
+        workspaces[workspace].unshift(session)
+      }
+      const turn = {
+        seq: session.turns.length + 1,
+        question,
+        status: "queued",
+        stage: 0,
+        sources: [],
+        events: ["Research submitted (idempotent enqueue)"],
+      }
+      session.turns.push(turn)
+      selectedSession = session
+      input.value = ""
+      rail = "activity"
+      sourceIndex = 0
+      reconnecting = false
+      render()
+
+      const advance = (nextStatus, nextStage, addedEvents, attachedSources = []) => {
+        if (turn.status === "cancelled") return
+        turn.status = nextStatus
+        turn.stage = nextStage
+        turn.events = [...turn.events, ...addedEvents]
+        if (attachedSources.length) turn.sources = attachedSources
+        if (nextStatus === "completed") {
+          turn.metrics = tpl.metrics
+          turn.takeaway = tpl.takeaway
+          turn.watch = tpl.watch
+          session.contextVersion += 1
+          rail = "sources"
+          reconnecting = false
+        }
+        if (selectedSession === session) render()
+        else if (workspaces[workspace].includes(session)) renderHistory(history.contains(document.activeElement))
+      }
+
+      setTimeout(() => advance("running", 1, ["Worker claimed run"], []), 750)
+      setTimeout(() => advance("running", 2, ["Sources attached and checked"], sources), 2000)
+      setTimeout(() => advance("completed", 3, ["Report saved and context advanced"], sources), 3700)
+    }
+
+    function buildMarkdownDownload(session) {
+      const completed = [...session.turns].reverse().find((t) => t.status === "completed")
+      if (!completed) return
+      const tpl = companyTemplates[session.company]
+      const refs = completed.sources
+        .map((s, i) => `- [${i + 1}] [${s.title}](${s.url}) (${s.asOf})`)
+        .join("\n")
+      const md = [
+        `# ${session.title}`,
+        "",
+        `Context: ${tpl.context}`,
+        `Question: ${completed.question}`,
+        "",
+        "## Key figures",
+        "",
+        `- Revenue: ${completed.metrics[0]}`,
+        `- EBITDA margin: ${completed.metrics[1]}`,
+        `- Net debt / EBITDA: ${completed.metrics[2]}`,
+        "",
+        "## Quarterly takeaway",
+        "",
+        `${completed.takeaway} [1]`,
+        "",
+        "## What to watch",
+        "",
+        `${completed.watch} [${completed.sources.length > 1 ? 2 : 1}]`,
+        "",
+        "## References",
+        "",
+        refs,
+        "",
+        "For research and education only, not investment advice.",
+        "",
+      ].join("\n")
+      const blob = new Blob([md], { type: "text/markdown;charset=utf-8" })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement("a")
+      a.href = url
+      a.download = `${session.id}-report.md`
+      document.body.append(a)
+      a.click()
+      a.remove()
+      setTimeout(() => URL.revokeObjectURL(url), 1000)
+    }
+
+    workspaceSelect.addEventListener("change", () => {
+      workspace = workspaceSelect.value
+      selectedSession = workspaces[workspace][0]
+      rail = "sources"
+      sourceIndex = 0
+      reconnecting = false
+      input.value = ""
+      clearError()
+      render()
+    })
+
+    history.addEventListener("click", (event) => {
+      const button = event.target.closest("[data-session]")
+      if (!button) return
+      selectedSession = workspaces[workspace].find((item) => item.id === button.dataset.session)
+      const latest = latestTurn()
+      input.value = ""
+      rail = latest && ["running", "queued"].includes(latest.status) ? "activity" : "sources"
+      sourceIndex = 0
+      reconnecting = false
+      clearError()
+      render(true)
+    })
+
+    find("[data-new]").addEventListener("click", () => {
+      selectedSession = undefined
+      rail = "sources"
+      reconnecting = false
+      input.value = ""
+      clearError()
+      render()
+      input.focus()
+    })
+
+    find("[data-example]").addEventListener("click", () => {
+      input.value = currentTemplate().example
+      clearError()
+      input.focus()
+    })
+
+    downloadBtn.addEventListener("click", () => {
+      if (selectedSession) buildMarkdownDownload(selectedSession)
+    })
+
+    input.addEventListener("input", clearError)
+
+    form.addEventListener("submit", (event) => {
+      event.preventDefault()
+      if (submitBtn.disabled) return
+      const question = input.value.trim()
+      if (!question) {
+        errorEl.textContent = "Enter a research question."
+        errorEl.hidden = false
+        input.setAttribute("aria-invalid", "true")
+        input.focus()
+        return
+      }
+      clearError()
+      startResearch(question, activeCompanyKey(), selectedSession)
+    })
+
+    railButtons.forEach((button) => {
+      button.addEventListener("click", () => {
+        rail = button.dataset.rail
+        renderEvidence()
+      })
+    })
+
+    sourceList.addEventListener("click", (event) => {
+      const button = event.target.closest("[data-source]")
+      if (!button) return
+      sourceIndex = Number(button.dataset.source)
+      renderEvidence()
+      sourceList.children[sourceIndex]?.firstElementChild?.focus()
+    })
+
+    turnsContainer.addEventListener("click", (event) => {
+      const button = event.target.closest("[data-cite]")
+      if (!button) return
+      rail = "sources"
+      sourceIndex = Number(button.dataset.cite)
+      renderEvidence()
+      sourceList.children[sourceIndex]?.firstElementChild?.focus()
+    })
+
+    render()
+  })()
+  </script>
+</body>
+</html>

@@ -7,10 +7,10 @@ A value that is a fact about something else (an API's limit, a protocol's framin
 beside what it describes.
 
 Precedence (low to high): built-in defaults <
-this machine's file (``~/.trading-r1/runtime.json``, ``$TR1_RUNTIME_CONFIG``) < explicit
+this machine's file (``~/.trading-r1/runtime.json``, ``$TR1_RUNTIME_CONFIG``) < YAML < explicit
 ``overrides`` (test seam) < environment variables. Budgets depend on the serving hardware, so a
-machine sets its own in its file rather than in code. The loader never raises on a
-missing/malformed file: the harness always has a usable config.
+machine sets its own in its file rather than in code. Invalid legacy JSON files are skipped.
+An explicitly selected YAML file must be valid or startup fails.
 Resource limits are anti-runaway *backstops* sized generous; the bounded round
 count is what guarantees termination.
 """
@@ -22,12 +22,14 @@ import copy
 import json
 import logging
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from trading_r1.state.config_file import ConfigurationError, config_from_env, validation_error
 from trading_r1.state.paths import state_dir
 
 
@@ -53,6 +55,7 @@ class LimitsConfig(_Section):
     per_call_timeout_s: float = 600  # 10 min: one model call should never exceed this
     run_timeout_s: int = 2700  # 45 min: hard ceiling on the whole run
     max_rounds: int = 100
+    max_tool_calls: int | None = Field(None, ge=1)
     max_transient_retries: int = 10
     max_truncation_escalations: int = 3
     max_regenerate_retries: int = 3
@@ -255,7 +258,14 @@ def load_runtime_config(
     env: Mapping[str, str] | None = None,
     overrides: Mapping[str, Any] | None = None,
 ) -> RuntimeConfig:
-    """Load the runtime config applying defaults < machine file < overrides < env."""
+    """Load the runtime config applying defaults < machine file < YAML < overrides < env."""
+    if (
+        path is None
+        and env is None
+        and overrides is None
+        and (scoped_cfg := _scoped_config.get()) is not None
+    ):
+        return scoped_cfg
     # A caller pinning ``env`` (tests) opts out of this machine's runtime.json, keeping the load
     # hermetic; a real run (``env is None``) picks it up.
     real_env = env is None
@@ -265,6 +275,8 @@ def load_runtime_config(
     files = [Path(path)] if path is not None else []
     if real_env:
         files.append(default_machine_config_file())
+    elif path is None and (configured_file := env.get("TR1_RUNTIME_CONFIG")):
+        files.append(Path(configured_file).expanduser())
     for p in files:
         if not p.exists():
             continue
@@ -278,6 +290,16 @@ def load_runtime_config(
                 merged = candidate
         except (json.JSONDecodeError, OSError, ValueError):  # ValidationError is a ValueError
             _log.warning("config: ignoring unreadable or invalid runtime config at %s", p)
+
+    if document := config_from_env(env):
+        yaml_runtime = document["runtime"]
+        if unknown := _unknown_keys(yaml_runtime, merged):
+            raise ConfigurationError(f"Unknown runtime configuration fields: {', '.join(unknown)}.")
+        merged = _deep_merge(merged, yaml_runtime)
+        try:
+            RuntimeConfig.model_validate(merged)
+        except ValidationError as error:
+            raise validation_error(error, "runtime") from None
 
     if overrides:
         merged = _deep_merge(merged, _strip_comments(overrides))
@@ -294,11 +316,24 @@ def load_runtime_config(
 
 
 _settled: tuple[tuple[Any, ...], RuntimeConfig] | None = None
+_scoped_config: ContextVar[RuntimeConfig | None] = ContextVar("tr1_scoped_config", default=None)
+
+
+@contextlib.contextmanager
+def scoped(config: RuntimeConfig) -> Iterator[None]:
+    """Bind an explicit runtime config for the current async/thread context."""
+    token = _scoped_config.set(config)
+    try:
+        yield
+    finally:
+        _scoped_config.reset(token)
 
 
 def runtime_config() -> RuntimeConfig:
     """The configuration in effect, read again when this machine's file or the environment
     changes."""
+    if (scoped_cfg := _scoped_config.get()) is not None:
+        return scoped_cfg
     global _settled
     path = default_machine_config_file()
     try:
@@ -306,6 +341,14 @@ def runtime_config() -> RuntimeConfig:
     except OSError:
         stamp = None
     key = (path, stamp, *(os.environ.get(name) for name in _ENV_OVERRIDES))
+    if config_path := os.environ.get("TR1_CONFIG"):
+        yaml_path = Path(config_path).expanduser()
+        try:
+            yaml_stamp = yaml_path.stat().st_mtime_ns
+        except OSError:
+            yaml_stamp = None
+        # YAML can refer to any environment variable, including credentials and custom keys.
+        key = (*key, yaml_path, yaml_stamp, tuple(sorted(os.environ.items())))
     if _settled is None or _settled[0] != key:
         _settled = (key, load_runtime_config())
     return _settled[1]

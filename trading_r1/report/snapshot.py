@@ -159,6 +159,52 @@ def _earlier_rows(rows: list[DataRow], records: dict[str, dict[str, Any]]) -> li
     ]
 
 
+def snapshot_from_turn(
+    *,
+    question: str,
+    trajectory: dict[str, Any],
+    evidence: list[dict[str, Any]],
+    mode: str = "",
+    model: str = "",
+    created: str = "",
+    version: str = "",
+    termination: str | None = None,
+    data_earlier: bool = False,
+) -> ReportSnapshot:
+    """Build a frozen ReportSnapshot from one turn's trajectory and session evidence."""
+    ended = str(termination or trajectory.get("termination") or "")
+    answer, sources = split_references(_text_of(trajectory))
+    if ended and is_cut_off(ended):
+        answer = f"*Cut off before it finished.*\n\n{answer}"
+    records = {r["id"]: r for r in evidence if r.get("id")}
+    rows: list[DataRow] = []
+    for call in trajectory.get("tool_log") or []:
+        record = records.get(call.get("evidence") or "")
+        if record is None:
+            if call.get("ok", True) is False:  # a failed call left no record: still shown
+                rows.append(
+                    DataRow("", _call(call.get("name", ""), call.get("args") or {}), "", "", False)
+                )
+            continue
+        name = _call(call.get("name", record["tool"]), call.get("args") or {})
+        rows.append(_row(record, name, bool(call.get("ok", True))))
+    rows = [*_earlier_rows(rows, records), *rows]
+    return ReportSnapshot(
+        data_earlier=not rows and data_earlier,
+        question=question,
+        answer=answer,
+        sources=sources,
+        data=tuple(rows),
+        model=str(trajectory.get("model") or model),
+        mode=mode,
+        created=created,
+        version=version,
+        elapsed_s=trajectory.get("elapsed_s"),
+        cited=tuple(c["url"] for c in trajectory.get("citations") or [] if c.get("url")),
+        raw=trajectory,
+    )
+
+
 def snapshot_from_session(
     store: SessionStore, session_id: str, turn: int | None = None
 ) -> ReportSnapshot | None:
@@ -176,39 +222,20 @@ def snapshot_from_session(
     if chosen is None:
         return None
     traj = chosen["trajectory"]
-    answer, sources = split_references(_text_of(traj))
-    if is_cut_off(chosen["termination"]):
-        answer = f"*Cut off before it finished.*\n\n{answer}"
-    records = {r["id"]: r for r in store.evidence(session_id)}
-    rows: list[DataRow] = []
-    for call in traj.get("tool_log") or []:
-        record = records.get(call.get("evidence") or "")
-        if record is None:
-            if call.get("ok", True) is False:  # a failed call left no record: still shown
-                rows.append(
-                    DataRow("", _call(call.get("name", ""), call.get("args") or {}), "", "", False)
-                )
-            continue
-        name = _call(call.get("name", record["tool"]), call.get("args") or {})
-        rows.append(_row(record, name, bool(call.get("ok", True))))
-    rows = [*_earlier_rows(rows, records), *rows]
     config = chosen.get("config") or {}
-    return ReportSnapshot(
-        data_earlier=not rows
-        and any(
-            (t.get("trajectory") or {}).get("tool_log")
-            for t in store.turns(session_id)
-            if t.get("type") == "turn" and t["turn"] < chosen["turn"]
-        ),
+    earlier = any(
+        (t.get("trajectory") or {}).get("tool_log")
+        for t in store.turns(session_id)
+        if t.get("type") == "turn" and t["turn"] < chosen["turn"]
+    )
+    return snapshot_from_turn(
         question=chosen.get("question", ""),
-        answer=answer,
-        sources=sources,
-        data=tuple(rows),
-        model=str(traj.get("model") or config.get("model") or ""),
+        trajectory=traj,
+        evidence=store.evidence(session_id),
         mode=str(config.get("mode") or ""),
+        model=str(config.get("model") or ""),
         created=str(chosen.get("at") or ""),
         version=str(config.get("version") or ""),
-        elapsed_s=traj.get("elapsed_s"),
-        cited=tuple(c["url"] for c in traj.get("citations") or [] if c.get("url")),
-        raw=traj,
+        termination=str(chosen["termination"]),
+        data_earlier=earlier,
     )

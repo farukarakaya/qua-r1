@@ -27,8 +27,9 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from trading_r1 import __version__
-from trading_r1.providers import ProfileSelectionError, available_backbones
+from trading_r1.providers import ProfileSelectionError, available_backbones, load_profiles
 from trading_r1.runtime.modes import MODES
+from trading_r1.state.config_file import CONFIG_ENV, ConfigurationError, config_from_env
 
 # The subcommands: name to module, resolved when one is run.
 _SUBCOMMANDS = {
@@ -41,6 +42,7 @@ _SUBCOMMANDS = {
     "daemon": "trading_r1.cli.daemon",
     "sync": "trading_r1.cli.sync",
     "sessions": "trading_r1.cli.sessions",
+    "saas": "trading_r1.cli.saas",
 }
 
 _FILES = """\
@@ -80,17 +82,47 @@ def _load_env_file(parser: argparse.ArgumentParser, path: Path | None) -> None:
         os.environ["TR1_HOME"] = str(Path(os.path.expandvars(home)).expanduser().resolve())
 
 
+def _load_configuration(
+    parser: argparse.ArgumentParser, env_file: Path | None, config_file: Path | None
+) -> None:
+    _load_env_file(parser, env_file)
+    if config_file is not None:
+        os.environ[CONFIG_ENV] = str(config_file.expanduser().resolve())
+    try:
+        for name, value in config_from_env().get("env", {}).items():
+            if value:
+                os.environ.setdefault(name, value)
+        if os.environ.get(CONFIG_ENV):
+            from trading_r1.state.runtime_config import load_runtime_config
+
+            load_runtime_config(env=os.environ)
+            load_profiles(env=os.environ)
+    except (ConfigurationError, ProfileSelectionError) as error:
+        parser.error(str(error))
+
+
 def main() -> None:
     """Entry point: the TUI by default; a subcommand's name runs that module's ``main``."""
     env_parser = argparse.ArgumentParser(prog="trading-r1", add_help=False, allow_abbrev=False)
     env_parser.add_argument(
         "-e", "--env-file", type=Path, metavar="FILE", help="load environment variables from FILE"
     )
+    env_parser.add_argument(
+        "-c", "--config", type=Path, metavar="YAML", help="load YAML configuration from FILE"
+    )
     env_args, argv = env_parser.parse_known_args()
     if argv and argv[0] in _SUBCOMMANDS:
-        _load_env_file(env_parser, env_args.env_file)
         module = importlib.import_module(_SUBCOMMANDS[argv[0]])
-        raise SystemExit(module.main(argv[1:]))
+        child_args = argv[1:]
+        if argv[0] == "saas":
+            forwarded: list[str] = []
+            if env_args.env_file is not None:
+                forwarded.extend(["--env-file", str(env_args.env_file)])
+            if env_args.config is not None:
+                forwarded.extend(["--config", str(env_args.config)])
+            raise SystemExit(module.main([*forwarded, *child_args]))
+        _load_configuration(env_parser, env_args.env_file, env_args.config)
+        raise SystemExit(module.main(child_args))
 
     ap = argparse.ArgumentParser(
         prog="trading-r1",
@@ -115,7 +147,7 @@ def main() -> None:
         "default: the saved Model… choice, else the first with its key set.",
     )
     args = ap.parse_args()
-    _load_env_file(ap, args.env_file)
+    _load_configuration(ap, args.env_file, args.config)
     try:
         backbones = [b["name"] for b in available_backbones()]
     except ProfileSelectionError as err:

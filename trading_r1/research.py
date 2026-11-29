@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import os
 import subprocess
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +28,7 @@ from trading_r1.runtime.modes import get_mode, resolve_mode
 from trading_r1.runtime.run_state import RunPolicy, Termination
 from trading_r1.runtime.session import recorder
 from trading_r1.runtime.session.store import SessionStore, TurnRecorder
+from trading_r1.runtime.skill_registry import SkillRegistry
 from trading_r1.runtime.sources import source_scope
 from trading_r1.state.runtime_config import RuntimeConfig, load_runtime_config
 from trading_r1.tools.data.market.bist_screen import screen_capture_scope
@@ -95,6 +96,13 @@ async def run_research(
     sources: list[dict[str, Any]] | None = None,
     document_context: str = "",
     use_istfin: bool = False,
+    use_wiki: bool = False,
+    allowed_tools: Collection[str] | None = None,
+    skill_registry: SkillRegistry | None = None,
+    engine: Any | None = None,
+    fetcher: Any | None = None,
+    allow_istfin_unattended: bool = False,
+    attachments: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run a deep-research trajectory end-to-end and return it (with citations).
 
@@ -123,7 +131,7 @@ async def run_research(
     profile = await with_context_window(profile)  # ask the server for its window, if it says
     cache = FetchCache()
     cache.seed([Citation(**source) for source in sources or []])  # a conversation's numbers last
-    skills = default_skill_registry()
+    skills = skill_registry if skill_registry is not None else default_skill_registry()
     if policy is not RunPolicy.INTERACTIVE:
         document_context = ""
     agent = Agent(
@@ -131,10 +139,14 @@ async def run_research(
         registry=build_tool_registry(
             cache,
             reader_profile,
+            engine=engine,
+            fetcher=fetcher,
             client=client,
             config=config,
             use_documents=bool(document_context),
-            use_istfin=use_istfin and policy is RunPolicy.INTERACTIVE,
+            use_istfin=use_istfin and (policy is RunPolicy.INTERACTIVE or allow_istfin_unattended),
+            use_wiki=use_wiki,
+            allowed_tools=allowed_tools,
         ),
         config=config,
         client=client,
@@ -156,12 +168,13 @@ async def run_research(
     )
     with source_scope(cache), screen_capture_scope():
         traj = await agent.run(
-            question, on_event=on_event, history=history, reference_data=document_context
+            question,
+            on_event=on_event,
+            history=history,
+            reference_data=document_context,
+            attachments=attachments,
         )
-    traj["citations"] = [
-        {"index": c.index, "url": c.url, "title": c.title, "record": c.record}
-        for c in cache.citations
-    ]
+    traj["citations"] = [c.to_dict() for c in cache.citations]
     return traj
 
 

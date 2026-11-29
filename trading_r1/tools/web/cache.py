@@ -11,8 +11,8 @@ global state.
 The citation index is the single source of the bibliography: a URL is cited when
 `visit` read an accessible page, or when a data tool returned the article from Tauric's news
 store (title, summary and link: the article as the model saw it), in the order they arrive,
-deduped by URL. A run binds its cache with ``runtime.sources.source_scope``, so a data tool
-cites through ``cite_source`` without the cache threaded into it.
+deduped by URL and revision tag. A run binds its cache with ``runtime.sources.source_scope``,
+so a data tool cites through ``cite_source`` without the cache threaded into it.
 """
 
 from __future__ import annotations
@@ -28,6 +28,16 @@ class Citation:
     url: str
     title: str
     record: str | None = None  # the evidence record that first produced the source
+    revision_tag: str | None = None
+    wiki_source_revision_id: str | None = None
+
+    def to_dict(self) -> dict[str, str | int | None]:
+        source = {"index": self.index, "url": self.url, "title": self.title, "record": self.record}
+        if self.revision_tag is not None:
+            source["revision_tag"] = self.revision_tag
+        if self.wiki_source_revision_id is not None:
+            source["wiki_source_revision_id"] = self.wiki_source_revision_id
+        return source
 
 
 @dataclass
@@ -37,7 +47,7 @@ class FetchCache:
     _content: dict[str, str] = field(default_factory=dict)
     _titles: dict[str, str] = field(default_factory=dict)
     _citations: list[Citation] = field(default_factory=list)
-    _cited_index: dict[str, int] = field(default_factory=dict)
+    _cited_index: dict[tuple[str, str], int] = field(default_factory=dict)
 
     def seed(self, citations: list[Citation]) -> None:
         """Start from a conversation's sources: each keeps its number."""
@@ -45,7 +55,7 @@ class FetchCache:
             self._citations.append(cited)
             if cited.title != cited.url:
                 self.set_title(cited.url, cited.title)
-            self._cited_index[cited.url] = cited.index
+            self._cited_index[cited.url, cited.revision_tag or ""] = cited.index
 
     # titles (set by search + visit) -------------------------------------- #
     def set_title(self, url: str, title: str | None) -> None:
@@ -66,17 +76,30 @@ class FetchCache:
         return url in self._content
 
     # citations (appended by visit; read by compose_citations) ------------ #
-    def add_citation(self, url: str, title: str | None = None) -> int:
-        """Add `url` to the bibliography (dedup by URL, in the order sources arrive). Returns
-        its 1-based marker index."""
+    def add_citation(
+        self,
+        url: str,
+        title: str | None = None,
+        *,
+        revision_tag: str | None = None,
+        wiki_source_revision_id: str | None = None,
+    ) -> int:
+        """Return the bibliography number for this URL and revision."""
         self.set_title(url, title)
-        if url in self._cited_index:
-            return self._cited_index[url]
+        key = (url, revision_tag or "")
+        if key in self._cited_index:
+            return self._cited_index[key]
         index = len(self._citations) + 1
         self._citations.append(
-            Citation(index=index, url=url, title=title or self._titles.get(url) or url)
+            Citation(
+                index=index,
+                url=url,
+                title=title or self._titles.get(url) or url,
+                revision_tag=revision_tag,
+                wiki_source_revision_id=wiki_source_revision_id,
+            )
         )
-        self._cited_index[url] = index
+        self._cited_index[key] = index
         return index
 
     def link(self, index: int, record: str) -> None:

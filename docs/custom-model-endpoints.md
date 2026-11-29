@@ -24,6 +24,23 @@ If the terminal attaches to a separately running backend, that backend must also
 - `TR1_MY_GATEWAY_BASE_URL`, `TR1_MY_GATEWAY_MODEL`, `TR1_MY_GATEWAY_API_KEY`, and `TR1_MY_GATEWAY_REASONING_EFFORT` override the example profile's file settings for the process. Profile names are uppercased and hyphens become underscores.
 - The configured gateway receives the prompts and tool results used in model requests. Only send data you are allowed to share with it.
 
+## Separate hosted analyst and wiki models
+
+Define hosted model profiles in `profiles` inside [qua.example.yaml](../qua.example.yaml) and select them under `saas`, or point both API and worker processes at a standalone JSON file via [providers.example.json](qua-saas/providers.example.json):
+
+```dotenv
+TR1_PROVIDERS_CONFIG=/path/to/your/providers.json
+QUA_SAAS_MODEL_PROFILE=research-analyst
+QUA_SAAS_READER_PROFILE=web-reader
+QUA_SAAS_WIKI_ARTICLE_MODEL_PROFILE=news-summary
+QUA_SAAS_WIKI_CLUSTER_MODEL_PROFILE=news-cluster
+QUA_SAAS_WIKI_BRIEF_MODEL_PROFILE=company-brief
+```
+
+- Use `provider: "chat"` for OpenAI-compatible gateways (OpenRouter `https://openrouter.ai/api/v1`, or Gemini compatibility `https://generativelanguage.googleapis.com/v1beta/openai/`), and `provider: "gemini"` for direct Gemini API calls.
+- Put secrets in `.env` or environment variables and reference them with `api_key_env`; hosted runs copy only credentials referenced by the selected config and ignore ambient `~/.trading-r1/providers.json`.
+- Missing config files or unknown profile names fail explicitly. Optional `QUA_SAAS_WIKI_*_MODEL_PROFILE` overrides default to `QUA_SAAS_WIKI_MODEL_PROFILE`, and all wiki LLM tasks share the platform daily token budget.
+
 ## PDF OCR uses a separate endpoint
 
 `trading-r1 docs add` uses the separate `gpt-ocr` entry in the [example `.providers.json`](../.providers.json). To use a custom OCR service, keep `provider` and `role` as shown, replace `https://ocr.example/v1` with the service's API base URL, and set `model` to a PDF-capable model it serves. Then store its own key and import a PDF:

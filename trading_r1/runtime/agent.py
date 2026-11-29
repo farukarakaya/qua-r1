@@ -141,6 +141,7 @@ class Agent:
         on_event: EventCallback | None = None,
         history: list[dict[str, Any]] | None = None,
         reference_data: str = "",
+        attachments: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Run the loop to completion and return the trajectory dict.
 
@@ -175,9 +176,14 @@ class Agent:
             delivery=self._delivery,
         )
         limits = self.config.limits
+        att_list = list(attachments) if attachments else []
+        prompt_text = f"{question}\n\n{reference_data}" if reference_data else question
+        user_content: Any = (
+            [{"type": "text", "text": prompt_text}, *att_list] if att_list else prompt_text
+        )
         user_message = {
             "role": "user",
-            "content": f"{question}\n\n{reference_data}" if reference_data else question,
+            "content": user_content,
         }
         state = RunState(
             messages=[{"role": "system", "content": system_prompt}, *(history or []), user_message],
@@ -213,7 +219,9 @@ class Agent:
                 "narrower question or a more capable backbone."
             )
 
-        user_message["content"] = question
+        user_message["content"] = (
+            [{"type": "text", "text": question}, *att_list] if att_list else question
+        )
         return self._build_result(
             question, state, elapsed_s=round(time.monotonic() - started, 3), usage=usage, emit=emit
         )

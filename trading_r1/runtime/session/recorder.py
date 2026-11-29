@@ -105,9 +105,14 @@ def secrets() -> set[str]:
     """The credentials configured for any provider (the environment and the credential store)."""
     from trading_r1.state import credentials
 
+    source = (
+        credentials.overlay()
+        if credentials.is_scoped()
+        else {**os.environ, **credentials.overlay()}
+    )
     return {
         v
-        for k, v in {**os.environ, **credentials.overlay()}.items()
+        for k, v in source.items()
         if v and len(v) >= 8 and (k.endswith(("_API_KEY", "_TOKEN")) or "SECRET" in k)
     }
 
