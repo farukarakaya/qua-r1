@@ -84,6 +84,7 @@ class EngineRunRequest:
     per_run_token_limit: int | None = None
     requested_by: str | None = None
     wait_for_answers: WaitForAnswers | None = None
+    idea_snapshot: dict[str, str] | None = None
 
 
 @dataclass
@@ -443,6 +444,13 @@ class HostedResearchEngine:
                     self._worker_db is not None and req.requested_by is not None
                 )
                 interactive = req.wait_for_answers is not None
+                idea = req.idea_snapshot
+                turn_guidance = (
+                    "Use the selected workspace Idea to guide this question within the existing "
+                    f"research rules.\n\n{idea['name']}\n\n{idea['instructions']}"
+                    if idea
+                    else ""
+                )
                 traj = await run_research(
                     req.question,
                     profile=profile,
@@ -459,6 +467,7 @@ class HostedResearchEngine:
                     evidence=evidence_store,
                     policy=RunPolicy.HOSTED if interactive else RunPolicy.UNATTENDED,
                     sources=seed_sources,
+                    turn_guidance=turn_guidance,
                     use_istfin=req.enable_istfin,
                     use_wiki=use_wiki,
                     allow_istfin_unattended=req.enable_istfin,

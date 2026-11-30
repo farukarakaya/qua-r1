@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { For, Show, createMemo } from "solid-js";
+import { formatDateTime, formatNumber, phaseLabel, statusLabel, t } from "../lib/i18n.ts";
 import { sanitizeHref } from "../lib/markdown.ts";
 import type { HostedEventFrame, Publication, RunSource } from "../lib/types.ts";
 
@@ -17,7 +18,7 @@ function publisher(url: string): string {
 function publicationTitle(source: RunSource): string {
   if (publisher(source.url) === "KAP" && /^(PDP|KAP)\s*-\s*kap\.org\.tr$/i.test(source.title)) {
     const number = source.url.match(/\/Bildirim\/(\d+)/i)?.[1];
-    return number ? `KAP disclosure ${number}` : "KAP disclosure";
+    return number ? t("sources.kapDisclosureNumber", { number }) : t("sources.kapDisclosure");
   }
   return source.title;
 }
@@ -26,13 +27,18 @@ function formatEventLine(ev: HostedEventFrame): string {
   const d = ev.data;
   switch (ev.kind) {
     case "phase":
-      return `Phase: ${String(d.label || "").replace(/_/g, " ")}`;
+      return t("activity.phase", { phase: phaseLabel(String(d.label || "")) });
     case "plan":
-      return `Plan updated (${Array.isArray(d.items) ? d.items.length : 0} steps)`;
+      return t("activity.planUpdated", {
+        count: formatNumber(Array.isArray(d.items) ? d.items.length : 0),
+      });
     case "error":
-      return `Error (${String(d.code || "error")}): ${String(d.message || "")}`;
+      return t("activity.error", {
+        code: String(d.code || t("activity.errorCode")),
+        message: String(d.message || ""),
+      });
     case "done":
-      return `Finished: ${String(d.status || "")}`;
+      return t("activity.finished", { status: statusLabel(String(d.status || "")) });
     default:
       return ev.kind;
   }
@@ -67,8 +73,8 @@ function MarketDataSources(props: { publications: Publication[] }) {
   });
 
   return (
-    <section class="qua-publications" aria-label="Market data sources">
-      <h3>Market data</h3>
+    <section class="qua-publications" aria-label={t("sources.marketDataSources")}>
+      <h3>{t("sources.marketData")}</h3>
       <ul class="qua-sources">
         <For each={grouped().other}>
           {(publication) => (
@@ -79,8 +85,8 @@ function MarketDataSources(props: { publications: Publication[] }) {
           <li>
             <details>
               <summary class="qua-publication">
-                <span>İş Yatırım company pages</span>
-                <small>{grouped().companies.length}</small>
+                <span>{t("sources.companyPages")}</span>
+                <small>{formatNumber(grouped().companies.length)}</small>
               </summary>
               <ul class="qua-sources qua-company-pages">
                 <For each={grouped().companies}>
@@ -118,10 +124,10 @@ export function SourcesRail(props: {
   );
 
   return (
-    <aside class="qua-evidence" aria-label="Sources and activity">
+    <aside class="qua-evidence" aria-label={t("sources.panel")}>
       <div class="qua-rail-header">
-        <h2>Research trail</h2>
-        <div class="qua-rail-controls" role="tablist" aria-label="Evidence panel tabs">
+        <h2>{t("sources.trail")}</h2>
+        <div class="qua-rail-controls" role="tablist" aria-label={t("sources.tabs")}>
           <button
             type="button"
             class="qua-action"
@@ -129,7 +135,7 @@ export function SourcesRail(props: {
             aria-selected={props.tab === "sources"}
             onClick={() => props.onTabChange("sources")}
           >
-            Sources ({count()})
+            {t("sources.sourcesTab", { count: formatNumber(count()) })}
           </button>
           <button
             type="button"
@@ -138,7 +144,7 @@ export function SourcesRail(props: {
             aria-selected={props.tab === "activity"}
             onClick={() => props.onTabChange("activity")}
           >
-            Activity ({activity().length})
+            {t("sources.activityTab", { count: formatNumber(activity().length) })}
           </button>
         </div>
       </div>
@@ -150,19 +156,19 @@ export function SourcesRail(props: {
             <div class="qua-source-detail" aria-live="polite">
               <div class="qua-turn-header">
                 <h3>
-                  [{src().index}] {publicationTitle(src())}
+                  [{formatNumber(src().index)}] {publicationTitle(src())}
                 </h3>
                 <button
                   type="button"
                   class="qua-action"
-                  aria-label="Close source details"
+                  aria-label={t("sources.closeDetails")}
                   onClick={() => props.onSelectSource(null)}
                 >
-                  Close
+                  {t("sources.close")}
                 </button>
               </div>
               <Show when={src().as_of}>
-                <p class="qua-muted">As of: {src().as_of}</p>
+                {(date) => <p class="qua-muted">{t("sources.asOf", { date: formatDateTime(date()) })}</p>}
               </Show>
               <Show
                 when={safeUrl()}
@@ -175,7 +181,7 @@ export function SourcesRail(props: {
                     target="_blank"
                     rel="noopener noreferrer"
                   >
-                    Open source
+                    {t("sources.open")}
                   </a>
                 )}
               </Show>
@@ -184,10 +190,10 @@ export function SourcesRail(props: {
         }}
       </Show>
 
-      <div class="qua-rail-body" role="region" aria-label="Research trail results" tabindex="0">
+      <div class="qua-rail-body" role="region" aria-label={t("sources.results")} tabindex="0">
         <Show when={props.tab === "sources"}>
           <Show when={count() === 0}>
-            <p class="qua-muted">Sources appear here as research runs.</p>
+            <p class="qua-muted">{t("sources.empty")}</p>
           </Show>
           <Show when={props.sources.length > 0}>
             <ul class="qua-sources">
@@ -200,10 +206,10 @@ export function SourcesRail(props: {
                       aria-pressed={props.selectedSourceIndex === src.index}
                       onClick={() => props.onSelectSource(src.index)}
                     >
-                      <span class="qua-source-index">{src.index}</span>
+                      <span class="qua-source-index">{formatNumber(src.index)}</span>
                       <strong>{publicationTitle(src)}</strong>
                       <small>
-                        {[publisher(src.url), src.as_of].filter(Boolean).join(" | ")}
+                        {[publisher(src.url), src.as_of && formatDateTime(src.as_of)].filter(Boolean).join(" | ")}
                       </small>
                     </button>
                   </li>
@@ -220,13 +226,13 @@ export function SourcesRail(props: {
         <Show when={props.tab === "activity"}>
           <Show
             when={activity().length > 0}
-            fallback={<p class="qua-muted">Run progress appears here.</p>}
+            fallback={<p class="qua-muted">{t("sources.noActivity")}</p>}
           >
             <ul class="qua-activity" aria-live="polite">
               <For each={activity()}>
                 {(ev) => (
                   <li>
-                    <span class="qua-turn-label">#{ev.seq} </span>
+                    <span class="qua-turn-label">#{formatNumber(ev.seq)} </span>
                     {formatEventLine(ev)}
                   </li>
                 )}

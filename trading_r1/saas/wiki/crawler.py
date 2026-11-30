@@ -635,7 +635,6 @@ async def crawl_news_feeds(
     now: datetime | None = None,
 ) -> NewsCrawlSummary:
     """Fetch and idempotently ingest each configured RSS feed."""
-    checked_at = now or utc_now()
     ingestion = IngestionService()
     changed_commits: list[int] = []
     dirty_entities: set[str] = set()
@@ -702,7 +701,7 @@ async def crawl_news_feeds(
                         error_message=error_msg,
                         cursor_state=prior_cursor if isinstance(prior_cursor, dict) else None,
                         covered_through=prior_cov.get("covered_through"),
-                        checked_at=checked_at,
+                        checked_at=now or utc_now(),
                     )
                 continue
 
@@ -726,7 +725,7 @@ async def crawl_news_feeds(
                 entity_rows=entity_rows,
                 alias_rows=alias_rows,
                 prior_cursor=prior_cursor,
-                checked_at=checked_at,
+                checked_at=now or utc_now(),
             )
             cursor_state = {
                 **(batch.coverage.cursor_state or {}),

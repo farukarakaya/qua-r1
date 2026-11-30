@@ -200,7 +200,7 @@ class HostedProfilesTests(unittest.IsolatedAsyncioTestCase):
                         ),
                     ) as crawl,
                 ):
-                    await jobs._run_news_crawl(cfg, None, None)
+                    await jobs._run_news_crawl(cfg, None)
                     await jobs._write_section(cfg, str(uuid4()), "overview", "basis")
                 expected = ("summarizer", "analyst", "brief") if overrides else ("shared-wiki",) * 3
                 self.assertEqual(summarize.call_args.kwargs["wiki_model_profile"], expected[0])

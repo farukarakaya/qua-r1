@@ -1,9 +1,12 @@
 // Copyright 2026 Tauric Research
 // SPDX-License-Identifier: Apache-2.0
 
-import { Show, createSignal } from "solid-js";
-import { ApiError, devLogin, signInWithInvite } from "../lib/api.ts";
+import { Show, createSignal, onMount } from "solid-js";
+import { ApiError, checkEmail, devLogin, firebaseLogin } from "../lib/api.ts";
+import { completeSignInLink, isEmailLinkUrl, sendSignInLink, storedEmail } from "../lib/firebase.ts";
+import { errorLabel, t, type UiError } from "../lib/i18n.ts";
 import type { AuthConfig, AuthResponse } from "../lib/types.ts";
+import { LanguageSwitcher } from "./LanguageSwitcher.tsx";
 
 export function AuthGate(props: {
   authConfig: AuthConfig;
@@ -14,15 +17,57 @@ export function AuthGate(props: {
   const [displayName, setDisplayName] = createSignal("Alice Analyst");
   const [email, setEmail] = createSignal("alice@example.com");
   const [submitting, setSubmitting] = createSignal(false);
-  const [errorMsg, setErrorMsg] = createSignal<string | null>(null);
+  const [errorMsg, setErrorMsg] = createSignal<UiError | null>(null);
 
-  async function submitInviteSso(token: string) {
+  const [linkEmail, setLinkEmail] = createSignal(storedEmail() ?? "");
+  const [sentTo, setSentTo] = createSignal<string | null>(null);
+  const [completing, setCompleting] = createSignal(false);
+  const [needsEmail, setNeedsEmail] = createSignal(false);
+  const [pendingLink, setPendingLink] = createSignal(isEmailLinkUrl(window.location.href));
+
+  async function finishLink(address: string) {
+    const cfg = props.authConfig.firebase;
+    if (!cfg) return;
+    setCompleting(true);
+    setErrorMsg(null);
+    try {
+      const idToken = await completeSignInLink(cfg, address);
+      await props.onAuthenticated(await firebaseLogin(idToken));
+    } catch (err) {
+      setErrorMsg(err instanceof ApiError ? err : "auth.linkFailed");
+      setNeedsEmail(false);
+      window.history.replaceState(null, "", window.location.pathname);
+    } finally {
+      setPendingLink(false);
+      setCompleting(false);
+    }
+  }
+
+  onMount(() => {
+    if (!pendingLink()) return;
+    const known = storedEmail();
+    if (known) void finishLink(known);
+    else setNeedsEmail(true);
+  });
+
+  async function submitEmail(ev: Event) {
+    ev.preventDefault();
+    const cfg = props.authConfig.firebase;
+    const address = linkEmail().trim();
+    if (!cfg || !address) return;
+    if (needsEmail()) {
+      await finishLink(address);
+      return;
+    }
     setSubmitting(true);
     setErrorMsg(null);
     try {
-      await signInWithInvite(token);
+      await checkEmail(address);
+      await sendSignInLink(cfg, address);
+      setSentTo(address);
     } catch (err) {
-      setErrorMsg(err instanceof ApiError ? err.message : "Could not start SSO sign-in.");
+      setErrorMsg(err instanceof ApiError ? err : "auth.sendFailed");
+    } finally {
       setSubmitting(false);
     }
   }
@@ -30,7 +75,7 @@ export function AuthGate(props: {
   async function submitDevLogin(ev: Event) {
     ev.preventDefault();
     if (!subject().trim() || !displayName().trim()) {
-      setErrorMsg("Enter both a user subject and display name.");
+      setErrorMsg("auth.fieldsRequired");
       return;
     }
     setSubmitting(true);
@@ -43,7 +88,7 @@ export function AuthGate(props: {
       });
       await props.onAuthenticated(auth);
     } catch (err) {
-      setErrorMsg(err instanceof ApiError ? err.message : "Sign-in failed.");
+      setErrorMsg(err instanceof ApiError ? err : "auth.signInFailed");
     } finally {
       setSubmitting(false);
     }
@@ -52,48 +97,77 @@ export function AuthGate(props: {
   return (
     <main class="qua-center-shell">
       <section class="qua-card" aria-labelledby="qua-signin-title">
-        <div class="qua-brand">
-          <span class="qua-mark" aria-hidden="true">
-            Q
-          </span>
-          <h1 id="qua-signin-title">Sign in to Qua</h1>
+        <div class="qua-card-header">
+          <div class="qua-brand">
+            <span class="qua-mark" aria-hidden="true">Q</span>
+            <h1 id="qua-signin-title">{t("auth.title")}</h1>
+          </div>
+          <LanguageSwitcher />
         </div>
-        <p class="qua-muted">
-          Multi-tenant research workspace for BIST equity and disclosure briefs.
-        </p>
+        <p class="qua-muted">{t("auth.subtitle")}</p>
 
         <Show when={props.pendingInviteToken}>
           <div class="qua-alert">
-            Sign in below to accept your workspace invitation.
+            {t("auth.inviteHint")}
           </div>
         </Show>
 
-        <Show when={props.authConfig.oidc_enabled}>
+        <Show when={props.authConfig.firebase}>
           <Show
-            when={props.pendingInviteToken}
+            when={!completing() && !(pendingLink() && !needsEmail())}
             fallback={
-              <a class="qua-action qua-primary" href="/api/v1/auth/login">
-                Continue with SSO
-              </a>
+              <p class="qua-muted" role="status">
+                {t("auth.completing")}
+              </p>
             }
           >
-            {(token) => (
-              <button
-                type="button"
-                class="qua-action qua-primary"
-                disabled={submitting()}
-                onClick={() => void submitInviteSso(token())}
-              >
-                {submitting() ? "Starting sign-in..." : "Continue with SSO"}
-              </button>
-            )}
+            <Show
+              when={!sentTo()}
+              fallback={
+                <div class="qua-turns">
+                  <p class="qua-alert" role="status">
+                    {t("auth.linkSent", { email: sentTo() ?? "" })}
+                  </p>
+                  <button type="button" class="qua-action" onClick={() => setSentTo(null)}>
+                    {t("auth.useAnotherEmail")}
+                  </button>
+                </div>
+              }
+            >
+              <form onSubmit={submitEmail} class="qua-turns">
+                <Show when={needsEmail()}>
+                  <p class="qua-muted">{t("auth.confirmEmail")}</p>
+                </Show>
+                <div class="qua-field">
+                  <label for="signin-email">{t("auth.emailLabel")}</label>
+                  <input
+                    id="signin-email"
+                    class="qua-input"
+                    type="email"
+                    autocomplete="email"
+                    value={linkEmail()}
+                    onInput={(e) => setLinkEmail(e.currentTarget.value)}
+                    required
+                  />
+                </div>
+                <button type="submit" class="qua-action qua-primary" disabled={submitting()}>
+                  {t(
+                    needsEmail()
+                      ? "auth.confirmLink"
+                      : submitting()
+                        ? "auth.sendingLink"
+                        : "auth.sendLink",
+                  )}
+                </button>
+              </form>
+            </Show>
           </Show>
         </Show>
 
         <Show when={props.authConfig.dev_auth_enabled}>
           <form onSubmit={submitDevLogin} class="qua-turns">
             <div class="qua-field">
-              <label for="dev-subject">User subject</label>
+              <label for="dev-subject">{t("auth.subject")}</label>
               <input
                 id="dev-subject"
                 class="qua-input"
@@ -104,7 +178,7 @@ export function AuthGate(props: {
               />
             </div>
             <div class="qua-field">
-              <label for="dev-name">Display name</label>
+              <label for="dev-name">{t("auth.displayName")}</label>
               <input
                 id="dev-name"
                 class="qua-input"
@@ -115,7 +189,7 @@ export function AuthGate(props: {
               />
             </div>
             <div class="qua-field">
-              <label for="dev-email">Email (optional)</label>
+              <label for="dev-email">{t("auth.email")}</label>
               <input
                 id="dev-email"
                 class="qua-input"
@@ -125,20 +199,20 @@ export function AuthGate(props: {
               />
             </div>
             <button type="submit" class="qua-action qua-primary" disabled={submitting()}>
-              {submitting() ? "Signing in..." : "Dev Sign In"}
+              {t(submitting() ? "auth.signingIn" : "auth.devSignIn")}
             </button>
           </form>
         </Show>
 
         <Show when={errorMsg()}>
           <p class="qua-alert qua-alert-danger" role="alert">
-            {errorMsg()}
+            {errorLabel(errorMsg())}
           </p>
         </Show>
 
-        <Show when={!props.authConfig.oidc_enabled && !props.authConfig.dev_auth_enabled}>
+        <Show when={!props.authConfig.firebase && !props.authConfig.dev_auth_enabled}>
           <p class="qua-alert qua-alert-warning">
-            No sign-in provider is configured for this deployment.
+            {t("auth.noProvider")}
           </p>
         </Show>
       </section>

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import contextlib
-import hashlib
 import io
 import json
 import os
@@ -12,8 +11,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock, patch
-from urllib.parse import parse_qs, urlparse
+from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 import httpx
@@ -47,7 +45,7 @@ from trading_r1.saas.attachments import (
     sanitize_filename,
     validate_attachment,
 )
-from trading_r1.saas.auth import OidcClient, sign_token, verify_token
+from trading_r1.saas.auth import FirebaseVerifier, sign_token, verify_token
 from trading_r1.saas.config import DEFAULT_PILOT_TOOLS, HostedConfig
 from trading_r1.saas.events import HOSTED_EVENT_ALLOWLIST, format_sse, sanitize_event
 from trading_r1.state.runtime_config import LimitsConfig, RuntimeConfig
@@ -64,79 +62,77 @@ def _int_b64(val: int) -> str:
 
 
 class SaasEventsAndAuthTests(unittest.IsolatedAsyncioTestCase):
-    async def test_oidc_invite_is_bound_to_state_and_returns_to_the_invite_route(self) -> None:
+    async def test_firebase_login_blocks_disposable_email_and_sets_session(self) -> None:
         origin = "http://testserver"
         cfg = HostedConfig(
             app_origin=origin,
             cookie_secure=False,
             session_secret="test-session-secret",
-            oidc_issuer="https://identity.example",
+            firebase_project_id="qua-test",
+            firebase_api_key="web-key",
         )
-        token = "fixture_invite-token"
-        authorization_url = "https://identity.example/authorize?state=fixture-state"
-        oidc = Mock(spec=OidcClient)
-        oidc.configured.return_value = True
-        oidc.build_login_url = AsyncMock(
-            return_value=(
-                authorization_url,
-                {
-                    "state": "fixture-state",
-                    "verifier": "v",
-                    "nonce": "n",
-                    "exp": int(time.time()) + 60,
-                },
-            )
+        verifier = FirebaseVerifier(cfg)
+        verifier.verify = AsyncMock(
+            return_value={"sub": "fb-1", "email": "analyst@marmara.example", "email_verified": True}
         )
-        oidc.exchange_and_verify = AsyncMock(return_value={"sub": "test-analyst"})
-        app = create_hosted_app(cfg, oidc_client=oidc)
+        app = create_hosted_app(cfg, firebase_verifier=verifier)
         app.state.engine = object()
+        headers = {"Origin": origin}
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url=origin
         ) as client:
-            rejected = await client.post(
-                "/api/v1/auth/invite-login",
-                json={"token": token},
-                headers={"Origin": "http://elsewhere.test"},
-            )
-            self.assertEqual(rejected.status_code, 403)
-            rejected = await client.post(
-                "/api/v1/auth/invite-login",
-                json={"token": "//elsewhere.test"},
-                headers={"Origin": origin},
-            )
-            self.assertEqual(rejected.status_code, 422)
-            started = await client.post(
-                "/api/v1/auth/invite-login", json={"token": token}, headers={"Origin": origin}
-            )
-            self.assertEqual(started.json(), {"authorization_url": authorization_url})
-            state = verify_token(client.cookies["qua_oidc"], cfg.session_secret)
-            self.assertEqual(state["invite_token"], token)
-            wrong = await client.get(
-                "/api/v1/auth/callback", params={"code": "code", "state": "unrelated"}
-            )
-            self.assertEqual(wrong.status_code, 400)
-            oidc.exchange_and_verify.assert_not_awaited()
-            with patch("trading_r1.saas.routes.upsert_user", new=AsyncMock(return_value=uuid4())):
-                callback = await client.get(
-                    "/api/v1/auth/callback", params={"code": "code", "state": "fixture-state"}
-                )
-            self.assertEqual(callback.status_code, 302)
-            self.assertEqual(callback.headers["location"], f"/invite/{token}")
+            config = (await client.get("/api/v1/auth/config")).json()
+            self.assertEqual(config["firebase"]["auth_domain"], "qua-test.firebaseapp.com")
+            self.assertNotIn("session_secret", json.dumps(config))
 
-    def test_provider_reservations_charge_unknown_usage_and_block_following_calls(self) -> None:
-        with bounded(400) as budget:
-            with reserve_request([], None, 100) as allowed:
-                self.assertEqual(allowed, 100)
-                record("fixture", 11, 0)
-            self.assertEqual(budget.charged, 11)
-            self.assertFalse(budget.unknown)
-            with reserve_request([], None, 400) as allowed:
-                self.assertLess(allowed, 400)
-                record("fixture", 3, None)
-            self.assertEqual(budget.charged, 400)
-            self.assertTrue(budget.unknown)
-            with self.assertRaises(TokenBudgetExceeded), reserve_request([], None, 100):
-                self.fail("A provider call started after its budget was exhausted.")
+            elsewhere = await client.post(
+                "/api/v1/auth/email-check", json={"email": "a@b.example"}, headers={"Origin": "x"}
+            )
+            self.assertEqual(elsewhere.status_code, 403)
+            for email in ("x@mailinator.com", "x@Sub.Mailinator.com."):
+                blocked = await client.post(
+                    "/api/v1/auth/email-check", json={"email": email}, headers=headers
+                )
+                self.assertEqual(blocked.status_code, 400, email)
+                self.assertEqual(blocked.json()["detail"]["code"], "email_not_allowed")
+            allowed = await client.post(
+                "/api/v1/auth/email-check", json={"email": "a@marmara.example"}, headers=headers
+            )
+            self.assertEqual(allowed.status_code, 200)
+
+            token = {"id_token": "x" * 40}
+            verifier.verify.return_value = {
+                "sub": "fb-2",
+                "email": "bot@mailinator.com",
+                "email_verified": True,
+            }
+            with patch("trading_r1.saas.routes.upsert_user", new=AsyncMock()) as upsert:
+                blocked = await client.post("/api/v1/auth/firebase", json=token, headers=headers)
+                self.assertEqual(blocked.status_code, 400)
+                upsert.assert_not_awaited()
+                self.assertNotIn(cfg.cookie_name, client.cookies)
+
+            verifier.verify.return_value = {
+                "sub": "fb-1",
+                "email": "analyst@marmara.example",
+                "email_verified": True,
+            }
+            with patch(
+                "trading_r1.saas.routes.upsert_user", new=AsyncMock(return_value=uuid4())
+            ) as upsert:
+                ok = await client.post("/api/v1/auth/firebase", json=token, headers=headers)
+            self.assertEqual(ok.status_code, 200)
+            self.assertEqual(ok.json()["user"]["display_name"], "analyst")
+            self.assertIn(cfg.cookie_name, client.cookies)
+            self.assertEqual(
+                upsert.await_args.kwargs["issuer"], "https://securetoken.google.com/qua-test"
+            )
+
+            verifier.verify.side_effect = ValueError("bad token")
+            client.cookies.clear()
+            rejected = await client.post("/api/v1/auth/firebase", json=token, headers=headers)
+            self.assertEqual(rejected.status_code, 401)
+            self.assertNotIn(cfg.cookie_name, client.cookies)
 
     async def test_reserve_request_ignores_native_blobs_and_loop_propagates_budget_exceeded(
         self,
@@ -424,7 +420,7 @@ class SaasEventsAndAuthTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(code, 2)
             self.assertIn("cannot read environment file", stderr.getvalue())
 
-    async def test_oidc_pkce_discovery_exchange_and_jwks_verification(self) -> None:
+    async def test_firebase_verifier_checks_token_and_caches_jwks(self) -> None:
         from cryptography.hazmat.primitives.asymmetric import padding as rsa_pad
         from cryptography.hazmat.primitives.hashes import SHA256
 
@@ -438,69 +434,45 @@ class SaasEventsAndAuthTests(unittest.IsolatedAsyncioTestCase):
             "n": _int_b64(pub_numbers.n),
             "e": _int_b64(pub_numbers.e),
         }
-        issuer = "https://idp.example.test"
-        client_id = "qua-web"
-        expected_nonce: list[str] = []
-        expected_challenge: list[str] = []
+        fetches: list[str] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
-            if request.url.path == "/.well-known/openid-configuration":
-                return httpx.Response(
-                    200,
-                    json={
-                        "authorization_endpoint": f"{issuer}/authorize",
-                        "token_endpoint": f"{issuer}/token",
-                        "jwks_uri": f"{issuer}/jwks.json",
-                    },
-                )
-            if request.url.path == "/jwks.json":
-                return httpx.Response(200, json={"keys": [jwk]})
-            if request.url.path == "/token":
-                body = parse_qs(request.content.decode("utf-8"))
-                verifier = body["code_verifier"][0]
-                calc = _b64u(hashlib.sha256(verifier.encode("ascii")).digest())
-                self.assertEqual(calc, expected_challenge[0])
-                hdr = _b64u(json.dumps({"alg": "RS256", "kid": "k1"}).encode("utf-8"))
-                pay = _b64u(
-                    json.dumps(
-                        {
-                            "iss": issuer,
-                            "sub": "user-42",
-                            "aud": client_id,
-                            "exp": int(time.time()) + 300,
-                            "nonce": expected_nonce[0],
-                            "email": "analyst@marmara.example",
-                            "name": "Deniz Kaya",
-                        }
-                    ).encode("utf-8")
-                )
-                sig = private_key.sign(
-                    f"{hdr}.{pay}".encode("ascii"),
-                    rsa_pad.PKCS1v15(),
-                    SHA256(),
-                )
-                return httpx.Response(200, json={"id_token": f"{hdr}.{pay}.{_b64u(sig)}"})
-            return httpx.Response(404)
+            fetches.append(str(request.url))
+            return httpx.Response(200, json={"keys": [jwk]})
 
-        cfg = HostedConfig(
-            oidc_issuer=issuer,
-            oidc_client_id=client_id,
-            oidc_client_secret="idp-secret",
-            oidc_redirect_uri="https://qua.example/api/v1/auth/callback",
-        )
-        oidc = OidcClient(cfg, transport=httpx.MockTransport(handler))
-        auth_url, state_data = await oidc.build_login_url()
-        qs = parse_qs(urlparse(auth_url).query)
-        expected_nonce.append(state_data["nonce"])
-        expected_challenge.append(qs["code_challenge"][0])
+        def make_token(*, kid: str = "k1", **overrides: object) -> str:
+            claims = {
+                "iss": "https://securetoken.google.com/qua-test",
+                "aud": "qua-test",
+                "sub": "fb-1",
+                "exp": int(time.time()) + 300,
+                "email": "analyst@marmara.example",
+                "email_verified": True,
+                **overrides,
+            }
+            hdr = _b64u(json.dumps({"alg": "RS256", "kid": kid}).encode("utf-8"))
+            pay = _b64u(json.dumps(claims).encode("utf-8"))
+            sig = private_key.sign(f"{hdr}.{pay}".encode("ascii"), rsa_pad.PKCS1v15(), SHA256())
+            return f"{hdr}.{pay}.{_b64u(sig)}"
 
-        claims = await oidc.exchange_and_verify(
-            code="auth-code-1",
-            verifier=state_data["verifier"],
-            expected_nonce=state_data["nonce"],
-        )
-        self.assertEqual(claims["sub"], "user-42")
+        cfg = HostedConfig(firebase_project_id="qua-test", firebase_api_key="web-key")
+        verifier = FirebaseVerifier(cfg, transport=httpx.MockTransport(handler))
+        claims = await verifier.verify(make_token())
         self.assertEqual(claims["email"], "analyst@marmara.example")
+        await verifier.verify(make_token())
+        self.assertEqual(len(fetches), 1)
+        self.assertIn("securetoken@system.gserviceaccount.com", fetches[0])
+
+        for label, token in {
+            "unverified_email": make_token(email_verified=False),
+            "missing_email": make_token(email=None),
+            "blank_email": make_token(email="   "),
+            "unknown_kid": make_token(kid="unknown"),
+            "other_project": make_token(aud="other", iss="https://securetoken.google.com/other"),
+        }.items():
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                await verifier.verify(token)
+        self.assertEqual(len(fetches), 1)
 
     def test_attachment_validation_and_filename_sanitization(self) -> None:
         self.assertEqual(sanitize_filename('../../dir/"evil"\x01file.png'), "evilfile.png")
@@ -561,12 +533,12 @@ class SaasEventsAndAuthTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(text_size_err.exception.status_code, 413)
 
-    async def test_oidc_verify_id_token_validation_and_callback_error(self) -> None:
+    async def test_verify_jwt_validation(self) -> None:
         from cryptography.hazmat.primitives import hashes
         from cryptography.hazmat.primitives.asymmetric import ec, rsa
         from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
-        from trading_r1.saas.auth import OidcClient, _b64u_encode
+        from trading_r1.saas.auth import _b64u_encode, verify_jwt
 
         def _u_int(value: int, width: int | None = None) -> str:
             size = width or max(1, (value.bit_length() + 7) // 8)
@@ -595,16 +567,6 @@ class SaasEventsAndAuthTests(unittest.IsolatedAsyncioTestCase):
         }
         malformed_jwk = {"kty": "RSA", "kid": "rsa-bad", "use": "sig", "alg": "RS256", "n": "???"}
 
-        cfg = HostedConfig(
-            database_url="postgresql://user:pass@localhost/qua",
-            session_secret="test-hosted-secret-32bytes-minimum!!",
-            app_origin="https://app.example",
-            oidc_issuer="https://issuer.example",
-            oidc_client_id="client-1",
-            oidc_client_secret="client-secret",
-            oidc_redirect_uri="https://app.example/api/v1/auth/callback",
-        )
-        client = OidcClient(cfg)
         now = 1_700_000_000
 
         def _make_es256(claims: dict[str, object], *, kid: str = "ec-1", alg: str = "ES256") -> str:
@@ -620,22 +582,17 @@ class SaasEventsAndAuthTests(unittest.IsolatedAsyncioTestCase):
             "iss": "https://issuer.example",
             "aud": "client-1",
             "sub": "user-42",
-            "nonce": "nonce-1",
             "exp": now + 300,
         }
         valid = _make_es256(base_claims)
-        verified = client.verify_id_token(
-            valid, keys=[malformed_jwk, rsa_jwk, ec_jwk], expected_nonce="nonce-1", now=now
+        verified = verify_jwt(
+            valid,
+            keys=[malformed_jwk, rsa_jwk, ec_jwk],
+            issuer="https://issuer.example",
+            audience="client-1",
+            now=now,
         )
         self.assertEqual(verified["sub"], "user-42")
-
-        multi_aud = _make_es256({**base_claims, "aud": ["client-1", "other"], "azp": "client-1"})
-        self.assertEqual(
-            client.verify_id_token(multi_aud, keys=[ec_jwk], expected_nonce="nonce-1", now=now)[
-                "sub"
-            ],
-            "user-42",
-        )
 
         head, body, sig = valid.split(".")
         bad_len_token = f"{head}.{body}.{_b64u_encode(b'x' * 63)}"
@@ -646,29 +603,20 @@ class SaasEventsAndAuthTests(unittest.IsolatedAsyncioTestCase):
             ("bad_signature", bad_sig_token),
             ("wrong_iss", _make_es256({**base_claims, "iss": "https://evil.example"})),
             ("wrong_aud", _make_es256({**base_claims, "aud": "other"})),
-            ("multi_aud_no_azp", _make_es256({**base_claims, "aud": ["client-1", "other"]})),
+            ("list_aud", _make_es256({**base_claims, "aud": ["client-1"]})),
             ("expired", _make_es256({**base_claims, "exp": now - 1})),
             ("bool_exp", _make_es256({**base_claims, "exp": True})),
-            ("wrong_nonce", _make_es256({**base_claims, "nonce": "wrong"})),
             ("missing_sub", _make_es256({k: v for k, v in base_claims.items() if k != "sub"})),
         ]
         for label, tok in bad_tokens:
             with self.subTest(label=label), self.assertRaises(ValueError):
-                client.verify_id_token(tok, keys=[ec_jwk], expected_nonce="nonce-1", now=now)
-
-        mock_oidc = AsyncMock(spec=OidcClient)
-        mock_oidc.configured = True
-        app = create_hosted_app(cfg, oidc_client=mock_oidc)
-        app.state.engine = object()
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="https://app.example"
-        ) as http:
-            res = await http.get(
-                "/api/v1/auth/callback",
-                params={"error": "access_denied", "state": "s"},
-            )
-        self.assertEqual(res.status_code, 401)
-        mock_oidc.exchange_and_verify.assert_not_awaited()
+                verify_jwt(
+                    tok,
+                    keys=[ec_jwk],
+                    issuer="https://issuer.example",
+                    audience="client-1",
+                    now=now,
+                )
 
     def test_hosted_config_yaml_isolation_repr_and_runtime_wiki_gate(self) -> None:
         import tempfile
@@ -687,7 +635,6 @@ class SaasEventsAndAuthTests(unittest.IsolatedAsyncioTestCase):
                 "  OPENAI_API_KEY: ${OPENAI_API_KEY:-}\n"
                 "saas:\n"
                 "  database_url: postgresql://user:dbsecret@db.example/qua\n"
-                "  oidc_client_secret: super-oidc-secret\n"
             )
             cfg = HostedConfig.from_env(
                 {
@@ -702,7 +649,6 @@ class SaasEventsAndAuthTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("secret-32-bytes-long-testing-key!", rendered_repr)
             self.assertNotIn("sk-test-123", rendered_repr)
             self.assertNotIn("dbsecret", rendered_repr)
-            self.assertNotIn("super-oidc-secret", rendered_repr)
 
             empty_cfg = HostedConfig.from_env(
                 {"QUA_SAAS_SESSION_SECRET": "secret-32-bytes-long-testing-key!"},

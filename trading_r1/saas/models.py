@@ -40,6 +40,27 @@ workspaces = sa.Table(
     sa.CheckConstraint("default_period_budget >= 0", name="ck_workspaces_budget"),
 )
 
+workspace_ideas = sa.Table(
+    "workspace_ideas",
+    metadata,
+    sa.Column(
+        "workspace_id",
+        pg.UUID(as_uuid=True),
+        sa.ForeignKey("qua.workspaces.id", ondelete="CASCADE"),
+        primary_key=True,
+    ),
+    sa.Column("id", pg.UUID(as_uuid=True), primary_key=True),
+    sa.Column("name", sa.Text, nullable=False),
+    sa.Column("description", sa.Text, nullable=False),
+    sa.Column("instructions", sa.Text, nullable=False),
+)
+sa.Index(
+    "uq_workspace_ideas_name",
+    workspace_ideas.c.workspace_id,
+    sa.func.lower(workspace_ideas.c.name),
+    unique=True,
+)
+
 memberships = sa.Table(
     "memberships",
     metadata,
@@ -192,6 +213,7 @@ runs = sa.Table(
     sa.Column("question", sa.Text, nullable=False),
     sa.Column("mode", sa.Text, nullable=False),
     sa.Column("profile_snapshot", pg.JSONB, nullable=False),
+    sa.Column("idea_snapshot", pg.JSONB(none_as_null=True), nullable=True),
     sa.Column("request_key", sa.Text, nullable=False),
     sa.Column("request_fingerprint", sa.Text, nullable=False),
     sa.Column("base_context_version", sa.BigInteger, nullable=False),

@@ -1,7 +1,7 @@
 # Copyright 2026 Tauric Research
 # SPDX-License-Identifier: Apache-2.0
 
-"""OIDC login, signed session cookies, CSRF checks, and active workspace authorization."""
+"""Firebase email-link login, session cookies, CSRF checks, and workspace authorization."""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ import hmac
 import json
 import secrets
 import time
-import urllib.parse
 import uuid
 from dataclasses import dataclass
 from typing import Annotated, Any
@@ -124,8 +123,62 @@ def _verify_jwk_signature(jwk: dict[str, Any], alg: str, signing_input: bytes, s
     return False
 
 
-class OidcClient:
-    """Minimal OIDC Authorization Code + PKCE client with injectable HTTP transport."""
+def verify_jwt(
+    token: str,
+    *,
+    keys: list[dict[str, Any]],
+    issuer: str,
+    audience: str,
+    now: int | None = None,
+) -> dict[str, Any]:
+    """Verify an RS256/ES256 JWT signature, issuer, audience, expiry, and subject."""
+    parts = token.split(".")
+    if len(parts) != 3:
+        raise ValueError("malformed JWT")
+    hdr_b64, pay_b64, sig_b64 = parts
+    header = json.loads(_b64u_decode(hdr_b64))
+    claims = json.loads(_b64u_decode(pay_b64))
+    if not isinstance(header, dict) or not isinstance(claims, dict):
+        raise ValueError("malformed JWT")
+    alg = header.get("alg")
+    if alg not in ("RS256", "ES256"):
+        raise ValueError(f"unsupported JWT algorithm {alg!r}")
+    kid = header.get("kid")
+    candidates = [
+        k
+        for k in keys
+        if isinstance(k, dict)
+        and (not kid or k.get("kid") == kid)
+        and k.get("use") in (None, "sig")
+        and k.get("alg") in (None, alg)
+    ]
+    signing_input = f"{hdr_b64}.{pay_b64}".encode("ascii")
+    sig = _b64u_decode(sig_b64)
+    if not any(_verify_jwk_signature(jwk, alg, signing_input, sig) for jwk in candidates):
+        raise ValueError("invalid JWT signature")
+    if claims.get("iss") != issuer:
+        raise ValueError("JWT issuer mismatch")
+    if claims.get("aud") != audience:
+        raise ValueError("JWT audience mismatch")
+    exp = claims.get("exp")
+    if isinstance(exp, bool) or not isinstance(exp, int | float):
+        raise ValueError("JWT expired")
+    if exp <= (int(time.time()) if now is None else now):
+        raise ValueError("JWT expired")
+    if not claims.get("sub"):
+        raise ValueError("JWT missing sub")
+    return claims
+
+
+FIREBASE_JWKS_URL = (
+    "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com"
+)
+_JWKS_TTL_S = 3600
+_JWKS_MIN_REFRESH_S = 60
+
+
+class FirebaseVerifier:
+    """Verifies Firebase ID tokens for email-link sign-in with injectable HTTP transport."""
 
     def __init__(
         self,
@@ -135,123 +188,59 @@ class OidcClient:
     ) -> None:
         self._cfg = config
         self._transport = transport
+        self._keys: list[dict[str, Any]] = []
+        self._keys_fetched = 0.0
+        self._keys_expire = 0.0
 
     def configured(self) -> bool:
-        return bool(self._cfg.oidc_issuer and self._cfg.oidc_client_id)
+        return bool(self._cfg.firebase_project_id and self._cfg.firebase_api_key)
 
-    def _client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(timeout=10.0, transport=self._transport)
-
-    async def discovery(self) -> dict[str, Any]:
-        url = self._cfg.oidc_issuer.rstrip("/") + "/.well-known/openid-configuration"
-        async with self._client() as client:
-            resp = await client.get(url)
-            resp.raise_for_status()
-            return resp.json()
-
-    async def build_login_url(self) -> tuple[str, dict[str, Any]]:
-        doc = await self.discovery()
-        state = secrets.token_urlsafe(24)
-        nonce = secrets.token_urlsafe(24)
-        verifier = secrets.token_urlsafe(48)
-        challenge = _b64u_encode(hashlib.sha256(verifier.encode("ascii")).digest())
-        params = urllib.parse.urlencode(
-            {
-                "response_type": "code",
-                "client_id": self._cfg.oidc_client_id,
-                "redirect_uri": self._cfg.oidc_redirect_uri,
-                "scope": self._cfg.oidc_scopes,
-                "state": state,
-                "nonce": nonce,
-                "code_challenge": challenge,
-                "code_challenge_method": "S256",
-            }
-        )
-        sep = "&" if "?" in doc["authorization_endpoint"] else "?"
-        return f"{doc['authorization_endpoint']}{sep}{params}", {
-            "state": state,
-            "nonce": nonce,
-            "verifier": verifier,
-            "exp": int(time.time()) + 600,
+    def public_config(self) -> dict[str, str] | None:
+        if not self.configured():
+            return None
+        project = self._cfg.firebase_project_id
+        return {
+            "api_key": self._cfg.firebase_api_key,
+            "auth_domain": self._cfg.firebase_auth_domain or f"{project}.firebaseapp.com",
+            "project_id": project,
         }
 
-    async def exchange_and_verify(
-        self, *, code: str, verifier: str, expected_nonce: str
-    ) -> dict[str, Any]:
-        doc = await self.discovery()
-        async with self._client() as client:
-            token_resp = await client.post(
-                doc["token_endpoint"],
-                data={
-                    "grant_type": "authorization_code",
-                    "code": code,
-                    "redirect_uri": self._cfg.oidc_redirect_uri,
-                    "client_id": self._cfg.oidc_client_id,
-                    "client_secret": self._cfg.oidc_client_secret,
-                    "code_verifier": verifier,
-                },
-            )
-            token_resp.raise_for_status()
-            id_token = token_resp.json().get("id_token")
-            if not isinstance(id_token, str):
-                raise ValueError("OIDC token response missing id_token")
-            jwks_resp = await client.get(doc["jwks_uri"])
-            jwks_resp.raise_for_status()
-            keys = jwks_resp.json().get("keys") or []
-        return self.verify_id_token(id_token, keys=keys, expected_nonce=expected_nonce)
+    async def _signing_keys(self, kid: object) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        known = any(k.get("kid") == kid for k in self._keys)
+        if known and now < self._keys_expire:
+            return self._keys
+        if self._keys and now - self._keys_fetched < _JWKS_MIN_REFRESH_S:
+            return self._keys
+        async with httpx.AsyncClient(timeout=10.0, transport=self._transport) as client:
+            resp = await client.get(FIREBASE_JWKS_URL)
+            resp.raise_for_status()
+            self._keys = resp.json().get("keys") or []
+        self._keys_fetched = now
+        self._keys_expire = now + _JWKS_TTL_S
+        return self._keys
 
-    def verify_id_token(
-        self,
-        id_token: str,
-        *,
-        keys: list[dict[str, Any]],
-        expected_nonce: str,
-        now: int | None = None,
-    ) -> dict[str, Any]:
-        parts = id_token.split(".")
-        if len(parts) != 3:
-            raise ValueError("malformed JWT")
-        hdr_b64, pay_b64, sig_b64 = parts
-        header = json.loads(_b64u_decode(hdr_b64))
-        claims = json.loads(_b64u_decode(pay_b64))
-        if not isinstance(header, dict) or not isinstance(claims, dict):
-            raise ValueError("malformed JWT")
-        alg = header.get("alg")
-        if alg not in ("RS256", "ES256"):
-            raise ValueError(f"unsupported JWT algorithm {alg!r}")
-        kid = header.get("kid")
-        candidates = [
-            k
-            for k in keys
-            if isinstance(k, dict)
-            and (not kid or k.get("kid") == kid)
-            and k.get("use") in (None, "sig")
-            and k.get("alg") in (None, alg)
-        ]
-        signing_input = f"{hdr_b64}.{pay_b64}".encode("ascii")
-        sig = _b64u_decode(sig_b64)
-        if not any(_verify_jwk_signature(jwk, alg, signing_input, sig) for jwk in candidates):
-            raise ValueError("invalid ID token signature")
-        ts = int(time.time()) if now is None else now
-        if claims.get("iss") != self._cfg.oidc_issuer:
-            raise ValueError("ID token issuer mismatch")
-        aud = claims.get("aud")
-        aud_ok = (
-            aud == self._cfg.oidc_client_id
-            if isinstance(aud, str)
-            else isinstance(aud, list) and self._cfg.oidc_client_id in aud
+    async def verify(self, id_token: str, *, now: int | None = None) -> dict[str, Any]:
+        """Return verified claims; require a verified email address."""
+        project = self._cfg.firebase_project_id
+        try:
+            kid = json.loads(_b64u_decode(id_token.split(".")[0])).get("kid")
+        except (ValueError, AttributeError, IndexError) as err:
+            raise ValueError("malformed JWT") from err
+        claims = verify_jwt(
+            id_token,
+            keys=await self._signing_keys(kid),
+            issuer=f"https://securetoken.google.com/{project}",
+            audience=project,
+            now=now,
         )
-        if not aud_ok:
-            raise ValueError("ID token audience mismatch")
-        if isinstance(aud, list) and len(aud) > 1 and claims.get("azp") != self._cfg.oidc_client_id:
-            raise ValueError("ID token azp mismatch")
-        exp = claims.get("exp")
-        if isinstance(exp, bool) or not isinstance(exp, int | float) or exp <= ts:
-            raise ValueError("ID token expired")
-        if claims.get("nonce") != expected_nonce:
-            raise ValueError("ID token nonce mismatch")
-        if not claims.get("sub"):
-            raise ValueError("ID token missing sub")
+        email = claims.get("email")
+        if (
+            claims.get("email_verified") is not True
+            or not isinstance(email, str)
+            or not email.strip()
+        ):
+            raise ValueError("email is not verified")
         return claims
 
 

@@ -49,6 +49,7 @@ from trading_r1.saas.models import (
     session_attachments,
     session_sources,
     sessions,
+    workspace_ideas,
     workspace_quota_periods,
 )
 from trading_r1.saas.wiki import adapters, scans
@@ -1090,6 +1091,173 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(usage["reserved"], 0)
                 self.assertEqual(usage["used"], 800)
 
+    async def test_workspace_ideas_are_shared_and_snapshotted_on_run_admission(self) -> None:
+        ws, _ = self._provision("ideas", "ideas-owner", "Ideas workspace")
+        other_ws, _ = self._provision("other", "ideas-owner", "Other Ideas workspace")
+        base = f"/api/v1/workspaces/{ws}"
+        other_base = f"/api/v1/workspaces/{other_ws}"
+        idea = {
+            "name": "Quarterly review",
+            "description": "Review the quarterly results of a company.",
+            "instructions": "Compare growth with cash conversion.",
+        }
+        updated = {**idea, "name": "Earnings review", "instructions": "Check margin drivers."}
+        cfg = self._config(
+            engine_mode="research",
+            model_profile="tauric",
+            per_run_token_limit=30_000,
+            provider_credentials={"TAURIC_API_KEY": "ideas-fixture-key"},
+        )
+        user_messages = []
+
+        async def complete(*, messages, **_kwargs):
+            user_messages.append([m["content"] for m in messages if m["role"] == "user"])
+            msg = types.SimpleNamespace(content="Analysis complete.", tool_calls=None)
+            return types.SimpleNamespace(
+                choices=[types.SimpleNamespace(message=msg, finish_reason="stop")],
+                usage=types.SimpleNamespace(prompt_tokens=80, completion_tokens=20),
+            )
+
+        fake = types.SimpleNamespace(
+            chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=complete))
+        )
+        runtime = WorkerRuntime(cfg, lambda _: HostedResearchEngine(client=fake))
+        async with self._client_ctx(cfg) as owner, self._client_ctx(cfg) as member:
+            owner_csrf, _ = await self._dev_login(
+                owner, subject="ideas-owner", display_name="Owner"
+            )
+            member_csrf, _ = await self._dev_login(
+                member, subject="ideas-member", display_name="Analyst"
+            )
+            owner_headers = {"X-CSRF-Token": owner_csrf}
+            member_headers = {"X-CSRF-Token": member_csrf}
+            invite = await owner.post(
+                f"{base}/invites", json={"role": "member"}, headers=owner_headers
+            )
+            accepted = await member.post(
+                "/api/v1/invites/accept",
+                json={"token": invite.json()["token"]},
+                headers=member_headers,
+            )
+            self.assertEqual(accepted.status_code, 200, accepted.text)
+
+            no_csrf = await owner.post(f"{base}/ideas", json=idea)
+            self.assertEqual(no_csrf.status_code, 403)
+            created = await owner.post(f"{base}/ideas", json=idea, headers=owner_headers)
+            self.assertEqual(created.status_code, 201, created.text)
+            idea_id = created.json()["id"]
+            idea_url = f"{base}/ideas/{idea_id}"
+            summary = {"id": idea_id, "name": idea["name"], "description": idea["description"]}
+            self.assertEqual((await member.get(f"{base}/ideas")).json(), {"ideas": [summary]})
+            self.assertEqual((await member.get(idea_url)).json(), {"id": idea_id, **idea})
+            for method, url in [("POST", f"{base}/ideas"), ("PUT", idea_url), ("DELETE", idea_url)]:
+                denied = await member.request(method, url, json=idea, headers=member_headers)
+                self.assertEqual(denied.status_code, 403)
+
+            duplicate = await owner.post(
+                f"{base}/ideas", json={**idea, "name": " quarterly REVIEW "}, headers=owner_headers
+            )
+            self.assertEqual(duplicate.status_code, 409, duplicate.text)
+            self.assertEqual(duplicate.json()["detail"]["code"], "idea_name_taken")
+            self.assertEqual((await owner.get(f"{other_base}/ideas/{idea_id}")).status_code, 404)
+            api_db = create_hosted_async_engine(self._api_url)
+            try:
+                async with workspace_tx(api_db, other_ws) as conn:
+                    self.assertIsNone(await conn.scalar(sa.select(workspace_ideas.c.id)))
+            finally:
+                await api_db.dispose()
+
+            first_input = {
+                "question": "Review THYAO",
+                "idea_id": idea_id,
+                "request_key": "first-idea",
+            }
+            foreign = await owner.post(
+                f"{other_base}/sessions", json=first_input, headers=owner_headers
+            )
+            self.assertEqual(foreign.status_code, 422, foreign.text)
+            self.assertEqual(foreign.json()["detail"]["code"], "idea_unavailable")
+            self.assertEqual((await owner.get(f"{other_base}/sessions")).json()["sessions"], [])
+
+            first = await member.post(f"{base}/sessions", json=first_input, headers=member_headers)
+            self.assertEqual(first.status_code, 201, first.text)
+            first_run = first.json()["run"]
+            self.assertEqual(first_run["idea"], {"id": idea_id, "name": idea["name"]})
+            self.assertEqual(first_run["question"], first_input["question"])
+            first_id = first_run["id"]
+            update = await owner.put(idea_url, json=updated, headers=owner_headers)
+            self.assertEqual(update.status_code, 200, update.text)
+            repeated = await member.post(
+                f"{base}/sessions", json=first_input, headers=member_headers
+            )
+            self.assertEqual(repeated.json()["run"]["id"], first_id)
+            changed = await member.post(
+                f"{base}/sessions", json={**first_input, "idea_id": None}, headers=member_headers
+            )
+            self.assertEqual(changed.status_code, 409, changed.text)
+            self.assertEqual(await execute_run_async(runtime, str(ws), first_id), "completed")
+            self.assertIn(idea["instructions"], user_messages[0][-1])
+            self.assertNotIn(updated["instructions"], user_messages[0][-1])
+
+            follow_url = f"{base}/sessions/{first_run['session_id']}/runs"
+            follow_input = {
+                "question": "What changed this quarter?",
+                "idea_id": idea_id,
+                "request_key": "follow-idea",
+            }
+            follow = await member.post(follow_url, json=follow_input, headers=member_headers)
+            self.assertEqual(follow.status_code, 202, follow.text)
+            follow_run = follow.json()["run"]
+            self.assertEqual(follow_run["idea"], {"id": idea_id, "name": updated["name"]})
+            follow_run_url = f"{base}/runs/{follow_run['id']}"
+            self.assertEqual((await owner.delete(idea_url, headers=owner_headers)).status_code, 200)
+            replay = await member.post(follow_url, json=follow_input, headers=member_headers)
+            self.assertEqual(replay.json()["run"]["id"], follow_run["id"])
+            cancelled = await member.post(f"{follow_run_url}/cancel", headers=member_headers)
+            self.assertEqual(cancelled.json()["run"]["status"], "cancelled")
+            stale = await member.post(
+                follow_url,
+                json={**follow_input, "request_key": "stale-idea"},
+                headers=member_headers,
+            )
+            self.assertEqual(stale.status_code, 422, stale.text)
+            self.assertEqual(stale.json()["detail"]["code"], "idea_unavailable")
+
+            retry = await member.post(
+                f"{follow_run_url}/retry",
+                json={"request_key": "retry-idea"},
+                headers=member_headers,
+            )
+            self.assertEqual(retry.status_code, 202, retry.text)
+            retry_run = retry.json()["run"]
+            self.assertEqual(retry_run["idea"], follow_run["idea"])
+            self.assertEqual(
+                await execute_run_async(runtime, str(ws), retry_run["id"]), "completed"
+            )
+            self.assertEqual(user_messages[1][0], first_input["question"])
+            self.assertIn(updated["instructions"], user_messages[1][-1])
+
+            plain = await member.post(
+                follow_url,
+                json={"question": "Summarize", "request_key": "plain-follow"},
+                headers=member_headers,
+            )
+            plain_run = plain.json()["run"]
+            self.assertIsNone(plain_run["idea"])
+            self.assertEqual(
+                await execute_run_async(runtime, str(ws), plain_run["id"]), "completed"
+            )
+            self.assertEqual(
+                user_messages[2], [first_input["question"], follow_input["question"], "Summarize"]
+            )
+
+            audit = (await owner.get(f"{base}/audit")).json()["events"]
+            changes = [row for row in audit if row["target_type"] == "idea"]
+            self.assertEqual(
+                [row["action"] for row in changes], ["idea_deleted", "idea_updated", "idea_created"]
+            )
+            self.assertTrue(all(set(row["metadata"]) == {"name"} for row in changes))
+
     async def test_clarification_lifecycle(self) -> None:
         ws, _ = self._provision("clarification", "clarification-owner", "Clarifications")
         other_ws, _ = self._provision("other", "clarification-analyst", "Other workspace")
@@ -1292,7 +1460,7 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(auth_cfg.status_code, 200)
             self.assertEqual(
                 auth_cfg.json(),
-                {"oidc_enabled": False, "dev_auth_enabled": True},
+                {"firebase": None, "dev_auth_enabled": True},
             )
 
             self.assertEqual((await client.get("/api/v1/workspaces")).status_code, 401)

@@ -124,6 +124,10 @@ textarea {
   background: var(--qua-bg);
 }
 
+.qua-lang-select {
+  padding-inline: 7px;
+}
+
 .qua-bar-meta {
   margin-inline-start: auto;
   display: flex;
@@ -330,13 +334,6 @@ textarea {
   gap: 10px 14px;
 }
 
-.qua-heading-actions {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
 .qua-heading h1,
 .qua-heading h2 {
   font-size: 24px;
@@ -417,6 +414,7 @@ textarea {
   background: var(--qua-surface);
 }
 
+.qua-card-header,
 .qua-turn-header {
   display: flex;
   justify-content: space-between;
@@ -619,6 +617,11 @@ textarea {
   background: var(--qua-surface);
 }
 
+.qua-composer-compact {
+  gap: 6px;
+  padding: 8px;
+}
+
 .qua-composer-row {
   display: flex;
   flex-wrap: wrap;
@@ -632,6 +635,68 @@ textarea {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+
+.qua-composer-compact .qua-action {
+  padding-inline: 8px;
+}
+
+.qua-composer-icon {
+  display: none;
+}
+
+.qua-idea-trigger {
+  max-inline-size: 12rem;
+}
+
+.qua-idea-trigger > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.qua-idea-selected {
+  border-color: var(--qua-accent);
+  background: var(--qua-accent-soft);
+  color: var(--qua-accent);
+}
+
+.qua-idea-dialog {
+  max-inline-size: min(28rem, calc(100% - 24px));
+  inline-size: 100%;
+  max-block-size: min(32rem, calc(100dvh - 24px));
+  padding: 16px;
+  border: 1px solid var(--qua-border);
+  border-radius: 10px;
+  background: var(--qua-surface);
+  color: var(--qua-text);
+}
+
+.qua-idea-dialog::backdrop {
+  background: rgb(0 0 0 / 55%);
+}
+
+.qua-idea-dialog-body,
+.qua-idea-editor {
+  display: grid;
+  gap: 8px;
+}
+
+.qua-idea-option {
+  display: grid;
+  justify-content: stretch;
+  gap: 2px;
+  text-align: start;
+}
+
+.qua-idea-editor {
+  padding: 12px;
+  border: 1px solid var(--qua-border);
+  border-radius: 7px;
+}
+
+.qua-idea-instructions {
+  white-space: pre-wrap;
 }
 
 .qua-attachments,
@@ -953,6 +1018,31 @@ textarea:focus-visible {
   }
 }
 
+@media (max-width: 480px) {
+  .qua-composer-compact .qua-workspace-picker > span {
+    display: none;
+  }
+  .qua-composer-compact :is(.qua-composer-row, .qua-composer-actions) {
+    gap: 4px;
+  }
+  .qua-composer-compact .qua-select {
+    padding-inline: 4px;
+  }
+  .qua-composer-compact .qua-idea-trigger {
+    max-inline-size: 62px;
+  }
+  .qua-composer-compact .qua-composer-icon-button {
+    min-inline-size: 44px;
+  }
+  .qua-composer-compact .qua-composer-icon {
+    display: inline;
+    font-size: 18px;
+  }
+  .qua-composer-compact .qua-composer-button-text {
+    display: none;
+  }
+}
+
 @media (width <= 700px), (width <= 980px) and (height < 600px) {
   .qua-chat > .qua-turns {
     max-height: min(60vh, 30rem);
@@ -1027,6 +1117,7 @@ textarea:focus-visible {
   .qua-source,
   .qua-select,
   .qua-input,
+  .qua-composer-compact .qua-textarea,
   .qua-cite {
     min-block-size: 44px;
   }

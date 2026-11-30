@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import unittest
 from datetime import UTC, datetime, timedelta
@@ -26,6 +27,7 @@ from trading_r1.saas.wiki.articles import ArticleSummarizer
 from trading_r1.saas.wiki.clustering import EventClusterer
 from trading_r1.saas.wiki.crawler import (
     FeedFetchResult,
+    NewsCrawlSummary,
     build_news_batch,
     canonicalize_url,
     crawl_news_feeds,
@@ -61,9 +63,28 @@ RSS_FIXTURE = """<?xml version="1.0" encoding="UTF-8"?>
 
 
 class WikiStage3UnitTests(unittest.IsolatedAsyncioTestCase):
-    async def test_background_workflow_passes_a_sixty_second_deadline(self):
-        import asyncio
+    async def test_scheduled_news_crawl_uses_the_live_feed_clock(self):
+        config = HostedConfig(database_url="postgresql://test", wiki_news_tier2_enabled=False)
+        db = Mock(dispose=AsyncMock())
+        scheduled_at = datetime(2026, 11, 30, tzinfo=UTC)
+        with (
+            patch.object(jobs.DBOS, "step", return_value=lambda fn: fn),
+            patch.object(jobs.DBOS, "workflow", return_value=lambda fn: fn),
+            patch.object(jobs, "create_hosted_async_engine", return_value=db),
+            patch.object(
+                jobs,
+                "crawl_news_feeds",
+                return_value=NewsCrawlSummary(
+                    feeds_checked=1, feeds_failed=0, articles_seen=1, changed_commits=(19,)
+                ),
+            ) as crawl,
+        ):
+            news_workflow, _ = jobs.register_crawl_workflows(config)
+            self.assertEqual(await asyncio.to_thread(news_workflow, scheduled_at, None), 1)
 
+        self.assertIsNone(crawl.await_args.kwargs.get("now"))
+
+    async def test_background_workflow_passes_a_sixty_second_deadline(self):
         registered = {}
 
         def register(**options):
@@ -356,10 +377,20 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
             feed_url=feed, articles=tuple(parse_rss_feed(xml, feed_url=feed, fetched_at=self.now))
         )
         body = "PRIVATE_BODY_MARKER THYAO announced a fleet order. " + "Detailed context. " * 100
-        fetch = AsyncMock(return_value=body)
+        checked_at = self.now + timedelta(minutes=2)
+        clock_now = Mock(return_value=self.now - timedelta(minutes=2))
+
+        def read_article(_url: str) -> str:
+            clock_now.return_value = checked_at
+            return body
+
+        fetch = AsyncMock(side_effect=read_article)
         summarize = AsyncMock(return_value="THYAO announced a fleet order.")
         feed_fetch = AsyncMock(return_value=result)
-        with patch("trading_r1.saas.wiki.crawler.ArticleBrowser") as browser:
+        with (
+            patch("trading_r1.saas.wiki.crawler.ArticleBrowser") as browser,
+            patch("trading_r1.saas.wiki.crawler.utc_now", clock_now),
+        ):
             browser.return_value.__aenter__.return_value.fetch = fetch
             first = await crawl_news_feeds(
                 self.worker,
@@ -399,6 +430,9 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertIsNone(source["raw_payload"])
         self.assertEqual(source["excerpt"], summarize.return_value)
+        self.assertEqual(source["observed_at"], checked_at)
+        self.assertEqual(event["observed_at"], checked_at)
+        self.assertEqual(coverage["last_checked_at"], checked_at)
         self.assertEqual(event["summary"], summarize.return_value)
         self.assertIn(thyao, entity_keys)
         self.assertNotIn("PRIVATE_BODY_MARKER", json.dumps(coverage["cursor_state"]))
@@ -1179,7 +1213,7 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
                 "trading_r1.saas.wiki.crawler.fetch_rss_feed",
                 return_value=FeedFetchResult(feed_url=result.feed_url, not_modified=True),
             ):
-                await jobs._run_news_crawl(config, None, None)
+                await jobs._run_news_crawl(config, None)
         self.assertEqual(classifier.await_count, 2)
 
     async def test_periodic_fetcher_dbos_schedules_and_feed_status_endpoint(self) -> None:

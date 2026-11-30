@@ -7,9 +7,10 @@
     "dev": "vite",
     "build": "vite build",
     "check": "tsc --noEmit",
-    "test": "node --test src/lib/markdown.test.ts src/lib/api.test.ts src/lib/router.test.ts"
+    "test": "node --test src/lib/markdown.test.ts src/lib/api.test.ts src/lib/router.test.ts src/lib/i18n.test.ts"
   },
   "dependencies": {
+    "firebase": "^13.4.0",
     "solid-js": "^1.9.5"
   },
   "devDependencies": {

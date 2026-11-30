@@ -97,6 +97,7 @@ async def run_research(
     delivery: str = "",
     sources: list[dict[str, Any]] | None = None,
     document_context: str = "",
+    turn_guidance: str = "",
     use_istfin: bool = False,
     use_wiki: bool = False,
     allowed_tools: Collection[str] | None = None,
@@ -172,7 +173,7 @@ async def run_research(
             question,
             on_event=on_event,
             history=history,
-            reference_data=document_context,
+            reference_data="\n\n".join(filter(None, (turn_guidance, document_context))),
             attachments=attachments,
         )
     traj["citations"] = [c.to_dict() for c in cache.citations]

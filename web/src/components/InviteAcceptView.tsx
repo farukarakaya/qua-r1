@@ -3,6 +3,8 @@
 
 import { Show, createEffect, createSignal, onCleanup } from "solid-js";
 import { ApiError, acceptInvite } from "../lib/api.ts";
+import { errorLabel, t, type UiError } from "../lib/i18n.ts";
+import { LanguageSwitcher } from "./LanguageSwitcher.tsx";
 
 export function InviteAcceptView(props: {
   token: string;
@@ -10,7 +12,7 @@ export function InviteAcceptView(props: {
   onGoHome: () => void;
 }) {
   const [status, setStatus] = createSignal<"working" | "error">("working");
-  const [message, setMessage] = createSignal("Validating invitation...");
+  const [message, setMessage] = createSignal<UiError>("invite.validating");
 
   createEffect(() => {
     const token = props.token;
@@ -19,7 +21,7 @@ export function InviteAcceptView(props: {
       active = false;
     });
     setStatus("working");
-    setMessage("Accepting workspace invitation...");
+    setMessage("invite.accepting");
     void acceptInvite(token)
       .then(async (res) => {
         if (!active) {
@@ -32,22 +34,23 @@ export function InviteAcceptView(props: {
           return;
         }
         setStatus("error");
-        if (err instanceof ApiError) {
-          setMessage(err.message);
-        } else {
-          setMessage("Could not accept invitation.");
-        }
+        setMessage(err instanceof ApiError ? err : "invite.acceptFailed");
       });
   });
 
   return (
     <main class="qua-center-shell">
       <section class="qua-card" aria-labelledby="qua-invite-title">
-        <h1 id="qua-invite-title">Workspace invitation</h1>
-        <p class={status() === "error" ? "qua-alert qua-alert-danger" : "qua-muted"}>{message()}</p>
+        <div class="qua-card-header">
+          <h1 id="qua-invite-title">{t("invite.title")}</h1>
+          <LanguageSwitcher />
+        </div>
+        <p class={status() === "error" ? "qua-alert qua-alert-danger" : "qua-muted"}>
+          {errorLabel(message())}
+        </p>
         <Show when={status() === "error"}>
           <button type="button" class="qua-action" onClick={props.onGoHome}>
-            Return to workspaces
+            {t("invite.return")}
           </button>
         </Show>
       </section>

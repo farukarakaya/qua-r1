@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from trading_r1 import __version__
-from trading_r1.saas.auth import OidcClient
+from trading_r1.saas.auth import FirebaseVerifier
 from trading_r1.saas.config import HostedConfig
 from trading_r1.saas.db import create_hosted_async_engine, normalize_sqlalchemy_url
 from trading_r1.saas.routes import router
@@ -38,7 +38,7 @@ def create_hosted_app(
     *,
     engine: AsyncEngine | None = None,
     dbos_client: DBOSClient | None = None,
-    oidc_client: OidcClient | None = None,
+    firebase_verifier: FirebaseVerifier | None = None,
 ) -> FastAPI:
     """Build the hosted multi-tenant Qua SaaS FastAPI application."""
     cfg = config or HostedConfig.from_env()
@@ -66,7 +66,7 @@ def create_hosted_app(
     app = FastAPI(title="Qua SaaS", version=__version__, lifespan=lifespan)
     app.state.config = cfg
     app.state.session_secret = session_secret
-    app.state.oidc = oidc_client or OidcClient(cfg)
+    app.state.firebase = firebase_verifier or FirebaseVerifier(cfg)
     if engine is not None:
         app.state.engine = engine
     if dbos_client is not None:

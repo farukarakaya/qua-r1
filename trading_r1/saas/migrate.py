@@ -153,7 +153,10 @@ def apply_role_grants(
             )
             conn.execute(sa.text(f"GRANT DELETE ON qua.sessions TO {api}"))
             conn.execute(
-                sa.text(f"GRANT SELECT, INSERT, UPDATE, DELETE ON qua.session_attachments TO {api}")
+                sa.text(
+                    "GRANT SELECT, INSERT, UPDATE, DELETE ON "
+                    f"qua.session_attachments, qua.workspace_ideas TO {api}"
+                )
             )
             conn.execute(sa.text(f"GRANT SELECT, INSERT ON qua.run_attachments TO {api}"))
             conn.execute(sa.text(f"GRANT SELECT, INSERT ON qua.audit_events TO {api}"))

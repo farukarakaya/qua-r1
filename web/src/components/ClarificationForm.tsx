@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { For, Show, createMemo, createSignal } from "solid-js";
+import { errorLabel, formatTime, t, type UiError } from "../lib/i18n.ts";
 import type { ClarificationAnswer, PendingClarification } from "../lib/types.ts";
 
 export function ClarificationForm(props: {
@@ -11,7 +12,7 @@ export function ClarificationForm(props: {
   const [choices, setChoices] = createSignal<Record<string, number | "other">>({});
   const [other, setOther] = createSignal<Record<string, string>>({});
   const [submitting, setSubmitting] = createSignal(false);
-  const [error, setError] = createSignal("");
+  const [error, setError] = createSignal<UiError | null>(null);
   const answers = createMemo(() =>
     props.request.questions.map((question) => {
       const selection = choices()[question.id];
@@ -25,11 +26,11 @@ export function ClarificationForm(props: {
     ev.preventDefault();
     if (!canSubmit()) return;
     setSubmitting(true);
-    setError("");
+    setError(null);
     try {
       await props.onAnswer(answers());
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not submit your answers.");
+      setError(err instanceof Error ? err : "clarification.submitFailed");
     } finally {
       setSubmitting(false);
     }
@@ -38,7 +39,7 @@ export function ClarificationForm(props: {
   return (
     <form class="qua-clarification" onSubmit={(ev) => void submit(ev)}>
       <p class="qua-muted" role="status">
-        Reply by {new Date(props.request.expires_at).toLocaleTimeString()}.
+        {t("clarification.deadline", { time: formatTime(props.request.expires_at) })}
       </p>
       <For each={props.request.questions}>
         {(question) => {
@@ -73,12 +74,12 @@ export function ClarificationForm(props: {
                   checked={choices()[question.id] === "other"}
                   onChange={() => choose("other")}
                 />
-                Other
+                {t("clarification.other")}
               </label>
               <Show when={choices()[question.id] === "other"}>
                 <input
                   class="qua-input"
-                  aria-label={`Other answer for ${question.question}`}
+                  aria-label={t("clarification.otherAnswer", { question: question.question })}
                   value={other()[question.id] ?? ""}
                   maxLength={1000}
                   onInput={(ev) => setOther((prev) => ({ ...prev, [question.id]: ev.currentTarget.value }))}
@@ -89,10 +90,10 @@ export function ClarificationForm(props: {
         }}
       </For>
       <Show when={error()}>
-        <p class="qua-alert qua-alert-warning" role="alert">{error()}</p>
+        <p class="qua-alert qua-alert-warning" role="alert">{errorLabel(error())}</p>
       </Show>
       <button class="qua-action qua-primary" type="submit" disabled={!canSubmit()}>
-        {submitting() ? "Submitting…" : "Submit answers"}
+        {t(submitting() ? "common.submitting" : "clarification.submit")}
       </button>
     </form>
   );

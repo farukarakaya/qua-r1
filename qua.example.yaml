@@ -208,12 +208,11 @@ saas:
   session_ttl_s: 86400
   dev_auth_enabled: false
 
-  # Production OIDC login. saas dev uses development authentication instead.
-  oidc_issuer: ''
-  oidc_client_id: ''
-  oidc_client_secret: ${QUA_SAAS_OIDC_CLIENT_SECRET:-}
-  oidc_redirect_uri: ''
-  oidc_scopes: openid profile email
+  # Production sign-in: Firebase email link. saas dev uses development authentication instead.
+  # The API key is the public web key. Auth domain defaults to <project>.firebaseapp.com.
+  firebase_project_id: ''
+  firebase_api_key: ''
+  firebase_auth_domain: ''
 
   # Analyst/reader selection, provider availability, allowed tools. stub is for development tests.
   engine_mode: research

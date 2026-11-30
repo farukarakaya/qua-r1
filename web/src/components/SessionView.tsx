@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { For, Show, createEffect, createMemo, on } from "solid-js";
+import { formatNumber, modeLabel, phaseLabel, planStatusLabel, roleLabel, statusLabel, t } from "../lib/i18n.ts";
 import type {
   AttachmentRef,
   ClarificationAnswer,
+  IdeaLibrary,
   PlanItemData,
   ReportPayload,
   RunRecord,
@@ -12,6 +14,7 @@ import type {
   Workspace,
 } from "../lib/types.ts";
 import { ClarificationForm } from "./ClarificationForm.tsx";
+import { IdeaPicker } from "./IdeaPicker.tsx";
 import { MarkdownView } from "./MarkdownView.tsx";
 
 const ATTACHMENT_ACCEPT =
@@ -19,12 +22,19 @@ const ATTACHMENT_ACCEPT =
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) {
-    return `${bytes} B`;
+    return `${formatNumber(bytes)} B`;
   }
   if (bytes < 1024 * 1024) {
-    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+    return `${formatNumber(Math.max(1, Math.round(bytes / 1024)))} KB`;
   }
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  const megabytes = bytes / (1024 * 1024);
+  return `${formatNumber(Math.round(megabytes * 10) / 10)} MB`;
+}
+
+function formatReportDetails(report: ReportPayload): string {
+  const model = t("session.model", { model: report.model || t("session.hostedModel") });
+  if (report.elapsed_s == null) return model;
+  return `${model} | ${t("session.elapsed", { seconds: formatNumber(report.elapsed_s) })}`;
 }
 
 function extractClipboardFiles(ev: ClipboardEvent): File[] {
@@ -48,7 +58,7 @@ function AttachmentBadge(props: { att: AttachmentRef }) {
   return (
     <Show
       when={props.att.kind === "image"}
-      fallback={<span class="qua-turn-label">{props.att.kind === "pdf" ? "PDF" : "TEXT"}</span>}
+      fallback={<span class="qua-turn-label">{props.att.kind === "pdf" ? "PDF" : t("composer.textAttachment")}</span>}
     >
       <img class="qua-attachment-thumb" src={props.att.content_url} alt={props.att.filename} />
     </Show>
@@ -62,7 +72,7 @@ function StagedAttachments(props: {
 }) {
   return (
     <Show when={props.attachments.length > 0}>
-      <ul class="qua-attachments" aria-label="Staged attachments">
+      <ul class="qua-attachments" aria-label={t("composer.stagedAttachments")}>
         <For each={props.attachments}>
           {(att) => (
             <li class="qua-attachment-chip">
@@ -72,7 +82,7 @@ function StagedAttachments(props: {
               <button
                 type="button"
                 class="qua-attachment-remove"
-                aria-label={`Remove ${att.filename}`}
+                aria-label={t("composer.removeAttachment", { filename: att.filename })}
                 disabled={props.disabled}
                 onClick={() => props.onRemove(att.id)}
               >
@@ -87,11 +97,13 @@ function StagedAttachments(props: {
 }
 
 function AttachFilesButton(props: {
+  label: string;
   uploading: boolean;
   disabled?: boolean;
   onSelectFiles: (files: File[]) => void;
 }) {
   let inputRef: HTMLInputElement | undefined;
+  const label = () => props.uploading ? t("composer.uploading") : props.label;
   return (
     <>
       <input
@@ -112,21 +124,24 @@ function AttachFilesButton(props: {
       />
       <button
         type="button"
-        class="qua-action"
+        class="qua-action qua-composer-icon-button"
+        aria-label={props.uploading ? label() : t("composer.attachFiles")}
+        title={props.uploading ? label() : t("composer.attachFiles")}
         disabled={props.disabled || props.uploading}
         onClick={() => inputRef?.click()}
       >
-        {props.uploading ? "Uploading..." : "Attach files"}
+        <span class="qua-composer-icon" aria-hidden="true">{props.uploading ? "…" : "📎︎"}</span>
+        <span class="qua-composer-button-text">{label()}</span>
       </button>
     </>
   );
 }
 
 const SAMPLE_PROMPTS = [
-  "Review THYAO latest quarterly results and key margin drivers.",
-  "Summarize recent KAP disclosures and valuation ratios for AKBNK.",
-  "Compare KCHOL and SAHOL capital allocation updates.",
-];
+  "research.sampleThyao",
+  "research.sampleAkbnk",
+  "research.sampleHoldings",
+] as const;
 
 function toneForStatus(status: string): string {
   if (status === "completed" || status === "running") {
@@ -145,26 +160,34 @@ function ModePicker(props: {
 }) {
   return (
     <label class="qua-workspace-picker">
-      <span>Mode</span>
+      <span>{t("composer.mode")}</span>
       <select
         class="qua-select"
+        aria-label={t("composer.mode")}
         value={props.mode}
         onChange={(event) => props.onModeChange(event.currentTarget.value)}
         disabled={props.disabled}
       >
-        <option value="auto">Auto</option>
-        <option value="research">Research</option>
-        <option value="analytical">Analytical</option>
+        <option value="auto">{modeLabel("auto")}</option>
+        <option value="research">{modeLabel("research")}</option>
+        <option value="analytical">{modeLabel("analytical")}</option>
       </select>
     </label>
   );
 }
 
-function PromptComposer(props: {
+type ComposerIdeas = {
+  ideaLibrary: IdeaLibrary;
+  ideaId: string | null;
+  onIdeaChange: (id: string | null) => void;
+};
+
+function PromptComposer(props: ComposerIdeas & {
   id: string;
   label: string;
   placeholder: string;
   rows: number;
+  compact?: boolean;
   submitLabel: string;
   submittingLabel: string;
   draft: string;
@@ -180,18 +203,23 @@ function PromptComposer(props: {
   errorMsg: string | null;
   onSubmit: () => void;
 }) {
+  const submitLabel = () => props.submitting ? props.submittingLabel : props.submitLabel;
   return (
     <form
       class="qua-composer"
+      classList={{ "qua-composer-compact": props.compact }}
       onSubmit={(e) => {
         e.preventDefault();
         props.onSubmit();
       }}
     >
-      <label for={props.id}>{props.label}</label>
+      <Show when={!props.compact}>
+        <label for={props.id}>{props.label}</label>
+      </Show>
       <textarea
         id={props.id}
         class="qua-textarea"
+        aria-label={props.compact ? props.label : undefined}
         rows={props.rows}
         placeholder={props.placeholder}
         value={props.draft}
@@ -222,7 +250,14 @@ function PromptComposer(props: {
             onModeChange={props.onModeChange}
             disabled={props.disabled}
           />
+          <IdeaPicker
+            library={props.ideaLibrary}
+            selectedId={props.ideaId}
+            onSelect={props.onIdeaChange}
+            disabled={!!props.disabled || props.submitting}
+          />
           <AttachFilesButton
+            label={t(props.compact ? "composer.attach" : "composer.attachFiles")}
             uploading={props.uploadingAttachments}
             disabled={props.disabled || props.submitting}
             onSelectFiles={props.onUploadAttachments}
@@ -230,17 +265,20 @@ function PromptComposer(props: {
         </div>
         <button
           type="submit"
-          class="qua-action qua-primary"
+          class="qua-action qua-primary qua-composer-icon-button"
+          aria-label={submitLabel()}
+          title={submitLabel()}
           disabled={props.disabled || props.submitting || props.uploadingAttachments}
         >
-          {props.submitting ? props.submittingLabel : props.submitLabel}
+          <span class="qua-composer-icon" aria-hidden="true">{props.submitting ? "…" : "↑"}</span>
+          <span class="qua-composer-button-text">{submitLabel()}</span>
         </button>
       </div>
     </form>
   );
 }
 
-export function NewResearchView(props: {
+export function NewResearchView(props: ComposerIdeas & {
   workspace: Workspace;
   draft: string;
   onDraftChange: (v: string) => void;
@@ -259,26 +297,23 @@ export function NewResearchView(props: {
       <section class="qua-reading">
         <div class="qua-heading">
           <div>
-            <p class="qua-context">WORKSPACE RESEARCH</p>
+            <p class="qua-context">{t("research.context")}</p>
             <h1>{props.workspace.name}</h1>
           </div>
-          <span class="qua-status">{props.workspace.role}</span>
+          <span class="qua-status">{roleLabel(props.workspace.role)}</span>
         </div>
 
         <div class="qua-card">
-          <p class="qua-muted">
-            Ask a BIST company or disclosure question. Reports save to your team workspace with
-            citations and sources.
-          </p>
+          <p class="qua-muted">{t("research.intro")}</p>
           <div class="qua-examples">
             <For each={SAMPLE_PROMPTS}>
               {(sample) => (
                 <button
                   type="button"
                   class="qua-action"
-                  onClick={() => props.onDraftChange(sample)}
+                  onClick={() => props.onDraftChange(t(sample))}
                 >
-                  {sample}
+                  {t(sample)}
                 </button>
               )}
             </For>
@@ -288,15 +323,18 @@ export function NewResearchView(props: {
 
       <PromptComposer
         id="new-research-question"
-        label="Research question"
-        placeholder="Ask about a BIST company, filing, or financial ratio..."
+        label={t("research.question")}
+        placeholder={t("research.placeholder")}
         rows={4}
-        submitLabel="Run research"
-        submittingLabel="Submitting..."
+        submitLabel={t("research.submit")}
+        submittingLabel={t("common.submitting")}
         draft={props.draft}
         onDraftChange={props.onDraftChange}
         mode={props.mode}
         onModeChange={props.onModeChange}
+        ideaLibrary={props.ideaLibrary}
+        ideaId={props.ideaId}
+        onIdeaChange={props.onIdeaChange}
         attachments={props.attachments}
         uploadingAttachments={props.uploadingAttachments}
         onUploadAttachments={props.onUploadAttachments}
@@ -309,7 +347,7 @@ export function NewResearchView(props: {
   );
 }
 
-export function SessionView(props: {
+export function SessionView(props: ComposerIdeas & {
   workspace: Workspace;
   currentUserId: string;
   session: SessionMeta;
@@ -326,8 +364,6 @@ export function SessionView(props: {
   uploadingAttachments: boolean;
   onUploadAttachments: (files: File[]) => void;
   onRemoveAttachment: (attachmentId: string) => void;
-  deletingSession: boolean;
-  onDeleteSession: () => void;
   submitting: boolean;
   actionBusyRunId: string | null;
   errorMsg: string | null;
@@ -343,11 +379,6 @@ export function SessionView(props: {
     props.runs.some((r) => r.status === "queued" || r.status === "running"),
   );
   const pendingQuestion = () => props.runs.at(-1)?.pending_clarification?.request_id;
-  const canDeleteSession = createMemo(
-    () =>
-      (props.workspace.role === "owner" || props.session.created_by === props.currentUserId) &&
-      !hasActiveRun(),
-  );
 
   createEffect(
     on(
@@ -371,31 +402,21 @@ export function SessionView(props: {
     <div class="qua-main qua-chat">
       <div class="qua-heading">
         <div>
-          <p class="qua-context">CONTEXT V{props.session.context_version}</p>
+          <p class="qua-context">
+            {t("session.context", { version: formatNumber(props.session.context_version) })}
+          </p>
           <h1>{props.session.title}</h1>
         </div>
-        <div class="qua-heading-actions">
-          <Show when={hasActiveRun()}>
-            <span class="qua-status" role="status">
-              {pendingQuestion() ? "Waiting for your answer" : "Live run in progress"}
-            </span>
-          </Show>
-          <Show when={canDeleteSession()}>
-            <button
-              type="button"
-              class="qua-action qua-danger-btn"
-              disabled={props.deletingSession}
-              onClick={props.onDeleteSession}
-            >
-              {props.deletingSession ? "Deleting..." : "Delete session"}
-            </button>
-          </Show>
-        </div>
+        <Show when={hasActiveRun()}>
+          <span class="qua-status" role="status">
+            {t(pendingQuestion() ? "session.waitingForYou" : "session.live")}
+          </span>
+        </Show>
       </div>
 
-      <div class="qua-turns" role="region" aria-label="Chat history" tabindex="0" ref={chatHistory}>
+      <div class="qua-turns" role="region" aria-label={t("session.history")} tabindex="0" ref={chatHistory}>
         <Show when={props.runs.length === 0}>
-          <p class="qua-muted">No turns yet in this session. Ask a question below to start.</p>
+          <p class="qua-muted">{t("session.noTurns")}</p>
         </Show>
         <For each={props.runs}>
           {(run) => {
@@ -414,20 +435,26 @@ export function SessionView(props: {
             const planItems = () => props.livePlanByRun[run.id] || [];
 
             return (
-              <article class="qua-turn" aria-label={`Turn ${run.session_seq}`}>
+              <article
+                class="qua-turn"
+                aria-label={t("session.turnLabel", { seq: formatNumber(run.session_seq) })}
+              >
                 <div class="qua-turn-header">
                   <span class="qua-turn-label">
-                    Turn {run.session_seq} | {run.mode}
+                    {t("session.turn", { seq: formatNumber(run.session_seq), mode: modeLabel(run.mode) })}
                   </span>
                   <span class="qua-status" data-tone={toneForStatus(run.status)}>
-                    {run.status}
+                    {statusLabel(run.status)}
                   </span>
                 </div>
 
                 <p class="qua-question">{run.question}</p>
+                <Show when={run.idea}>
+                  {(idea) => <p class="qua-muted">{t("ideas.selected", { name: idea().name })}</p>}
+                </Show>
 
                 <Show when={(run.attachments ?? []).length > 0}>
-                  <ul class="qua-turn-attachments" aria-label="Turn attachments">
+                  <ul class="qua-turn-attachments" aria-label={t("session.turnAttachments")}>
                     <For each={run.attachments ?? []}>
                       {(att) => (
                         <li>
@@ -450,7 +477,7 @@ export function SessionView(props: {
                 <Show when={isActive()}>
                   <div class="qua-card">
                     <p class="qua-muted" role="status">
-                      Phase: {livePhase().replace(/_/g, " ")}
+                      {t("activity.phase", { phase: phaseLabel(livePhase()) })}
                     </p>
                     <Show when={run.pending_clarification} keyed>
                       {(request) => (
@@ -461,7 +488,7 @@ export function SessionView(props: {
                       )}
                     </Show>
                     <Show when={run.waiting_for_answer && !run.pending_clarification}>
-                      <p class="qua-muted" role="status">Waiting for the run submitter to answer.</p>
+                      <p class="qua-muted" role="status">{t("session.waitingForSubmitter")}</p>
                     </Show>
                     <Show when={planItems().length > 0}>
                       <ol class="qua-steps">
@@ -470,7 +497,7 @@ export function SessionView(props: {
                             <li
                               aria-current={item.status === "in_progress" ? "step" : undefined}
                             >
-                              {item.step} ({item.status})
+                              {item.step} ({planStatusLabel(item.status)})
                             </li>
                           )}
                         </For>
@@ -480,7 +507,7 @@ export function SessionView(props: {
                       <div>
                         <Show
                           when={!(run.status === "running" && run.cancel_requested_at)}
-                          fallback={<p class="qua-muted">Cancellation requested...</p>}
+                          fallback={<p class="qua-muted">{t("session.cancelRequested")}</p>}
                         >
                           <button
                             type="button"
@@ -488,7 +515,7 @@ export function SessionView(props: {
                             disabled={props.actionBusyRunId === run.id}
                             onClick={() => props.onCancel(run.id)}
                           >
-                            {props.actionBusyRunId === run.id ? "Cancelling..." : "Cancel run"}
+                            {t(props.actionBusyRunId === run.id ? "session.cancelling" : "session.cancel")}
                           </button>
                         </Show>
                       </div>
@@ -499,27 +526,23 @@ export function SessionView(props: {
                 <Show when={run.status === "completed"}>
                   <Show
                     when={report()}
-                    fallback={<p class="qua-muted">Loading saved report...</p>}
+                    fallback={<p class="qua-muted">{t("session.loadingReport")}</p>}
                   >
                     {(rep) => (
                       <>
                         <Show when={rep().model === "stub-bist-1"}>
                           <p class="qua-alert qua-alert-warning">
-                            Demo report. This run used sample data. For live results, submit the
-                            question in a new session with the research worker.
+                            {t("session.demoReport")}
                           </p>
                         </Show>
                         <div class="qua-turn-header">
-                          <span class="qua-muted">
-                            Model: {rep().model || "hosted"}
-                            {rep().elapsed_s != null ? ` | ${rep().elapsed_s}s` : ""}
-                          </span>
+                          <span class="qua-muted">{formatReportDetails(rep())}</span>
                           <button
                             type="button"
                             class="qua-action"
                             onClick={() => props.onDownloadMarkdown(run.id)}
                           >
-                            Download Markdown
+                            {t("session.download")}
                           </button>
                         </div>
 
@@ -547,10 +570,16 @@ export function SessionView(props: {
                         : "qua-alert qua-alert-warning"
                     }
                   >
-                    <p>{run.error_message || `Run ended with status ${run.status}.`}</p>
+                    <p>
+                      {run.error_message || t(
+                        run.status === "failed"
+                          ? "session.failed"
+                          : run.status === "interrupted" ? "session.interrupted" : "session.cancelled",
+                      )}
+                    </p>
                     <Show when={props.partialSourceCount > 0}>
                       <p class="qua-muted">
-                        Session sources recorded: {props.partialSourceCount} (see Sources panel).
+                        {t("session.partialSources", { count: formatNumber(props.partialSourceCount) })}
                       </p>
                     </Show>
                   </div>
@@ -562,7 +591,7 @@ export function SessionView(props: {
                         disabled={props.actionBusyRunId === run.id}
                         onClick={() => props.onRetry(run.id)}
                       >
-                        {props.actionBusyRunId === run.id ? "Retrying..." : "Retry run"}
+                        {t(props.actionBusyRunId === run.id ? "session.retrying" : "session.retry")}
                       </button>
                     </div>
                   </Show>
@@ -575,15 +604,19 @@ export function SessionView(props: {
 
       <PromptComposer
         id="followup-question"
-        label="Ask a follow-up"
-        placeholder="Build on completed turns in this session..."
-        rows={3}
-        submitLabel="Run follow-up"
-        submittingLabel="Sending..."
+        label={t("session.followUp")}
+        placeholder={t("session.followUpPlaceholder")}
+        rows={1}
+        compact
+        submitLabel={t("session.send")}
+        submittingLabel={t("session.sending")}
         draft={props.draft}
         onDraftChange={props.onDraftChange}
         mode={props.mode}
         onModeChange={props.onModeChange}
+        ideaLibrary={props.ideaLibrary}
+        ideaId={props.ideaId}
+        onIdeaChange={props.onIdeaChange}
         attachments={props.attachments}
         uploadingAttachments={props.uploadingAttachments}
         onUploadAttachments={props.onUploadAttachments}

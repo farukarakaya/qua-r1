@@ -148,9 +148,7 @@ def register_brief_workflow(config: HostedConfig, client: DBOSClient) -> None:
         return result.status
 
 
-async def _run_news_crawl(
-    config: HostedConfig, client: DBOSClient | None, as_of: datetime | None
-) -> NewsCrawlSummary:
+async def _run_news_crawl(config: HostedConfig, client: DBOSClient | None) -> NewsCrawlSummary:
     db = create_hosted_async_engine(config.effective_worker_url(), poolclass=NullPool)
     enqueue = partial(enqueue_brief, client, config.wiki_briefs_queue) if client else None
     try:
@@ -164,7 +162,6 @@ async def _run_news_crawl(
                 provider_credentials=config.provider_credentials,
             ).summarize,
             enqueue_brief=enqueue,
-            now=as_of,
         )
         if config.wiki_news_tier2_enabled:
             cluster = await EventClusterer(
@@ -231,13 +228,13 @@ def register_crawl_workflows(
     config: HostedConfig, client: DBOSClient | None = None
 ) -> tuple[Any, Any]:
     @DBOS.step(name="qua_wiki_run_news_crawl", retries_allowed=True)
-    def run_news_crawl_step(scheduled_time: datetime | None = None) -> int:
-        return len(asyncio.run(_run_news_crawl(config, client, scheduled_time)).changed_commits)
+    def run_news_crawl_step() -> int:
+        return len(asyncio.run(_run_news_crawl(config, client)).changed_commits)
 
     @DBOS.workflow(name=NEWS_CRAWL_WORKFLOW_NAME)
     def news_crawl_workflow(scheduled_time: datetime | None = None, context: Any = None) -> int:
-        del context
-        return run_news_crawl_step(scheduled_time)
+        del scheduled_time, context
+        return run_news_crawl_step()
 
     @DBOS.step(name="qua_wiki_run_periodic_fetch", retries_allowed=True)
     def run_periodic_fetch_step(scheduled_time: datetime | None = None) -> int:

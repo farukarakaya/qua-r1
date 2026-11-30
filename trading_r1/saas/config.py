@@ -165,11 +165,9 @@ class HostedConfig(BaseModel):
     session_ttl_s: int = Field(86_400, ge=60)
     app_origin: str = "http://127.0.0.1:8080"
 
-    oidc_issuer: str = ""
-    oidc_client_id: str = ""
-    oidc_client_secret: str = Field("", repr=False)
-    oidc_redirect_uri: str = ""
-    oidc_scopes: str = "openid profile email"
+    firebase_project_id: str = ""
+    firebase_api_key: str = ""
+    firebase_auth_domain: str = ""
     dev_auth_enabled: bool = False
 
     engine_mode: Literal["research", "stub"] = "research"

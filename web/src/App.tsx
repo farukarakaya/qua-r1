@@ -4,6 +4,7 @@
 import { For, Show, batch, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { AuthGate } from "./components/AuthGate.tsx";
 import { InviteAcceptView } from "./components/InviteAcceptView.tsx";
+import { LanguageSwitcher } from "./components/LanguageSwitcher.tsx";
 import { NewResearchView, SessionView } from "./components/SessionView.tsx";
 import { SettingsView } from "./components/SettingsView.tsx";
 import { SourcesRail } from "./components/SourcesRail.tsx";
@@ -22,6 +23,7 @@ import {
   getRun,
   getRunSources,
   getSession,
+  listIdeas,
   listSessions,
   listWorkspaces,
   logout,
@@ -30,6 +32,17 @@ import {
   streamRunEvents,
   uploadAttachment,
 } from "./lib/api.ts";
+import {
+  errorLabel,
+  formatNumber,
+  locale,
+  roleLabel,
+  statusLabel,
+  syncDocumentLocale,
+  t,
+  type UiError,
+} from "./lib/i18n.ts";
+import type { MessageKey } from "./lib/messages.ts";
 import { type AppRoute, navigateTo, parseRoute } from "./lib/router.ts";
 import type {
   AttachmentRef,
@@ -38,6 +51,8 @@ import type {
   ClarificationAnswer,
   ConnectionState,
   HostedEventFrame,
+  IdeaLibrary,
+  IdeaSummary,
   PlanItemData,
   ReportPayload,
   RunRecord,
@@ -51,7 +66,7 @@ import type {
 export function App() {
   const [route, setRoute] = createSignal<AppRoute>(parseRoute(window.location.pathname));
   const [authConfig, setAuthConfig] = createSignal<AuthConfig>({
-    oidc_enabled: false,
+    firebase: null,
     dev_auth_enabled: false,
   });
   const [user, setUser] = createSignal<User | null>(null);
@@ -76,17 +91,24 @@ export function App() {
   const [newMode, setNewMode] = createSignal("auto");
   const [followDraft, setFollowDraft] = createSignal("");
   const [followMode, setFollowMode] = createSignal("auto");
+  const [ideas, setIdeas] = createSignal<IdeaSummary[]>([]);
+  const [ideasLoading, setIdeasLoading] = createSignal(false);
+  const [ideasFailed, setIdeasFailed] = createSignal(false);
+  const [ideaId, setIdeaId] = createSignal<string | null>(null);
   const [newAttachments, setNewAttachments] = createSignal<AttachmentRef[]>([]);
   const [followAttachments, setFollowAttachments] = createSignal<AttachmentRef[]>([]);
   const [uploadingTarget, setUploadingTarget] = createSignal<"new" | "follow" | null>(null);
   const [deletingSessionId, setDeletingSessionId] = createSignal<string | null>(null);
   const [submitting, setSubmitting] = createSignal(false);
   const [actionBusyRunId, setActionBusyRunId] = createSignal<string | null>(null);
-  const [bannerError, setBannerError] = createSignal<string | null>(null);
-  const [composerError, setComposerError] = createSignal<string | null>(null);
+  const [bannerError, setBannerError] = createSignal<UiError | null>(null);
+  const [composerError, setComposerError] = createSignal<UiError | null>(null);
+
+  createEffect(() => syncDocumentLocale(locale()));
 
   let streamAbort: AbortController | null = null;
   let workspaceLoadGen = 0;
+  let ideaLoadGen = 0;
   let sessionLoadGen = 0;
   let sourcesLoadGen = 0;
   let clarificationLoadGen = 0;
@@ -137,12 +159,43 @@ export function App() {
     setUser(null);
   }
 
-  function reportActionError(err: unknown, fallback: string, toComposer = false) {
+  async function loadIdeas(workspaceId: string) {
+    const gen = ++ideaLoadGen;
+    setIdeasLoading(true);
+    setIdeasFailed(false);
+    try {
+      const items = await listIdeas(workspaceId);
+      if (gen === ideaLoadGen) setIdeas(items);
+    } catch (err) {
+      if (gen !== ideaLoadGen) return;
+      if (err instanceof ApiError && err.status === 401) {
+        markUnauthorized();
+      } else {
+        setIdeasFailed(true);
+      }
+    } finally {
+      if (gen === ideaLoadGen) setIdeasLoading(false);
+    }
+  }
+
+  function reloadIdeas() {
+    const wid = currentWorkspaceId();
+    if (user() && wid) void loadIdeas(wid);
+  }
+
+  const ideaLibrary = createMemo<IdeaLibrary>(() => ({
+    items: ideas(),
+    loading: ideasLoading(),
+    failed: ideasFailed(),
+    reload: reloadIdeas,
+  }));
+
+  function reportActionError(err: unknown, fallback: MessageKey, toComposer = false) {
     if (err instanceof ApiError && err.status === 401) {
       markUnauthorized();
       return;
     }
-    const msg = err instanceof ApiError ? err.message : fallback;
+    const msg = err instanceof ApiError ? err : fallback;
     if (toComposer) {
       setComposerError(msg);
     } else {
@@ -168,6 +221,14 @@ export function App() {
     () => workspaces().find((w) => w.id === currentWorkspaceId()) ?? null,
   );
 
+  createEffect(() => {
+    ideaLoadGen += 1;
+    setIdeas([]);
+    setIdeasLoading(false);
+    setIdeasFailed(false);
+    reloadIdeas();
+  });
+
   async function handleUnauthorizedOrAccessLost(err: unknown) {
     if (err instanceof ApiError && err.status === 401) {
       markUnauthorized();
@@ -175,7 +236,7 @@ export function App() {
     }
     if (err instanceof ApiError && err.status === 404) {
       clearWorkspaceState();
-      setBannerError("That workspace or research session is unavailable or access changed.");
+      setBannerError("app.accessLost");
       const list = await listWorkspaces().catch(() => []);
       setWorkspaces(list);
       if (list.length > 0) {
@@ -185,7 +246,7 @@ export function App() {
       }
       return;
     }
-    setBannerError(err instanceof ApiError ? err.message : "Request failed.");
+    setBannerError(err instanceof ApiError ? err : "app.requestFailed");
   }
 
   async function refreshWorkspacesAndLand(preferredWorkspaceId?: string) {
@@ -246,7 +307,7 @@ export function App() {
           markUnauthorized();
           return;
         }
-        setBannerError(err instanceof ApiError ? err.message : "Could not load saved report.");
+        setBannerError(err instanceof ApiError ? err : "app.loadReportFailed");
       }
     }
     if (Object.keys(loaded).length > 0) {
@@ -454,7 +515,7 @@ export function App() {
     void (async () => {
       try {
         const cfg = await getAuthConfig().catch(() => ({
-          oidc_enabled: false,
+          firebase: null,
           dev_auth_enabled: false,
         }));
         setAuthConfig(cfg);
@@ -463,12 +524,12 @@ export function App() {
         try {
           await refreshWorkspacesAndLand();
         } catch (err) {
-          reportActionError(err, "Could not load workspaces.");
+          reportActionError(err, "app.loadWorkspacesFailed");
         }
       } catch (err) {
         setUser(null);
         if (!(err instanceof ApiError && err.status === 401)) {
-          setBannerError(err instanceof ApiError ? err.message : "Could not connect to server.");
+          setBannerError(err instanceof ApiError ? err : "app.connectionFailed");
         }
       } finally {
         setBooting(false);
@@ -480,6 +541,7 @@ export function App() {
     const u = user();
     const wid = currentWorkspaceId();
     const r = route();
+    setIdeaId(null);
     if (!u || !wid || r.kind === "invite") {
       return;
     }
@@ -542,7 +604,7 @@ export function App() {
     }
     const existing = target === "new" ? newAttachments() : followAttachments();
     if (existing.length + files.length > 5) {
-      setComposerError("At most 5 files can be attached to one message.");
+      setComposerError("app.attachmentLimit");
       return;
     }
     setUploadingTarget(target);
@@ -569,7 +631,7 @@ export function App() {
       appendUploaded(uploaded);
     } catch (err) {
       appendUploaded(uploaded);
-      reportActionError(err, "Could not attach file.", true);
+      reportActionError(err, "app.attachFailed", true);
     } finally {
       setUploadingTarget(null);
     }
@@ -590,7 +652,7 @@ export function App() {
         setFollowAttachments((prev) => prev.filter((a) => a.id !== attachmentId));
       }
     } catch (err) {
-      reportActionError(err, "Could not remove attachment.", true);
+      reportActionError(err, "app.removeAttachmentFailed", true);
     } finally {
       removingAttachmentIds.delete(attachmentId);
     }
@@ -601,11 +663,7 @@ export function App() {
     if (!w || deletingSessionId()) {
       return;
     }
-    if (
-      !window.confirm(
-        `Delete session "${title}"? This permanently deletes its runs, reports, evidence, and attachments.`,
-      )
-    ) {
+    if (!window.confirm(t("app.deleteSessionConfirm", { title }))) {
       return;
     }
     setDeletingSessionId(sessionId);
@@ -622,11 +680,23 @@ export function App() {
       if (err instanceof ApiError && (err.status === 401 || err.status === 404)) {
         await handleUnauthorizedOrAccessLost(err);
       } else {
-        setBannerError(err instanceof ApiError ? err.message : "Could not delete session.");
+        setBannerError(err instanceof ApiError ? err : "app.deleteSessionFailed");
       }
     } finally {
       setDeletingSessionId(null);
     }
+  }
+
+  function reportSubmissionError(err: unknown, fallback: MessageKey, wid: string, sid?: string) {
+    if (err instanceof ApiError && err.code === "idea_unavailable") {
+      if (wid === currentWorkspaceId() && activeSession()?.id === sid) {
+        setIdeaId(null);
+        setComposerError("ideas.unavailable");
+        reloadIdeas();
+      }
+      return;
+    }
+    reportActionError(err, fallback, true);
   }
 
   async function onSubmitNewResearch() {
@@ -636,14 +706,15 @@ export function App() {
       return;
     }
     if (!q) {
-      setComposerError("Enter a research question before submitting.");
+      setComposerError("app.researchQuestionRequired");
       return;
     }
     setSubmitting(true);
     setComposerError(null);
     const mode = newMode();
     const attachmentIds = newAttachments().map((a) => a.id);
-    const input = JSON.stringify([w.id, q, mode, attachmentIds]);
+    const selectedIdeaId = ideaId();
+    const input = JSON.stringify([w.id, q, mode, attachmentIds, selectedIdeaId]);
     if (pendingSubmission?.input !== input) {
       pendingSubmission = { input, key: makeRequestKey() };
     }
@@ -653,16 +724,18 @@ export function App() {
         request_key: pendingSubmission.key,
         mode,
         attachment_ids: attachmentIds.length > 0 ? attachmentIds : undefined,
+        idea_id: selectedIdeaId ?? undefined,
       });
       pendingSubmission = undefined;
       if (currentWorkspaceId() === w.id && user()) {
         loadedSessionsWid = null;
         setNewDraft("");
         setNewAttachments([]);
+        setIdeaId(null);
         applyRoute({ kind: "session", workspaceId: w.id, sessionId: res.session.id });
       }
     } catch (err) {
-      reportActionError(err, "Could not submit research.", true);
+      reportSubmissionError(err, "app.submitResearchFailed", w.id);
     } finally {
       setSubmitting(false);
     }
@@ -676,14 +749,15 @@ export function App() {
       return;
     }
     if (!q) {
-      setComposerError("Enter a follow-up question before submitting.");
+      setComposerError("app.followUpRequired");
       return;
     }
     setSubmitting(true);
     setComposerError(null);
     const mode = followMode();
     const attachmentIds = followAttachments().map((a) => a.id);
-    const input = JSON.stringify([w.id, s.id, q, mode, attachmentIds]);
+    const selectedIdeaId = ideaId();
+    const input = JSON.stringify([w.id, s.id, q, mode, attachmentIds, selectedIdeaId]);
     if (pendingFollowUp?.input !== input) {
       pendingFollowUp = { input, key: makeRequestKey() };
     }
@@ -693,6 +767,7 @@ export function App() {
         request_key: pendingFollowUp.key,
         mode,
         attachment_ids: attachmentIds.length > 0 ? attachmentIds : undefined,
+        idea_id: selectedIdeaId ?? undefined,
       });
       pendingFollowUp = undefined;
       if (currentWorkspaceId() !== w.id || activeSession()?.id !== s.id || !user()) {
@@ -700,6 +775,7 @@ export function App() {
       }
       setFollowDraft("");
       setFollowAttachments([]);
+      setIdeaId(null);
       setSessionRuns((prev) => {
         if (prev.some((r) => r.id === res.run.id)) {
           return prev;
@@ -710,7 +786,7 @@ export function App() {
       setEvents([]);
       startRunStream(w.id, s.id, res.run.id);
     } catch (err) {
-      reportActionError(err, "Could not start follow-up run.", true);
+      reportSubmissionError(err, "app.followUpFailed", w.id, s.id);
     } finally {
       setSubmitting(false);
     }
@@ -728,7 +804,7 @@ export function App() {
       setSessionRuns((prev) => prev.map((r) => (r.id === runId ? updated : r)));
       syncSidebarLatestRun(updated.session_id, updated);
     } catch (err) {
-      reportActionError(err, "Could not cancel run.", true);
+      reportActionError(err, "app.cancelFailed", true);
     } finally {
       setActionBusyRunId(null);
     }
@@ -789,7 +865,7 @@ export function App() {
       setEvents([]);
       startRunStream(w.id, s.id, res.run.id);
     } catch (err) {
-      reportActionError(err, "Could not retry run.", true);
+      reportActionError(err, "app.retryFailed", true);
     } finally {
       setActionBusyRunId(null);
     }
@@ -803,7 +879,7 @@ export function App() {
     try {
       await downloadReportMarkdown(w.id, runId);
     } catch (err) {
-      reportActionError(err, "Could not download report.");
+      reportActionError(err, "app.downloadFailed");
     }
   }
 
@@ -817,7 +893,7 @@ export function App() {
       when={!booting()}
       fallback={
         <main class="qua-center-shell">
-          <p class="qua-muted">Loading Qua...</p>
+          <p class="qua-muted">{t("app.loading")}</p>
         </main>
       }
     >
@@ -860,7 +936,7 @@ export function App() {
                       aria-controls="research-sessions"
                       onClick={() => setMobileNavOpen((v) => !v)}
                     >
-                      Sessions
+                      {t("app.sessions")}
                     </button>
                   </Show>
                   <button
@@ -881,17 +957,17 @@ export function App() {
 
                   <Show when={workspaces().length > 0}>
                     <label class="qua-workspace-picker">
-                      <span>Workspace</span>
+                      <span>{t("app.workspace")}</span>
                       <select
                         class="qua-select"
-                        aria-label="Workspace selector"
+                        aria-label={t("app.workspaceSelector")}
                         value={currentWorkspaceId() || ""}
                         onChange={(e) => onSwitchWorkspace(e.currentTarget.value)}
                       >
                         <For each={workspaces()}>
                           {(w) => (
                             <option value={w.id}>
-                              {w.name} ({w.role})
+                              {w.name} ({roleLabel(w.role)})
                             </option>
                           )}
                         </For>
@@ -902,23 +978,24 @@ export function App() {
                   <div class="qua-bar-meta">
                     <Show when={connectionState() === "reconnecting"}>
                       <span class="qua-conn" role="status">
-                        Reconnecting
+                        {t("app.reconnecting")}
                       </span>
                     </Show>
                     <span class="qua-user-label">{u().display_name}</span>
+                    <LanguageSwitcher />
                     <button
                       type="button"
                       class="qua-action"
                       onClick={() => void onSignOut()}
                     >
-                      Sign out
+                      {t("app.signOut")}
                     </button>
                   </div>
                 </header>
 
                 <Show when={bannerError()}>
                   <div class="qua-alert qua-alert-warning" role="alert">
-                    {bannerError()}
+                    {errorLabel(bannerError())}
                   </div>
                 </Show>
 
@@ -927,10 +1004,9 @@ export function App() {
                   fallback={
                     <main class="qua-center-shell">
                       <section class="qua-card">
-                        <h1>No active workspace</h1>
+                        <h1>{t("app.noWorkspace")}</h1>
                         <p class="qua-muted">
-                          Ask a workspace owner to share an invite link, or ask an operator to
-                          provision a workspace for your account.
+                          {t("app.noWorkspaceHint")}
                         </p>
                       </section>
                     </main>
@@ -948,21 +1024,21 @@ export function App() {
                         <nav
                           id="research-sessions"
                           class={`qua-sidebar${mobileNavOpen() ? "" : " qua-collapsed"}`}
-                          aria-label="Research sessions"
+                          aria-label={t("app.researchSessions")}
                         >
                           <button
                             type="button"
                             class="qua-action qua-primary"
                             onClick={() => applyRoute({ kind: "workspace", workspaceId: ws().id })}
                           >
-                            + New research
+                            {t("app.newResearch")}
                           </button>
 
-                          <h2>Recent sessions</h2>
+                          <h2>{t("app.recentSessions")}</h2>
                           <div
                             class="qua-sessions"
                             role="region"
-                            aria-label="Recent sessions"
+                            aria-label={t("app.recentSessions")}
                             tabindex="0"
                           >
                             <For each={sessions()}>
@@ -995,16 +1071,22 @@ export function App() {
                                     >
                                       <strong>{s.title}</strong>
                                       <small>
-                                        {s.latest_run ? s.latest_run.status : "ready"} | v
-                                        {s.context_version}
+                                        {t("app.sessionSummary", {
+                                          status: statusLabel(s.latest_run?.status ?? "ready"),
+                                          version: formatNumber(s.context_version),
+                                        })}
                                       </small>
                                     </button>
                                     <Show when={canDelete()}>
                                       <button
                                         type="button"
                                         class="qua-session-delete"
-                                        aria-label={`Delete session ${s.title}`}
-                                        title="Delete session"
+                                        aria-label={
+                                          deletingSessionId() === s.id
+                                            ? t("session.deleting")
+                                            : t("app.deleteSessionNamed", { title: s.title })
+                                        }
+                                        title={t(deletingSessionId() === s.id ? "session.deleting" : "session.delete")}
                                         disabled={deletingSessionId() === s.id}
                                         onClick={() => void onDeleteSession(s.id, s.title)}
                                       >
@@ -1016,7 +1098,7 @@ export function App() {
                               }}
                             </For>
                             <Show when={sessions().length === 0}>
-                              <p class="qua-muted">No sessions yet in this workspace.</p>
+                              <p class="qua-muted">{t("app.noSessions")}</p>
                             </Show>
                           </div>
 
@@ -1028,7 +1110,7 @@ export function App() {
                                 applyRoute({ kind: "settings", workspaceId: ws().id })
                               }
                             >
-                              Workspace settings
+                              {t("app.settings")}
                             </button>
                           </div>
                         </nav>
@@ -1040,6 +1122,7 @@ export function App() {
                           <SettingsView
                             workspace={ws()}
                             currentUserId={u().id}
+                            ideaLibrary={ideaLibrary()}
                             onBack={() =>
                               applyRoute({ kind: "workspace", workspaceId: ws().id })
                             }
@@ -1060,12 +1143,15 @@ export function App() {
                               onDraftChange={setNewDraft}
                               mode={newMode()}
                               onModeChange={setNewMode}
+                              ideaLibrary={ideaLibrary()}
+                              ideaId={ideaId()}
+                              onIdeaChange={setIdeaId}
                               attachments={newAttachments()}
                               uploadingAttachments={uploadingTarget() === "new"}
                               onUploadAttachments={(files) => void onUploadFiles(files, "new")}
                               onRemoveAttachment={(aid) => void onRemoveAttachment(aid, "new")}
                               submitting={submitting()}
-                              errorMsg={composerError()}
+                              errorMsg={errorLabel(composerError())}
                               onSubmit={() => void onSubmitNewResearch()}
                             />
                           }
@@ -1074,7 +1160,7 @@ export function App() {
                             when={activeSession()}
                             fallback={
                               <div class="qua-main">
-                                <p class="qua-muted">Loading research session...</p>
+                                <p class="qua-muted">{t("app.loadingSession")}</p>
                               </div>
                             }
                           >
@@ -1092,6 +1178,9 @@ export function App() {
                                 onDraftChange={setFollowDraft}
                                 mode={followMode()}
                                 onModeChange={setFollowMode}
+                                ideaLibrary={ideaLibrary()}
+                                ideaId={ideaId()}
+                                onIdeaChange={setIdeaId}
                                 attachments={followAttachments()}
                                 uploadingAttachments={uploadingTarget() === "follow"}
                                 onUploadAttachments={(files) =>
@@ -1100,13 +1189,9 @@ export function App() {
                                 onRemoveAttachment={(aid) =>
                                   void onRemoveAttachment(aid, "follow")
                                 }
-                                deletingSession={deletingSessionId() === sess().id}
-                                onDeleteSession={() =>
-                                  void onDeleteSession(sess().id, sess().title)
-                                }
                                 submitting={submitting()}
                                 actionBusyRunId={actionBusyRunId()}
-                                errorMsg={composerError()}
+                                errorMsg={errorLabel(composerError())}
                                 onFollowUp={() => void onSubmitFollowUp()}
                                 onAnswer={onAnswerRun}
                                 onCancel={(rid) => void onCancelRun(rid)}

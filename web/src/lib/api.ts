@@ -1,6 +1,7 @@
 // Copyright 2026 Tauric Research
 // SPDX-License-Identifier: Apache-2.0
 
+import { t } from "./i18n.ts";
 import type {
   AttachmentRef,
   AuditEvent,
@@ -8,6 +9,9 @@ import type {
   AuthResponse,
   ClarificationAnswer,
   HostedEventFrame,
+  Idea,
+  IdeaInput,
+  IdeaSummary,
   InviteResponse,
   MemberRecord,
   ReportPayload,
@@ -33,7 +37,7 @@ export class ApiError extends Error {
 }
 
 export async function parseErrorResponse(res: Response): Promise<ApiError> {
-  const fallback = res.statusText || `Request failed (${res.status})`;
+  const fallback = t("api.requestFailed", { status: res.status });
   try {
     const body = (await res.json()) as { detail?: unknown };
     if (typeof body?.detail === "string") {
@@ -102,12 +106,20 @@ export async function getAuthConfig(): Promise<AuthConfig> {
   return apiJson<AuthConfig>("/api/v1/auth/config");
 }
 
-export async function signInWithInvite(token: string): Promise<void> {
-  const data = await apiJson<{ authorization_url: string }>("/api/v1/auth/invite-login", {
+export async function checkEmail(email: string): Promise<void> {
+  await apiJson<{ ok: boolean }>("/api/v1/auth/email-check", {
     method: "POST",
-    body: JSON.stringify({ token }),
+    body: JSON.stringify({ email }),
   });
-  window.location.assign(data.authorization_url);
+}
+
+export async function firebaseLogin(idToken: string): Promise<AuthResponse> {
+  const data = await apiJson<AuthResponse>("/api/v1/auth/firebase", {
+    method: "POST",
+    body: JSON.stringify({ id_token: idToken }),
+  });
+  setCsrfToken(data.csrf_token);
+  return data;
 }
 
 export async function getMe(): Promise<AuthResponse> {
@@ -146,6 +158,31 @@ export async function listSessions(workspaceId: string): Promise<SessionSummary[
   return data.sessions;
 }
 
+function ideasPath(workspaceId: string, ideaId?: string): string {
+  const root = `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/ideas`;
+  return ideaId ? `${root}/${encodeURIComponent(ideaId)}` : root;
+}
+
+export async function listIdeas(workspaceId: string): Promise<IdeaSummary[]> {
+  const data = await apiJson<{ ideas: IdeaSummary[] }>(ideasPath(workspaceId));
+  return data.ideas;
+}
+
+export function getIdea(workspaceId: string, ideaId: string): Promise<Idea> {
+  return apiJson(ideasPath(workspaceId, ideaId));
+}
+
+export function saveIdea(workspaceId: string, input: IdeaInput, ideaId?: string): Promise<Idea> {
+  return apiJson(ideasPath(workspaceId, ideaId), {
+    method: ideaId ? "PUT" : "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function deleteIdea(workspaceId: string, ideaId: string): Promise<void> {
+  await apiJson(ideasPath(workspaceId, ideaId), { method: "DELETE" });
+}
+
 export async function createSession(
   workspaceId: string,
   payload: {
@@ -154,6 +191,7 @@ export async function createSession(
     request_key?: string;
     mode?: string;
     attachment_ids?: string[];
+    idea_id?: string;
   },
 ): Promise<{ session: SessionMeta; run: RunRecord | null }> {
   return apiJson(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/sessions`, {
@@ -222,7 +260,13 @@ export async function deleteAttachment(
 export async function createRun(
   workspaceId: string,
   sessionId: string,
-  payload: { question: string; request_key: string; mode?: string; attachment_ids?: string[] },
+  payload: {
+    question: string;
+    request_key: string;
+    mode?: string;
+    attachment_ids?: string[];
+    idea_id?: string;
+  },
 ): Promise<{ run: RunRecord; deduplicated: boolean }> {
   return apiJson(
     `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/sessions/${encodeURIComponent(sessionId)}/runs`,
@@ -422,7 +466,7 @@ export async function streamRunEvents(opts: {
         throw await parseErrorResponse(res);
       }
       if (!res.body) {
-        throw new ApiError(500, "stream_unavailable", "Response body unavailable.");
+        throw new ApiError(500, "stream_unavailable", t("api.streamUnavailable"));
       }
 
       attempts = 0;
@@ -500,7 +544,7 @@ export async function streamRunEvents(opts: {
       }
       if (opts.replayOnly || (err instanceof ApiError && [400, 401, 403, 404, 410].includes(err.status))) {
         opts.onFatalError?.(
-          err instanceof ApiError ? err : new ApiError(0, "network_error", "Could not load activity."),
+          err instanceof ApiError ? err : new ApiError(0, "network_error", t("api.loadActivityFailed")),
         );
         opts.onConnectionState?.("closed");
         return;
@@ -510,7 +554,7 @@ export async function streamRunEvents(opts: {
         opts.onFatalError?.(
           err instanceof ApiError
             ? err
-            : new ApiError(0, "network_error", "Connection to live stream interrupted."),
+            : new ApiError(0, "network_error", t("api.streamInterrupted")),
         );
         opts.onConnectionState?.("closed");
         return;

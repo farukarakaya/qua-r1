@@ -1,8 +1,14 @@
 // Copyright 2026 Tauric Research
 // SPDX-License-Identifier: Apache-2.0
 
+export interface FirebaseConfig {
+  api_key: string;
+  auth_domain: string;
+  project_id: string;
+}
+
 export interface AuthConfig {
-  oidc_enabled: boolean;
+  firebase: FirebaseConfig | null;
   dev_auth_enabled: boolean;
 }
 
@@ -23,6 +29,25 @@ export interface Workspace {
   name: string;
   role: "owner" | "member" | string;
   default_period_budget: number;
+}
+
+export interface IdeaSummary {
+  id: string;
+  name: string;
+  description: string;
+}
+
+export interface Idea extends IdeaSummary {
+  instructions: string;
+}
+
+export type IdeaInput = Omit<Idea, "id">;
+
+export interface IdeaLibrary {
+  items: IdeaSummary[];
+  loading: boolean;
+  failed: boolean;
+  reload: () => void;
 }
 
 export type RunStatus =
@@ -94,6 +119,7 @@ export interface RunRecord {
   status: RunStatus;
   question: string;
   mode: string;
+  idea?: Pick<IdeaSummary, "id" | "name"> | null;
   session_seq: number;
   base_context_version: number;
   cursor: number;

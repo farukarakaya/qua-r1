@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import hmac
 import json
 import logging
 import secrets
@@ -21,7 +20,7 @@ from uuid import UUID
 import sqlalchemy as sa
 from dbos import DBOSClient
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, StringConstraints, field_validator
 from sqlalchemy.dialects import postgresql as pg
 from sqlalchemy.exc import IntegrityError
@@ -37,16 +36,14 @@ from trading_r1.saas.attachments import (
 )
 from trading_r1.saas.auth import (
     Actor,
-    OidcClient,
+    FirebaseVerifier,
     WorkspaceMembership,
     require_actor,
     require_workspace_member,
     require_workspace_owner,
     set_session_cookie,
-    sign_token,
     upsert_user,
     verify_csrf,
-    verify_token,
 )
 from trading_r1.saas.config import HostedConfig
 from trading_r1.saas.db import (
@@ -57,6 +54,7 @@ from trading_r1.saas.db import (
     utc_now,
     workspace_tx,
 )
+from trading_r1.saas.disposable import is_disposable_email
 from trading_r1.saas.events import PROVIDER_FAILURE_MESSAGE
 from trading_r1.saas.models import (
     audit_events,
@@ -70,6 +68,7 @@ from trading_r1.saas.models import (
     session_sources,
     sessions,
     users,
+    workspace_ideas,
     workspace_invites,
     workspace_quota_periods,
     workspaces,
@@ -109,6 +108,7 @@ def _fingerprint(
     retry_of_run_id: UUID | None,
     title: str | None = None,
     attachment_ids: Sequence[UUID] | None = None,
+    idea_id: UUID | str | None = None,
 ) -> str:
     payload = json.dumps(
         {
@@ -118,6 +118,7 @@ def _fingerprint(
             "retry_of": str(retry_of_run_id) if retry_of_run_id else None,
             **({"title": title} if title is not None else {}),
             **({"attachment_ids": [str(a) for a in attachment_ids]} if attachment_ids else {}),
+            **({"idea_id": str(idea_id)} if idea_id is not None else {}),
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -137,6 +138,14 @@ def _attachment_payload(workspace_id: UUID, row: sa.RowMapping) -> dict[str, Any
         "content_url": f"/api/v1/workspaces/{wid}/attachments/{aid}",
         "created_at": row["created_at"].isoformat(),
     }
+
+
+def _idea_scope(workspace_id: UUID, idea_id: UUID) -> sa.ColumnElement[bool]:
+    return sa.and_(workspace_ideas.c.workspace_id == workspace_id, workspace_ideas.c.id == idea_id)
+
+
+def _idea_summary(row: sa.RowMapping) -> dict[str, str]:
+    return {"id": str(row["id"]), "name": row["name"], "description": row["description"]}
 
 
 async def _run_attachments_map(
@@ -208,6 +217,7 @@ def _run_payload(
     status = str(row["status"])
     base = f"/api/v1/workspaces/{wid}/runs/{rid}"
     clarification = _pending_clarification(row)
+    idea = row.get("idea_snapshot")
     return {
         "id": rid,
         "workspace_id": wid,
@@ -217,6 +227,7 @@ def _run_payload(
         "status": status,
         "question": row["question"],
         "mode": row["mode"],
+        "idea": {"id": idea["id"], "name": idea["name"]} if idea else None,
         "session_seq": int(row["session_seq"]),
         "base_context_version": int(row["base_context_version"]),
         "cursor": cursor,
@@ -307,12 +318,30 @@ class DevLoginRequest(BaseModel):
     email: str | None = Field(None, max_length=256)
 
 
+class IdeaRequest(BaseModel):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
+    description: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)
+    ]
+    instructions: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=12000)
+    ]
+
+    @field_validator("name", "description", "instructions")
+    @classmethod
+    def reject_null_character(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("Null characters are not allowed.")
+        return value
+
+
 class CreateSessionRequest(BaseModel):
     title: str | None = Field(None, max_length=160)
     question: str | None = Field(None, min_length=1, max_length=4000)
     request_key: str | None = Field(None, min_length=1, max_length=128)
     mode: str | None = Field(None, max_length=32)
     attachment_ids: list[UUID] = Field(default_factory=list, max_length=MAX_ATTACHMENTS_PER_TURN)
+    idea_id: UUID | None = None
 
     _check_nonempty = field_validator("question", "request_key")(_strip_nonempty)
 
@@ -322,6 +351,7 @@ class CreateRunRequest(BaseModel):
     request_key: str = Field(..., min_length=1, max_length=128)
     mode: str | None = Field(None, max_length=32)
     attachment_ids: list[UUID] = Field(default_factory=list, max_length=MAX_ATTACHMENTS_PER_TURN)
+    idea_id: UUID | None = None
 
     _check_nonempty = field_validator("question", "request_key")(_strip_nonempty)
 
@@ -352,8 +382,12 @@ class AcceptInviteRequest(BaseModel):
     token: str = Field(..., min_length=8, max_length=256)
 
 
-class OidcInviteRequest(BaseModel):
-    token: str = Field(..., min_length=8, max_length=256, pattern=r"^[A-Za-z0-9_-]+$")
+class EmailCheckRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=254, pattern=r"^[^@\s]+@[^@\s]+$")
+
+
+class FirebaseLoginRequest(BaseModel):
+    id_token: str = Field(..., min_length=20, max_length=8192)
 
 
 async def _find_existing_run(
@@ -402,6 +436,8 @@ async def _admit_run_in_tx(
     expected_context_version: int | None = None,
     request_fingerprint: str | None = None,
     attachment_ids: Sequence[UUID] = (),
+    idea_id: UUID | None = None,
+    idea_snapshot: dict[str, str] | None = None,
 ) -> tuple[sa.RowMapping, bool]:
     """Check idempotency, reserve quota, insert ``qua.runs``, and enqueue in DBOS."""
     resolved_mode = resolve_mode(mode)
@@ -411,6 +447,7 @@ async def _admit_run_in_tx(
         mode=resolved_mode,
         retry_of_run_id=retry_of_run_id,
         attachment_ids=attachment_ids,
+        idea_id=idea_id,
     )
     await _lock_run_request(conn, workspace_id, user_id, request_key)
     existing = await _find_existing_run(
@@ -461,6 +498,24 @@ async def _admit_run_in_tx(
             "session_busy",
             "Another run is already queued or running in this session.",
         )
+
+    if idea_id is not None:
+        idea = (
+            (
+                await conn.execute(
+                    sa.select(workspace_ideas).where(_idea_scope(workspace_id, idea_id))
+                )
+            )
+            .mappings()
+            .first()
+        )
+        if idea is None:
+            raise _api_error(422, "idea_unavailable", "The selected Idea is unavailable.")
+        idea_snapshot = {
+            "id": str(idea["id"]),
+            "name": idea["name"],
+            "instructions": idea["instructions"],
+        }
 
     if attachment_ids:
         if len(set(attachment_ids)) != len(attachment_ids):
@@ -572,6 +627,7 @@ async def _admit_run_in_tx(
                     question=question,
                     mode=resolved_mode,
                     profile_snapshot=profile_snap,
+                    idea_snapshot=idea_snapshot,
                     request_key=request_key,
                     request_fingerprint=fp,
                     base_context_version=int(sess_row["context_version"]),
@@ -645,11 +701,11 @@ async def healthz(request: Request) -> dict[str, str]:
 
 
 @router.get("/api/v1/auth/config")
-async def auth_config(request: Request) -> dict[str, bool]:
+async def auth_config(request: Request) -> dict[str, Any]:
     config: HostedConfig = request.app.state.config
-    oidc: OidcClient = request.app.state.oidc
+    firebase: FirebaseVerifier = request.app.state.firebase
     return {
-        "oidc_enabled": oidc.configured(),
+        "firebase": firebase.public_config(),
         "dev_auth_enabled": config.dev_auth_enabled,
     }
 
@@ -680,90 +736,55 @@ async def dev_login(req: DevLoginRequest, request: Request, response: Response) 
     }
 
 
-async def _start_oidc_login(request: Request, invite_token: str | None = None) -> Response:
-    oidc: OidcClient = request.app.state.oidc
-    if not oidc.configured():
-        raise HTTPException(status_code=503, detail="OIDC is not configured.")
-    url, state_payload = await oidc.build_login_url()
-    if invite_token is None:
-        resp: Response = RedirectResponse(url=url, status_code=302)
-    else:
-        state_payload["invite_token"] = invite_token
-        resp = JSONResponse({"authorization_url": url})
-    resp.set_cookie(
-        key="qua_oidc",
-        value=sign_token(state_payload, request.app.state.session_secret),
-        max_age=600,
-        httponly=True,
-        secure=request.app.state.config.cookie_secure,
-        samesite="lax",
-        path="/",
-    )
-    return resp
-
-
-@router.get("/api/v1/auth/login")
-async def oidc_login(request: Request) -> Response:
-    return await _start_oidc_login(request)
-
-
-@router.post("/api/v1/auth/invite-login")
-async def oidc_invite_login(req: OidcInviteRequest, request: Request) -> Response:
-    origin = request.headers.get("origin") or ""
+def _require_app_origin(request: Request) -> FirebaseVerifier:
     config: HostedConfig = request.app.state.config
-    if origin.rstrip("/") != config.app_origin.rstrip("/"):
+    if (request.headers.get("origin") or "").rstrip("/") != config.app_origin.rstrip("/"):
         raise HTTPException(status_code=403, detail="Origin mismatch.")
-    return await _start_oidc_login(request, req.token)
+    firebase: FirebaseVerifier = request.app.state.firebase
+    if not firebase.configured():
+        raise _api_error(503, "auth_unavailable", "Sign-in is not configured.")
+    return firebase
 
 
-@router.get("/api/v1/auth/callback")
-async def oidc_callback(
-    request: Request,
-    code: Annotated[str | None, Query()] = None,
-    state: Annotated[str | None, Query()] = None,
-    error: Annotated[str | None, Query()] = None,
-) -> Response:
-    oidc: OidcClient = request.app.state.oidc
-    config: HostedConfig = request.app.state.config
-    secret: str = request.app.state.session_secret
-    if error:
-        raise HTTPException(status_code=401, detail="OIDC authentication was cancelled or denied.")
-    if not code or not state:
-        raise HTTPException(status_code=400, detail="Missing OIDC callback parameters.")
-    raw_state = request.cookies.get("qua_oidc")
-    if not raw_state:
-        raise HTTPException(status_code=400, detail="Missing OIDC state cookie.")
-    cookie_data = verify_token(raw_state, secret)
-    if not cookie_data or not hmac.compare_digest(str(cookie_data.get("state") or ""), state):
-        raise HTTPException(status_code=400, detail="Invalid or expired OIDC state.")
-    try:
-        claims = await oidc.exchange_and_verify(
-            code=code,
-            verifier=str(cookie_data["verifier"]),
-            expected_nonce=str(cookie_data["nonce"]),
+def _reject_disposable(email: str) -> None:
+    if is_disposable_email(email):
+        raise _api_error(
+            400, "email_not_allowed", "Use a permanent email address, not a disposable one."
         )
-    except Exception as err:
-        raise HTTPException(status_code=401, detail="OIDC login verification failed.") from err
 
+
+@router.post("/api/v1/auth/email-check")
+async def email_check(req: EmailCheckRequest, request: Request) -> dict[str, bool]:
+    """Pre-check before the sign-in link is sent, so no email goes to throwaway addresses."""
+    _require_app_origin(request)
+    _reject_disposable(req.email)
+    return {"ok": True}
+
+
+@router.post("/api/v1/auth/firebase")
+async def firebase_login(
+    req: FirebaseLoginRequest, request: Request, response: Response
+) -> dict[str, Any]:
+    firebase = _require_app_origin(request)
+    config: HostedConfig = request.app.state.config
+    try:
+        claims = await firebase.verify(req.id_token)
+    except Exception as err:
+        raise HTTPException(status_code=401, detail="Sign-in verification failed.") from err
+    email = str(claims["email"])
+    _reject_disposable(email)
+    name = str(claims.get("name") or email.partition("@")[0])
     uid = await upsert_user(
         request.app.state.engine,
-        issuer=config.oidc_issuer,
+        issuer=f"https://securetoken.google.com/{config.firebase_project_id}",
         subject=str(claims["sub"]),
-        display_name=str(claims.get("name") or claims.get("email") or claims["sub"]),
-        email=str(claims["email"]) if claims.get("email") else None,
+        display_name=name,
+        email=email,
     )
-    invite_token = cookie_data.get("invite_token")
-    target = f"/invite/{invite_token}" if invite_token else "/"
-    resp = RedirectResponse(url=target, status_code=302)
-    resp.delete_cookie(
-        "qua_oidc",
-        path="/",
-        secure=config.cookie_secure,
-        httponly=True,
-        samesite="lax",
+    csrf = set_session_cookie(
+        response, user_id=uid, config=config, secret=request.app.state.session_secret
     )
-    set_session_cookie(resp, user_id=uid, config=config, secret=secret)
-    return resp
+    return {"user": {"id": str(uid), "display_name": name, "email": email}, "csrf_token": csrf}
 
 
 @router.get("/api/v1/auth/me")
@@ -852,6 +873,105 @@ async def list_workspaces(request: Request, actor: ActorDep) -> dict[str, Any]:
     }
 
 
+@router.get("/api/v1/workspaces/{workspace_id}/ideas")
+async def list_ideas(request: Request, member: MemberDep) -> dict[str, Any]:
+    async with workspace_tx(request.app.state.engine, member.workspace_id, member.user_id) as conn:
+        await _require_active_member_in_tx(conn, member.workspace_id, member.user_id)
+        rows = await conn.execute(
+            sa.select(workspace_ideas.c.id, workspace_ideas.c.name, workspace_ideas.c.description)
+            .where(workspace_ideas.c.workspace_id == member.workspace_id)
+            .order_by(sa.func.lower(workspace_ideas.c.name))
+        )
+        return {"ideas": [_idea_summary(row) for row in rows.mappings()]}
+
+
+@router.get("/api/v1/workspaces/{workspace_id}/ideas/{idea_id}")
+async def get_idea(idea_id: UUID, request: Request, member: MemberDep) -> dict[str, str]:
+    async with workspace_tx(request.app.state.engine, member.workspace_id, member.user_id) as conn:
+        await _require_active_member_in_tx(conn, member.workspace_id, member.user_id)
+        row = (
+            (
+                await conn.execute(
+                    sa.select(workspace_ideas).where(_idea_scope(member.workspace_id, idea_id))
+                )
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if row is None:
+            raise HTTPException(status_code=404, detail="Idea not found.")
+        return {**_idea_summary(row), "instructions": row["instructions"]}
+
+
+async def _change_idea(
+    request: Request,
+    member: WorkspaceMembership,
+    statement: sa.Insert | sa.Update | sa.Delete,
+    action: str,
+) -> dict[str, str]:
+    try:
+        async with workspace_tx(
+            request.app.state.engine, member.workspace_id, member.user_id
+        ) as conn:
+            await _require_active_member_in_tx(
+                conn, member.workspace_id, member.user_id, owner_only=True
+            )
+            result = await conn.execute(statement.returning(workspace_ideas))
+            row = result.mappings().one_or_none()
+            if row is None:
+                raise HTTPException(status_code=404, detail="Idea not found.")
+            await conn.execute(
+                pg.insert(audit_events).values(
+                    workspace_id=member.workspace_id,
+                    id=uuid.uuid4(),
+                    actor_user_id=member.user_id,
+                    action=action,
+                    target_type="idea",
+                    target_id=str(row["id"]),
+                    metadata={"name": row["name"]},
+                    created_at=utc_now(),
+                )
+            )
+            return {**_idea_summary(row), "instructions": row["instructions"]}
+    except IntegrityError as exc:
+        if _constraint_name(exc) == "uq_workspace_ideas_name":
+            raise _api_error(
+                409, "idea_name_taken", "An Idea with this name already exists."
+            ) from exc
+        raise
+
+
+@router.post("/api/v1/workspaces/{workspace_id}/ideas", status_code=201)
+async def create_idea(
+    req: IdeaRequest, request: Request, member: OwnerDep, _csrf: CsrfDep
+) -> dict[str, str]:
+    stmt = sa.insert(workspace_ideas).values(
+        workspace_id=member.workspace_id, id=uuid.uuid4(), **req.model_dump()
+    )
+    return await _change_idea(request, member, stmt, "idea_created")
+
+
+@router.put("/api/v1/workspaces/{workspace_id}/ideas/{idea_id}")
+async def update_idea(
+    idea_id: UUID, req: IdeaRequest, request: Request, member: OwnerDep, _csrf: CsrfDep
+) -> dict[str, str]:
+    stmt = (
+        sa.update(workspace_ideas)
+        .where(_idea_scope(member.workspace_id, idea_id))
+        .values(**req.model_dump())
+    )
+    return await _change_idea(request, member, stmt, "idea_updated")
+
+
+@router.delete("/api/v1/workspaces/{workspace_id}/ideas/{idea_id}")
+async def delete_idea(
+    idea_id: UUID, request: Request, member: OwnerDep, _csrf: CsrfDep
+) -> dict[str, bool]:
+    stmt = sa.delete(workspace_ideas).where(_idea_scope(member.workspace_id, idea_id))
+    await _change_idea(request, member, stmt, "idea_deleted")
+    return {"deleted": True}
+
+
 @router.post("/api/v1/workspaces/{workspace_id}/sessions", status_code=201)
 async def create_session(
     req: CreateSessionRequest,
@@ -863,6 +983,8 @@ async def create_session(
         raise _api_error(422, "invalid_request", "request_key is required when submitting a run.")
     if req.question is None and req.attachment_ids:
         raise _api_error(422, "invalid_request", "question is required when attaching files.")
+    if req.question is None and req.idea_id is not None:
+        raise _api_error(422, "invalid_request", "A question is required when using an Idea.")
 
     engine: AsyncEngine = request.app.state.engine
     config: HostedConfig = request.app.state.config
@@ -885,6 +1007,7 @@ async def create_session(
                 retry_of_run_id=None,
                 title=title,
                 attachment_ids=req.attachment_ids,
+                idea_id=req.idea_id,
             )
             await _lock_run_request(conn, member.workspace_id, member.user_id, req.request_key)
             existing = await _find_existing_run(
@@ -920,6 +1043,7 @@ async def create_session(
                     mode=mode,
                     retry_of_run_id=None,
                     attachment_ids=req.attachment_ids,
+                    idea_id=req.idea_id,
                 )
             )
             if existing["request_fingerprint"] != fingerprint and not legacy_match:
@@ -966,6 +1090,7 @@ async def create_session(
                     request_key=req.request_key,
                     request_fingerprint=fingerprint,
                     attachment_ids=req.attachment_ids,
+                    idea_id=req.idea_id,
                 )
                 att_map = await _run_attachments_map(conn, member.workspace_id, [run_row["id"]])
                 run_out = _run_payload(
@@ -1399,6 +1524,7 @@ async def create_run(
         mode=mode,
         retry_of_run_id=None,
         attachment_ids=req.attachment_ids,
+        idea_id=req.idea_id,
     )
     try:
         async with workspace_tx(engine, member.workspace_id, member.user_id) as conn:
@@ -1414,6 +1540,7 @@ async def create_run(
                 mode=mode,
                 request_key=req.request_key,
                 attachment_ids=req.attachment_ids,
+                idea_id=req.idea_id,
             )
             cursor = 1 if created else await _run_cursor(conn, member.workspace_id, run_row["id"])
             att_map = await _run_attachments_map(conn, member.workspace_id, [run_row["id"]])
@@ -1848,6 +1975,7 @@ async def retry_run(
                 mode=resolve_mode(str(orig["mode"])),
                 retry_of_run_id=orig["id"],
                 attachment_ids=orig_atts,
+                idea_id=orig["idea_snapshot"]["id"] if orig["idea_snapshot"] else None,
             )
             run_row, created = await _admit_run_in_tx(
                 conn,
@@ -1863,6 +1991,7 @@ async def retry_run(
                 expected_context_version=int(orig["base_context_version"]),
                 request_fingerprint=orig_fp,
                 attachment_ids=orig_atts,
+                idea_snapshot=orig["idea_snapshot"],
             )
             cursor = 1 if created else await _run_cursor(conn, member.workspace_id, run_row["id"])
             att_map = await _run_attachments_map(conn, member.workspace_id, [run_row["id"]])

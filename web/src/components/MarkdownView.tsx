@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { For, type JSX } from "solid-js";
+import { formatNumber, t } from "../lib/i18n.ts";
 import { type BlockNode, type InlineNode, parseMarkdown } from "../lib/markdown.ts";
 
 function renderInlineList(
@@ -32,9 +33,9 @@ function renderInlineList(
                 type="button"
                 class="qua-cite"
                 onClick={() => onSelectCitation?.(node.index)}
-                aria-label={`Inspect source ${node.index}`}
+                aria-label={t("markdown.inspectSource", { index: formatNumber(node.index) })}
               >
-                [{node.index}]
+                [{formatNumber(node.index)}]
               </button>
             );
         }
@@ -98,7 +99,7 @@ function renderBlock(
       );
     case "table":
       return (
-        <div class="qua-table-wrap" role="region" aria-label="Report table" tabIndex={0}>
+        <div class="qua-table-wrap" role="region" aria-label={t("markdown.reportTable")} tabIndex={0}>
           <table class="qua-table">
             <thead>
               <tr>

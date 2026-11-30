@@ -504,6 +504,15 @@ wheels = [
 ]
 
 [[package]]
+name = "disposable-email-domains"
+version = "0.0.298"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/bb/54/a511b65236b08fa565ae7179971185ef80ff3f6a5df30e256ad93993964a/disposable_email_domains-0.0.298.tar.gz", hash = "sha256:5c9ddf0f5217aa7b8f633d93712b18030df236a1ffc26ed4abf5d80fb297cd17", size = 127807, upload-time = "2026-11-22T11:51:41.822Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b7/cb/1f2c1de3f745d48e2ce2110799d5b826c3f82cff831f5678a9353c53600c/disposable_email_domains-0.0.298-py3-none-any.whl", hash = "sha256:d80f1508aae1ea29c1bad82e1841ed17863207f6ea13dffed954d5b377a606a6", size = 65531, upload-time = "2026-11-22T11:51:40.412Z" },
+]
+
+[[package]]
 name = "distro"
 version = "1.9.0"
 source = { registry = "https://pypi.org/simple" }
@@ -2357,6 +2366,7 @@ dependencies = [
     { name = "cronsim" },
     { name = "dbos" },
     { name = "ddgs" },
+    { name = "disposable-email-domains" },
     { name = "fastapi" },
     { name = "google-genai" },
     { name = "httpx" },
@@ -2390,6 +2400,7 @@ requires-dist = [
     { name = "cronsim", specifier = ">=2.7" },
     { name = "dbos", specifier = ">=3.7.0" },
     { name = "ddgs", specifier = ">=9.16.1" },
+    { name = "disposable-email-domains", specifier = ">=0.0.298" },
     { name = "fastapi", specifier = ">=0.162.0" },
     { name = "google-genai", specifier = ">=2.34.0" },
     { name = "httpx", specifier = ">=0.28.1" },

@@ -264,7 +264,7 @@ uv run trading-r1 --config qua.yaml --env-file .env saas dev
 | `env` | Paths, terminal profile (`TR1_PROFILE`), logging, and credential references |
 | `profiles` | Named analyst, `reader`, wiki, and OCR models (inline alternative to providers JSON) |
 | `runtime` | Generation, retries, compaction, fetching, local scheduler, and delivery limits |
-| `saas` | PostgreSQL, API/OIDC, tools, DBOS queues, wiki feeds/schedules, and token budgets |
+| `saas` | PostgreSQL, API/Firebase sign-in, tools, DBOS queues, wiki feeds/schedules, and token budgets |
 
 Precedence is `built-in defaults < legacy JSON < YAML < .env < exported shell variables`; CLI `--profile`, `--host`, and `--port` override file settings. The terminal loads `.env` only with `--env-file`, while `saas` commands load `./.env` by default when `--env-file` is omitted. Move non-secret settings out of `.env` if you want YAML values to take effect.
 

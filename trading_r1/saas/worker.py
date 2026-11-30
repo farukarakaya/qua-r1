@@ -642,6 +642,7 @@ async def _claim_or_recover(
             run_id=str(run_id),
             question=str(run_row["question"]),
             mode=str(run_row["mode"]),
+            idea_snapshot=run_row["idea_snapshot"],
             history=history,
             prior_evidence=prior_evidence,
             next_evidence_num=int(sess_row["next_evidence_num"]),
