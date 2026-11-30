@@ -21,7 +21,6 @@ from sqlalchemy.pool import NullPool
 from trading_r1.saas.config import HostedConfig
 from trading_r1.saas.db import create_hosted_async_engine, utc_now
 from trading_r1.saas.wiki import models as wiki_models
-from trading_r1.saas.wiki.articles import ArticleSummarizer
 from trading_r1.saas.wiki.briefs import BriefResult, BriefWriter
 from trading_r1.saas.wiki.clustering import EventClusterer
 from trading_r1.saas.wiki.crawler import (
@@ -155,14 +154,7 @@ async def _run_news_crawl(config: HostedConfig, client: DBOSClient | None) -> Ne
         summary = await crawl_news_feeds(
             db,
             config.wiki_news_feeds,
-            summarize_article=ArticleSummarizer(
-                db,
-                wiki_model_profile=config.wiki_article_model_profile or config.wiki_model_profile,
-                platform_daily_token_budget=config.wiki_platform_daily_token_budget,
-                provider_credentials=config.provider_credentials,
-            ).summarize,
             enqueue_brief=enqueue,
-            fetch_bodies=config.wiki_news_fetch_bodies,
         )
         if config.wiki_news_tier2_enabled:
             cluster = await EventClusterer(

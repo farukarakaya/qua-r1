@@ -307,9 +307,7 @@ async def fetch_feed_status(conn: AsyncConnection, *, now: datetime | None = Non
         )
     ).mappings():
         item = json_row(row)
-        cursor_state = item.pop("cursor_state", None)
-        pending = cursor_state.get("pending_articles") if isinstance(cursor_state, dict) else None
-        item["pending_articles_count"] = len(pending) if isinstance(pending, list) else 0
+        item.pop("cursor_state", None)
         covered_through = row["covered_through"]
         item["lag_seconds"] = (
             max(0, int((current - covered_through.astimezone(UTC)).total_seconds()))

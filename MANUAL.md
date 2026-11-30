@@ -263,9 +263,9 @@ uv run trading-r1 --config qua.yaml serve
 uv run trading-r1 --config qua.yaml --env-file .env saas dev
 ```
 
-`saas dev` runs migrations, the API, and the worker with dev auth; in production run `saas migrate`, `saas api`, and `saas worker` separately (news crawls also require Chromium and a display or Xvfb unless `wiki_news_fetch_bodies` is false).
+`saas dev` runs migrations, the API, and the worker with dev auth. In production, run `saas migrate`, `saas api`, and `saas worker` separately.
 
-Set `wiki_news_fetch_bodies: false` to ingest feed summaries without opening articles. The worker then never launches Chromium, so its image can omit the Chromium binary and Xvfb; keep the `playwright` Python package installed because `browser.py` imports it. The first poll after switching writes a new revision for each article still in the feed, and switching back to `true` re-fetches recent articles once.
+Wiki news ingestion reads headlines and excerpts from the configured RSS feeds over HTTP. You can remove `wiki_news_fetch_bodies` and `wiki_article_model_profile` from existing configurations. Feeds previously crawled in full are refreshed from RSS on the first successful poll.
 
 | YAML section | Configures |
 |---|---|

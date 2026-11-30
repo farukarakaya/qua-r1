@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import unittest
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -23,12 +22,10 @@ from trading_r1.saas.app import create_hosted_app
 from trading_r1.saas.config import DEFAULT_WIKI_NEWS_FEEDS, HostedConfig
 from trading_r1.saas.db import create_hosted_async_engine, utc_now
 from trading_r1.saas.wiki import adapters, jobs, models, query
-from trading_r1.saas.wiki.articles import ArticleSummarizer
 from trading_r1.saas.wiki.clustering import EventClusterer
 from trading_r1.saas.wiki.crawler import (
     FeedFetchResult,
     NewsCrawlSummary,
-    build_news_batch,
     canonicalize_url,
     crawl_news_feeds,
     fetch_rss_feed,
@@ -150,42 +147,6 @@ class WikiStage3UnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [call.kwargs["max_tokens"] for call in provider.generate.await_args_list], [1200, 4800]
         )
-
-    async def test_article_analysis_reads_full_body_and_settles_budget_on_truncation(self) -> None:
-        provider = AsyncMock()
-        provider.generate.return_value = AssistantTurn(content="Reported facts from the article.")
-        profile = ModelProfile(name="gpt", model="test-model", context_window=128_000)
-        writer = ArticleSummarizer(
-            AsyncMock(),
-            wiki_model_profile="gpt",
-            platform_daily_token_budget=100_000,
-            provider_credentials={},
-        )
-        with (
-            patch("trading_r1.saas.wiki.articles.get_profile", return_value=profile),
-            patch("trading_r1.saas.wiki.articles.provider_for", return_value=provider),
-            patch("trading_r1.saas.wiki.articles.reserve_platform_tokens", return_value=True),
-            patch("trading_r1.saas.wiki.articles.settle_platform_tokens") as settle,
-        ):
-            body = "Opening paragraph. " + "Supporting facts. " * 100 + "Important final fact."
-            self.assertEqual(
-                await writer.summarize("Headline", body), "Reported facts from the article."
-            )
-            self.assertIn(
-                body, json.loads(provider.generate.await_args.args[0][1]["content"])["article"]
-            )
-            provider.generate.return_value = AssistantTurn(content="", finish_reason="length")
-            with self.assertRaises(ToolError) as error:
-                await writer.summarize("Headline", body)
-            self.assertEqual(error.exception.code, "wiki_article_analysis_failed")
-            self.assertEqual(settle.await_count, 2)
-
-        provider.generate.reset_mock()
-        with patch("trading_r1.saas.wiki.articles.reserve_platform_tokens", return_value=False):
-            with self.assertRaises(ToolError) as error:
-                await writer.summarize("Headline", body)
-            self.assertEqual(error.exception.code, "wiki_article_budget_exhausted")
-        provider.generate.assert_not_awaited()
 
     def test_config_defaults_and_env_overrides(self) -> None:
         cfg = HostedConfig.from_env({})
@@ -311,8 +272,6 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.worker.dispose)
         self.ingestion = IngestionService()
         self.now = utc_now()
-        self.article_fetch = AsyncMock(return_value="Extracted article body.")
-        self.article_summary = AsyncMock(return_value="Factual article summary.")
 
     async def _reset_news_tables(self) -> None:
         async with self.worker.begin() as conn:
@@ -365,58 +324,59 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
     def _provision(self, name: str) -> tuple[UUID, UUID, str]:
         return provision_test_workspace(self._admin_url, "wiki-stage3", name)
 
-    async def test_article_body_drives_links_and_revisions_but_only_summary_is_retained(
-        self,
-    ) -> None:
+    async def test_crawl_replaces_legacy_article_cursor_and_only_requests_the_feed(self) -> None:
         await self._reset_news_tables()
         thyao, _ = await self._seed_entities()
-        feed = DEFAULT_WIKI_NEWS_FEEDS[0]
-        xml = """<rss><channel><item><title>Company development</title>
-          <link>https://news.test/development</link></item></channel></rss>"""
-        result = FeedFetchResult(
-            feed_url=feed, articles=tuple(parse_rss_feed(xml, feed_url=feed, fetched_at=self.now))
-        )
-        body = "PRIVATE_BODY_MARKER THYAO announced a fleet order. " + "Detailed context. " * 100
-        checked_at = self.now + timedelta(minutes=2)
-        clock_now = Mock(return_value=self.now - timedelta(minutes=2))
-
-        def read_article(_url: str) -> str:
-            clock_now.return_value = checked_at
-            return body
-
-        fetch = AsyncMock(side_effect=read_article)
-        summarize = AsyncMock(return_value="THYAO announced a fleet order.")
-        feed_fetch = AsyncMock(return_value=result)
-        with (
-            patch("trading_r1.saas.wiki.crawler.ArticleBrowser") as browser,
-            patch("trading_r1.saas.wiki.crawler.utc_now", clock_now),
-        ):
-            browser.return_value.__aenter__.return_value.fetch = fetch
-            first = await crawl_news_feeds(
-                self.worker,
-                (feed,),
-                fetcher=feed_fetch,
-                summarize_article=summarize,
+        feed = "https://news.test/feed"
+        article = "https://news.test/development"
+        excerpt = "THYAO announced a fleet order."
+        xml = f"""<rss><channel><item>
+          <title>Company development</title>
+          <link>{article}</link>
+          <pubDate>Fri, 28 Nov 2026 09:30:00 GMT</pubDate>
+          <description>{excerpt}</description>
+        </item></channel></rss>"""
+        async with self.worker.begin() as conn:
+            await conn.execute(
+                models.source_coverage.insert().values(
+                    provider="investing_rss",
+                    data_family="news_feed",
+                    subject_key=feed,
+                    last_checked_at=self.now,
+                    status="partial",
+                    error_code="wiki_article_fetch_failed",
+                    cursor_state={
+                        "etag": '"legacy"',
+                        "articles_read": True,
+                        "pending_articles": [{"canonical_url": article}],
+                        "processed_rss": {"old_article": "fingerprint"},
+                    },
+                )
             )
-            browser.return_value.__aexit__.assert_awaited_once()
-        fetch.assert_awaited_once_with("https://news.test/development")
-        self.assertEqual(first.articles_failed, 0)
-        summarize.assert_awaited_once_with("Company development", body)
+
+        requests = []
+
+        def respond(request):
+            self.assertEqual(str(request.url), feed)
+            requests.append(request.headers.get("If-None-Match"))
+            if requests[-1] == '"current"':
+                return httpx.Response(304)
+            return httpx.Response(200, text=xml, headers={"etag": '"current"'})
+
+        with patch(
+            "trading_r1.saas.wiki.crawler._PublicTransport",
+            return_value=httpx.MockTransport(respond),
+        ):
+            first = await crawl_news_feeds(self.worker, (feed,))
+            replay = await crawl_news_feeds(self.worker, (feed,))
+
+        self.assertEqual(requests, [None, '"current"'])
+        self.assertEqual(first.articles_seen, 1)
+        self.assertEqual(first.dirty_entities, (thyao,))
+        self.assertEqual(replay.changed_commits, ())
         async with self.worker.connect() as conn:
             source = (await conn.execute(sa.select(models.source_revisions))).mappings().one()
             event = (await conn.execute(sa.select(models.events))).mappings().one()
-            entity_keys = (
-                (
-                    await conn.execute(
-                        sa.select(models.entities.c.canonical_key).join(
-                            models.event_entities,
-                            models.event_entities.c.entity_id == models.entities.c.id,
-                        )
-                    )
-                )
-                .scalars()
-                .all()
-            )
             coverage = (
                 (
                     await conn.execute(
@@ -428,381 +388,13 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
                 .mappings()
                 .one()
             )
+        self.assertEqual(source["url"], article)
+        self.assertEqual(source["excerpt"], excerpt)
         self.assertIsNone(source["raw_payload"])
-        self.assertEqual(source["excerpt"], summarize.return_value)
-        self.assertEqual(source["observed_at"], checked_at)
-        self.assertEqual(event["observed_at"], checked_at)
-        self.assertEqual(coverage["last_checked_at"], checked_at)
-        self.assertEqual(event["summary"], summarize.return_value)
-        self.assertIn(thyao, entity_keys)
-        self.assertNotIn("PRIVATE_BODY_MARKER", json.dumps(coverage["cursor_state"]))
-
-        replay = await crawl_news_feeds(
-            self.worker,
-            (feed,),
-            fetcher=feed_fetch,
-            article_fetcher=fetch,
-            summarize_article=summarize,
-        )
-        self.assertEqual(replay.changed_commits, ())
-        self.assertEqual(fetch.await_count, 1)
-        self.assertEqual(summarize.await_count, 1)
-        feed_fetch.return_value = FeedFetchResult(
-            feed_url=feed,
-            articles=tuple(
-                parse_rss_feed(
-                    xml.replace("</item>", "<description>More context.</description></item>"),
-                    feed_url=feed,
-                    fetched_at=self.now,
-                )
-            ),
-        )
-        unchanged_body = await crawl_news_feeds(
-            self.worker,
-            (feed,),
-            fetcher=feed_fetch,
-            article_fetcher=fetch,
-            summarize_article=summarize,
-        )
-        self.assertEqual(unchanged_body.changed_commits, ())
-        self.assertEqual(fetch.await_count, 2)
-        self.assertEqual(summarize.await_count, 1)
-        feed_fetch.return_value = FeedFetchResult(
-            feed_url=feed,
-            articles=tuple(
-                parse_rss_feed(
-                    xml.replace("Company development", "Updated company development"),
-                    feed_url=feed,
-                    fetched_at=self.now,
-                )
-            ),
-        )
-        fetch.return_value = body + " The order was revised."
-        summarize.return_value = "THYAO revised its fleet order."
-        await crawl_news_feeds(
-            self.worker,
-            (feed,),
-            fetcher=feed_fetch,
-            article_fetcher=fetch,
-            summarize_article=summarize,
-        )
-        self.assertEqual(fetch.await_count, 3)
-        self.assertEqual(summarize.await_count, 2)
-        async with self.worker.connect() as conn:
-            rows = (await conn.execute(sa.select(models.source_revisions))).mappings().all()
-        self.assertEqual(len(rows), 2)
-        self.assertNotEqual(rows[0]["content_sha256"], rows[1]["content_sha256"])
-        self.assertTrue(all(row["raw_payload"] is None for row in rows))
-
-    async def test_summary_only_crawl_skips_browser_and_uses_the_feed_excerpt(self) -> None:
-        await self._reset_news_tables()
-        await self._seed_entities()
-        feed = "https://news.test/feed"
-        xml = """<rss><channel><item>
-          <title>Company development</title>
-          <link>https://news.test/development</link>
-          <pubDate>Fri, 28 Nov 2026 09:30:00 GMT</pubDate>
-          <description>THYAO announced a fleet order.</description>
-        </item></channel></rss>"""
-        result = FeedFetchResult(
-            feed_url=feed, articles=tuple(parse_rss_feed(xml, feed_url=feed, fetched_at=self.now))
-        )
-        feed_fetch = AsyncMock(return_value=result)
-        with patch("trading_r1.saas.wiki.crawler.ArticleBrowser") as browser:
-            summary = await crawl_news_feeds(
-                self.worker,
-                (feed,),
-                fetcher=feed_fetch,
-                article_fetcher=self.article_fetch,
-                summarize_article=self.article_summary,
-                fetch_bodies=False,
-            )
-        browser.assert_not_called()
-        self.article_fetch.assert_not_awaited()
-        self.article_summary.assert_not_awaited()
-        self.assertEqual(summary.articles_seen, 1)
-        async with self.worker.connect() as conn:
-            source = (await conn.execute(sa.select(models.source_revisions))).mappings().one()
-            coverage = (
-                (
-                    await conn.execute(
-                        sa.select(models.source_coverage).where(
-                            models.source_coverage.c.subject_key == feed
-                        )
-                    )
-                )
-                .mappings()
-                .one()
-            )
-        self.assertEqual(source["excerpt"], "THYAO announced a fleet order.")
-        self.assertEqual(coverage["cursor_state"]["pending_articles"], [])
-        self.assertFalse(coverage["cursor_state"]["articles_read"])
-
-    async def test_unchanged_200_feed_skips_browser_but_processes_new_articles(self) -> None:
-        await self._reset_news_tables()
-        feed = DEFAULT_WIKI_NEWS_FEEDS[0]
-        articles = tuple(parse_rss_feed(RSS_FIXTURE, feed_url=feed, fetched_at=self.now))
-        feed_fetch = AsyncMock(return_value=FeedFetchResult(feed_url=feed, articles=articles[:1]))
-        for _ in range(2):
-            await crawl_news_feeds(
-                self.worker,
-                (feed,),
-                fetcher=feed_fetch,
-                article_fetcher=self.article_fetch,
-                summarize_article=self.article_summary,
-            )
-        self.article_fetch.assert_awaited_once_with(articles[0].canonical_url)
-
-        # A new browser object on every crawl must stay lazy when the 200 feed is unchanged.
-        with patch("trading_r1.saas.wiki.crawler.ArticleBrowser") as browser:
-            result = await crawl_news_feeds(
-                self.worker,
-                (feed,),
-                fetcher=feed_fetch,
-                summarize_article=self.article_summary,
-            )
-            browser.return_value.__aenter__.return_value.fetch.assert_not_awaited()
-        self.assertEqual(result.changed_commits, ())
-
-        feed_fetch.return_value = FeedFetchResult(feed_url=feed, articles=articles)
-        await crawl_news_feeds(
-            self.worker,
-            (feed,),
-            fetcher=feed_fetch,
-            article_fetcher=self.article_fetch,
-            summarize_article=self.article_summary,
-        )
-        self.assertEqual(self.article_fetch.await_count, 2)
-        self.assertEqual(self.article_fetch.await_args.args, (articles[1].canonical_url,))
-        self.assertEqual(self.article_summary.await_count, 2)
-
-    async def test_summary_failure_is_retried_on_200_before_marking_article_processed(self) -> None:
-        await self._reset_news_tables()
-        feed = DEFAULT_WIKI_NEWS_FEEDS[0]
-        articles = tuple(parse_rss_feed(RSS_FIXTURE, feed_url=feed, fetched_at=self.now))
-        feed_fetch = AsyncMock(return_value=FeedFetchResult(feed_url=feed, articles=articles))
-
-        async def summarize(title, body):
-            if title == articles[0].title:
-                raise ToolError("Summary failed.", code="wiki_article_analysis_failed")
-            return "Saved article summary."
-
-        first = await crawl_news_feeds(
-            self.worker,
-            (feed,),
-            fetcher=feed_fetch,
-            article_fetcher=self.article_fetch,
-            summarize_article=summarize,
-        )
-        self.assertEqual(first.articles_failed, 1)
-        retry = AsyncMock(return_value="Recovered article body.")
-        second = await crawl_news_feeds(
-            self.worker,
-            (feed,),
-            fetcher=feed_fetch,
-            article_fetcher=retry,
-            summarize_article=self.article_summary,
-        )
-        self.assertEqual(second.articles_failed, 0)
-        retry.assert_awaited_once_with(articles[0].canonical_url)
-        self.article_summary.assert_awaited_once_with(articles[0].title, retry.return_value)
-        third = await crawl_news_feeds(
-            self.worker,
-            (feed,),
-            fetcher=feed_fetch,
-            article_fetcher=retry,
-            summarize_article=self.article_summary,
-        )
-        self.assertEqual(third.changed_commits, ())
-        self.assertEqual(retry.await_count, 1)
-
-    async def test_legacy_headline_coverage_gets_an_unconditional_article_backfill(self) -> None:
-        await self._reset_news_tables()
-        feed = DEFAULT_WIKI_NEWS_FEEDS[0]
-        result = FeedFetchResult(
-            feed_url=feed,
-            etag='"old"',
-            articles=tuple(parse_rss_feed(RSS_FIXTURE, feed_url=feed, fetched_at=self.now)),
-        )
-        batch, _ = build_news_batch(
-            result, entity_rows=[], alias_rows=[], prior_cursor=None, checked_at=self.now
-        )
-        async with self.worker.begin() as conn:
-            await self.ingestion.ingest_batch(conn, batch)
-        with patch("trading_r1.saas.wiki.crawler.fetch_rss_feed", return_value=result) as fetch:
-            await crawl_news_feeds(
-                self.worker,
-                (feed,),
-                article_fetcher=self.article_fetch,
-                summarize_article=self.article_summary,
-            )
-            self.assertIsNone(fetch.await_args.kwargs["cursor"])
-            fetch.return_value = FeedFetchResult(feed_url=feed, not_modified=True, etag='"old"')
-            await crawl_news_feeds(
-                self.worker,
-                (feed,),
-                article_fetcher=self.article_fetch,
-                summarize_article=self.article_summary,
-            )
-            self.assertTrue(fetch.await_args.kwargs["cursor"]["articles_read"])
-        self.assertEqual(self.article_summary.await_count, 2)
-
-    async def test_article_failures_retry_on_304_without_losing_successful_items(self) -> None:
-        await self._reset_news_tables()
-        feed = DEFAULT_WIKI_NEWS_FEEDS[0]
-        articles = tuple(parse_rss_feed(RSS_FIXTURE, feed_url=feed, fetched_at=self.now))
-        initial = FeedFetchResult(feed_url=feed, articles=articles, etag='"v1"')
-        feed_fetch = AsyncMock(
-            side_effect=[initial, FeedFetchResult(feed_url=feed, not_modified=True, etag='"v1"')]
-        )
-
-        async def fetch(url):
-            if url == articles[0].canonical_url:
-                raise ToolError("Article request failed.", code="wiki_article_fetch_failed")
-            return "Full article body."
-
-        first = await crawl_news_feeds(
-            self.worker,
-            (feed,),
-            fetcher=feed_fetch,
-            article_fetcher=fetch,
-            summarize_article=self.article_summary,
-        )
-        self.assertEqual(first.articles_failed, 1)
-        async with self.worker.connect() as conn:
-            coverage = (
-                (
-                    await conn.execute(
-                        sa.select(models.source_coverage).where(
-                            models.source_coverage.c.subject_key == feed
-                        )
-                    )
-                )
-                .mappings()
-                .one()
-            )
-            count = await conn.scalar(
-                sa.select(sa.func.count()).select_from(models.source_revisions)
-            )
-        self.assertEqual(count, 1)
-        self.assertEqual(coverage["status"], "partial")
-        self.assertIsNone(coverage["covered_through"])
-        self.assertEqual(len(coverage["cursor_state"]["pending_articles"]), 1)
-        retry = AsyncMock(return_value="Recovered article body.")
-        second = await crawl_news_feeds(
-            self.worker,
-            (feed,),
-            fetcher=feed_fetch,
-            article_fetcher=retry,
-            summarize_article=self.article_summary,
-        )
-        self.assertEqual(second.articles_failed, 0)
-        retry.assert_awaited_once_with(articles[0].canonical_url)
-        async with self.worker.connect() as conn:
-            coverage = (
-                (
-                    await conn.execute(
-                        sa.select(models.source_coverage).where(
-                            models.source_coverage.c.subject_key == feed
-                        )
-                    )
-                )
-                .mappings()
-                .one()
-            )
+        self.assertEqual(event["summary"], excerpt)
         self.assertEqual(coverage["status"], "ok")
-        self.assertEqual(coverage["covered_through"], articles[1].published_at)
-        self.assertEqual(coverage["cursor_state"]["pending_articles"], [])
-
-    async def test_permanently_failing_articles_stop_retrying_after_max_attempts(self) -> None:
-        await self._reset_news_tables()
-        feed = DEFAULT_WIKI_NEWS_FEEDS[0]
-        xml = """<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel>
-          <item>
-            <title>Kalici hata veren haber</title>
-            <link>https://tr.investing.com/news/broken-story</link>
-            <pubDate>Fri, 28 Nov 2026 10:00:00 GMT</pubDate>
-            <description>Bozuk sayfa.</description>
-          </item>
-        </channel></rss>"""
-        articles = tuple(parse_rss_feed(xml, feed_url=feed, fetched_at=self.now))
-        edited = tuple(
-            parse_rss_feed(
-                xml.replace("Kalici hata veren haber", "Duzeltilmis haber"),
-                feed_url=feed,
-                fetched_at=self.now,
-            )
-        )
-        feed_fetch = AsyncMock(
-            side_effect=[
-                FeedFetchResult(feed_url=feed, articles=articles, etag='"v1"'),
-                FeedFetchResult(feed_url=feed, not_modified=True, etag='"v1"'),
-                FeedFetchResult(feed_url=feed, not_modified=True, etag='"v1"'),
-                FeedFetchResult(feed_url=feed, articles=articles, etag='"v2"'),
-                FeedFetchResult(feed_url=feed, articles=edited, etag='"v3"'),
-            ]
-        )
-        article_calls = 0
-
-        async def fetch(url: str) -> str:
-            nonlocal article_calls
-            article_calls += 1
-            if article_calls <= 3:
-                raise ToolError("HTTP 404 Not Found.", code="wiki_article_fetch_failed")
-            return f"Recovered body for {url}"
-
-        for expected_calls, expected_status, expected_pending in (
-            (1, "partial", 1),
-            (2, "partial", 1),
-            (3, "ok", 0),
-        ):
-            await crawl_news_feeds(
-                self.worker,
-                (feed,),
-                fetcher=feed_fetch,
-                article_fetcher=fetch,
-                summarize_article=self.article_summary,
-                now=self.now,
-            )
-            self.assertEqual(article_calls, expected_calls)
-            async with self.worker.connect() as conn:
-                cov = (
-                    (
-                        await conn.execute(
-                            sa.select(models.source_coverage).where(
-                                models.source_coverage.c.subject_key == feed
-                            )
-                        )
-                    )
-                    .mappings()
-                    .one()
-                )
-            self.assertEqual(cov["status"], expected_status)
-            self.assertEqual(len(cov["cursor_state"]["pending_articles"]), expected_pending)
-
-        # Same unchanged RSS item on a later HTTP 200 poll does not spin another retry.
-        fourth = await crawl_news_feeds(
-            self.worker,
-            (feed,),
-            fetcher=feed_fetch,
-            article_fetcher=fetch,
-            summarize_article=self.article_summary,
-            now=self.now,
-        )
-        self.assertEqual(article_calls, 3)
-        self.assertEqual(fourth.articles_failed, 0)
-
-        # Updated RSS entry gets a fresh attempt and is ingested cleanly.
-        fifth = await crawl_news_feeds(
-            self.worker,
-            (feed,),
-            fetcher=feed_fetch,
-            article_fetcher=fetch,
-            summarize_article=self.article_summary,
-            now=self.now,
-        )
-        self.assertEqual(article_calls, 4)
-        self.assertEqual(len(fifth.changed_commits), 1)
+        self.assertIsNone(coverage["error_code"])
+        self.assertEqual(set(coverage["cursor_state"]), {"etag", "last_published_at"})
 
     async def test_news_crawler_replay_idempotency_and_partial_feed_failures(self) -> None:
         await self._reset_news_tables()
@@ -842,8 +434,6 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
             (feed_a, feed_b, feed_bad),
             fetcher=fetcher,
             now=self.now,
-            article_fetcher=self.article_fetch,
-            summarize_article=self.article_summary,
         )
         self.assertEqual(summary1.feeds_checked, 3)
         self.assertEqual(summary1.feeds_failed, 1)
@@ -881,8 +471,6 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
             (feed_a, feed_b),
             fetcher=replay_fetcher,
             now=later,
-            article_fetcher=self.article_fetch,
-            summarize_article=self.article_summary,
         )
         self.assertEqual(summary2.changed_commits, ())
         async with self.worker.connect() as conn:
@@ -945,8 +533,6 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
             feeds,
             fetcher=fetcher,
             now=self.now,
-            article_fetcher=self.article_fetch,
-            summarize_article=self.article_summary,
         )
 
         async with self.worker.connect() as conn:
@@ -976,12 +562,13 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         await self._reset_news_tables()
         thyao, macro = await self._seed_entities()
+        # The lowercase ticker and suffixed macro name leave both links for Tier 2.
         xml = """<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel>
           <item>
             <title>Havacilik vergisi gundemde</title>
             <link>https://tr.investing.com/news/story-a</link>
             <pubDate>Fri, 28 Nov 2026 09:10:00 GMT</pubDate>
-            <description>Yeni duzenleme sektore etki edebilir.</description>
+            <description>Yeni duzenleme thyao hisselerini etkileyebilir.</description>
           </item>
           <item>
             <title>Ulastirma sektoru vergi taslagi</title>
@@ -993,15 +580,13 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
             <title>TCMB faiz karari bekleniyor</title>
             <link>https://tr.investing.com/news/story-c</link>
             <pubDate>Fri, 28 Nov 2026 09:30:00 GMT</pubDate>
-            <description>Ekonomistler enflasyon verisini izliyor.</description>
+            <description>Turkiye Enflasyon TUFEsi ekonomistlerin gundeminde.</description>
           </item>
         </channel></rss>"""
 
         await crawl_news_feeds(
             self.worker,
             (DEFAULT_WIKI_NEWS_FEEDS[0],),
-            article_fetcher=self.article_fetch,
-            summarize_article=self.article_summary,
             fetcher=lambda url, _: AsyncMock(
                 return_value=FeedFetchResult(
                     feed_url=url,
@@ -1128,7 +713,8 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
         xml = (
             "<rss><channel>"
             + "".join(
-                f"<item><title>Development {i}</title><link>https://news.test/{i}</link></item>"
+                f"<item><title>Development {i}</title><link>https://news.test/{i}</link>"
+                "<description>Shares of thyao are in focus.</description></item>"
                 for i in range(count)
             )
             + "</channel></rss>"
@@ -1140,8 +726,6 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
             self.worker,
             (feed,),
             fetcher=AsyncMock(return_value=result),
-            article_fetcher=self.article_fetch,
-            summarize_article=self.article_summary,
         )
         return result
 
@@ -1180,22 +764,11 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
         await EventClusterer(
             self.worker, platform_daily_token_budget=100_000, classifier=classifier
         ).cluster_recent()
-        # Revisit articles after their RSS cache is lost or evicted, exercising ingestion redirects.
-        async with self.worker.begin() as conn:
-            await conn.execute(
-                sa.update(models.source_coverage)
-                .where(models.source_coverage.c.subject_key == result.feed_url)
-                .values(cursor_state=models.source_coverage.c.cursor_state.op("-")("processed_rss"))
-            )
-        self.article_fetch.reset_mock()
         replay = await crawl_news_feeds(
             self.worker,
             (result.feed_url,),
             fetcher=AsyncMock(return_value=result),
-            article_fetcher=self.article_fetch,
-            summarize_article=self.article_summary,
         )
-        self.assertEqual(self.article_fetch.await_count, 2)
         self.assertEqual(replay.changed_commits, ())
         async with self.worker.connect() as conn:
             self.assertEqual(

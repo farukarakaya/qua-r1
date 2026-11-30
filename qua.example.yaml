@@ -73,12 +73,6 @@ profiles:
     model: vendor/your-reader-model-id
     reader_profile: null
 
-  # Direct Gemini API. To use Gemini via OpenRouter, use provider: chat instead.
-  wiki-summary:
-    provider: gemini
-    model: your-gemini-model-id
-    api_key_env: GEMINI_API_KEY
-
   # Another OpenAI-compatible endpoint, independent from the analyst.
   wiki-brief:
     provider: chat
@@ -315,21 +309,18 @@ saas:
   wiki_refresh_concurrency: 4
   wiki_crawl_concurrency: 1
 
-  # Background wiki ingestion. Cron schedules use Europe/Istanbul time.
+  # Background RSS news and BIST refresh. Cron schedules use Europe/Istanbul time.
   wiki_crawl_enabled: false
-  # Foreks summaries only. Code default: fetch_bodies true with the Investing feeds.
+  # The worker reads RSS headlines and excerpts over HTTP.
   wiki_news_feeds:
   - https://www.foreks.com/rss
-  wiki_news_fetch_bodies: false
   wiki_news_tier2_enabled: true
   wiki_news_poll_cron: '*/15 * * * *'
   wiki_periodic_fetch_cron: 30 18 * * 1-5
 
   # Wiki LLM profiles. null per-task profiles inherit wiki_model_profile.
-  # Examples after configuring profiles above: article=wiki-summary, brief=wiki-brief.
-  # This platform daily token budget is shared by summaries, clustering and briefs.
+  # Clustering and briefs share the platform daily token budget.
   wiki_model_profile: gpt
-  wiki_article_model_profile: null
   wiki_cluster_model_profile: null
   wiki_brief_model_profile: null
   wiki_platform_daily_token_budget: 100000

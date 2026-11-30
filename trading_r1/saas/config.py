@@ -194,12 +194,10 @@ class HostedConfig(BaseModel):
     wiki_crawl_concurrency: int = Field(1, ge=1)
     wiki_crawl_enabled: bool = False
     wiki_news_feeds: tuple[str, ...] = DEFAULT_WIKI_NEWS_FEEDS
-    wiki_news_fetch_bodies: bool = True
     wiki_news_tier2_enabled: bool = True
     wiki_news_poll_cron: str = "*/15 * * * *"
     wiki_periodic_fetch_cron: str = "30 18 * * 1-5"
     wiki_model_profile: str = "gpt"
-    wiki_article_model_profile: str | None = None
     wiki_cluster_model_profile: str | None = None
     wiki_brief_model_profile: str | None = None
     wiki_platform_daily_token_budget: int = Field(100_000, ge=0)
@@ -244,6 +242,9 @@ class HostedConfig(BaseModel):
         if src.get(CONFIG_ENV):
             load_runtime_config(env=src)
         values = dict(document.get("saas", {}))
+        # Accept existing YAML files after removing full-article fetching.
+        values.pop("wiki_news_fetch_bodies", None)
+        values.pop("wiki_article_model_profile", None)
         aliases = {
             "dev_auth_enabled": "QUA_SAAS_DEV_AUTH",
             "default_workspace_budget": "QUA_SAAS_DEFAULT_BUDGET",

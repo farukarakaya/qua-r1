@@ -63,7 +63,6 @@ class HostedProfilesTests(unittest.IsolatedAsyncioTestCase):
             "TR1_PROVIDERS_CONFIG": str(self.profiles_file),
             "QUA_SAAS_MODEL_PROFILE": "analyst",
             "QUA_SAAS_READER_PROFILE": "reader",
-            "QUA_SAAS_WIKI_ARTICLE_MODEL_PROFILE": "summarizer",
             "QUA_SAAS_WIKI_CLUSTER_MODEL_PROFILE": "analyst",
             "QUA_SAAS_WIKI_BRIEF_MODEL_PROFILE": "brief",
             "ROUTER_KEY": "router-fixture-key",
@@ -189,7 +188,6 @@ class HostedProfilesTests(unittest.IsolatedAsyncioTestCase):
                 writer = Mock(write_section=AsyncMock(return_value=BriefResult(status="noop")))
                 with (
                     patch.object(jobs, "create_hosted_async_engine", return_value=database),
-                    patch.object(jobs, "ArticleSummarizer") as summarize,
                     patch.object(jobs, "EventClusterer", return_value=cluster) as cluster_type,
                     patch.object(jobs, "BriefWriter", return_value=writer) as writer_type,
                     patch.object(
@@ -202,10 +200,7 @@ class HostedProfilesTests(unittest.IsolatedAsyncioTestCase):
                 ):
                     await jobs._run_news_crawl(cfg, None)
                     await jobs._write_section(cfg, str(uuid4()), "overview", "basis")
-                expected = ("summarizer", "analyst", "brief") if overrides else ("shared-wiki",) * 3
-                self.assertEqual(summarize.call_args.kwargs["wiki_model_profile"], expected[0])
-                self.assertEqual(cluster_type.call_args.kwargs["wiki_model_profile"], expected[1])
-                self.assertEqual(writer_type.call_args.kwargs["wiki_model_profile"], expected[2])
-                self.assertIs(
-                    crawl.await_args.kwargs["summarize_article"], summarize.return_value.summarize
-                )
+                expected = ("analyst", "brief") if overrides else ("shared-wiki", "shared-wiki")
+                self.assertEqual(cluster_type.call_args.kwargs["wiki_model_profile"], expected[0])
+                self.assertEqual(writer_type.call_args.kwargs["wiki_model_profile"], expected[1])
+                crawl.assert_awaited_once_with(database, cfg.wiki_news_feeds, enqueue_brief=None)

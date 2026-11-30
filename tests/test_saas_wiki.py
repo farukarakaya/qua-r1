@@ -764,45 +764,10 @@ class WikiAdapterTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("cluster_reviewed_seq", str(compiled))
 
-    async def test_crawler_guards_budget_backoff_and_turkish_matching(self) -> None:
+    async def test_crawler_guards_feed_requests_and_matches_turkish_names(self) -> None:
         with self.assertRaises(ToolError) as err:
             await crawler.fetch_rss_feed("http://127.0.0.1/feed.rss")
         self.assertEqual(err.exception.code, "wiki_feed_fetch_failed")
-
-        now = datetime(2026, 11, 27, 12, 0, tzinfo=UTC)
-        art = crawler.NewsArticle(
-            feed_url="https://feed.example/rss",
-            title="THYAO expands",
-            url="https://news.example/1",
-            canonical_url="https://news.example/1",
-            external_id="1",
-            revision_key="rev1",
-            content_sha256="abc",
-            published_at=now,
-        )
-        result = crawler.FeedFetchResult(feed_url="https://feed.example/rss", articles=(art,))
-
-        class _NoopCtx:
-            async def __aenter__(self):
-                return AsyncMock(scalar=AsyncMock(return_value=None))
-
-            async def __aexit__(self, *args):
-                return False
-
-        worker_db = Mock(connect=Mock(return_value=_NoopCtx()))
-
-        async def _budget_err(_url: str) -> str:
-            raise ToolError("Budget exceeded", code="wiki_article_budget_exhausted")
-
-        _, pending, accepted, fatal = await crawler._read_articles(
-            worker_db, result, {}, _budget_err, AsyncMock()
-        )
-        self.assertIsNotNone(fatal)
-        assert fatal is not None
-        self.assertEqual(fatal.code, "wiki_article_budget_exhausted")
-        self.assertEqual(accepted, [])
-        self.assertEqual(len(pending), 1)
-        self.assertEqual(pending[0]["attempts"], 0)
 
         entity_id = uuid4()
         tickers, patterns = crawler._build_entity_matcher(

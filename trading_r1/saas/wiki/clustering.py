@@ -25,7 +25,6 @@ from trading_r1.providers import get_profile, provider_for
 from trading_r1.providers.usage import _estimate_input_tokens, bounded, reserve_request
 from trading_r1.saas.db import utc_now
 from trading_r1.saas.wiki import models as db
-from trading_r1.saas.wiki.articles import SUMMARY_CHAR_LIMIT
 from trading_r1.saas.wiki.budget import reserve_platform_tokens, settle_platform_tokens
 from trading_r1.saas.wiki.commits import _lock_commit_counter, allocate_commit_seq
 from trading_r1.saas.wiki.ingestion import _mark_dirty
@@ -41,6 +40,7 @@ _MIN_CONFIDENCE = 0.80
 _CANDIDATE_LIMIT = 25
 _ANCHOR_LIMIT = 30
 _ENTITY_PROMPT_LIMIT = 200
+_SUMMARY_CHAR_LIMIT = 2000
 _OUTPUT_STEPS = (1200, 4800)
 
 
@@ -247,7 +247,7 @@ class EventClusterer:
                 {
                     "event_id": row["id"],
                     "title": row["title"],
-                    "summary": row["summary"][:SUMMARY_CHAR_LIMIT],
+                    "summary": row["summary"][:_SUMMARY_CHAR_LIMIT],
                     "event_at": row["event_at"],
                 }
                 for row in candidates
@@ -258,7 +258,7 @@ class EventClusterer:
                     "event_kind": row["event_kind"],
                     "primary_filing_key": row["primary_filing_key"],
                     "title": row["title"],
-                    "summary": row["summary"][:SUMMARY_CHAR_LIMIT],
+                    "summary": row["summary"][:_SUMMARY_CHAR_LIMIT],
                     "event_at": row["event_at"],
                 }
                 for row in anchors

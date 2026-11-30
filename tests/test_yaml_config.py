@@ -45,9 +45,8 @@ saas:
   database_url: postgresql://database.example/qua
   api_port: 8181
   model_profile: analyst
-  wiki_article_model_profile: reader
+  wiki_cluster_model_profile: reader
   wiki_news_feeds: [https://news.example/feed.rss]
-  wiki_news_fetch_bodies: false
   allowed_tools: [web.search, data.market.wiki_brief]
   wiki_crawl_enabled: true
   enable_istfin: true
@@ -68,18 +67,29 @@ class YamlConfigurationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(cfg.allowed_tools, ("web.search", "data.market.wiki_brief"))
         self.assertEqual(cfg.wiki_news_feeds, ("https://news.example/feed.rss",))
-        self.assertFalse(cfg.wiki_news_fetch_bodies)
         self.assertTrue(cfg.enable_istfin)
         self.assertTrue(cfg.wiki_crawl_enabled)
         self.assertEqual(cfg.wiki_platform_daily_token_budget, 250000)
         self.assertNotIn("OTHER_SECRET", cfg.provider_credentials)
         with credentials.scoped(cfg.provider_credentials):
             analyst = get_profile(cfg.model_profile)
-            reader = get_profile(cfg.wiki_article_model_profile)
+            reader = get_profile(cfg.wiki_cluster_model_profile)
         self.assertEqual(analyst.resolve_api_key(cfg.provider_credentials), "fixture-key")
         self.assertEqual(analyst.base_url, "https://gateway.example/v1")
         self.assertEqual(reader.model, "vendor/reader")
         self.assertEqual(reader.role, "reader")
+
+    def test_legacy_wiki_article_settings_are_ignored(self):
+        self.file.write_text(
+            YAML + "  wiki_news_fetch_bodies: true\n  wiki_article_model_profile: old-model\n"
+        )
+        cfg = HostedConfig.from_env(
+            {"QUA_SAAS_WIKI_NEWS_FETCH_BODIES": "true"}, config_file=self.file
+        )
+        self.assertTrue(cfg.wiki_crawl_enabled)
+        self.assertEqual(cfg.wiki_news_feeds, ("https://news.example/feed.rss",))
+        self.assertNotIn("wiki_news_fetch_bodies", cfg.model_dump())
+        self.assertNotIn("wiki_article_model_profile", cfg.model_dump())
 
     def test_dotenv_and_shell_override_yaml_without_modifying_process_environment(self):
         dotenv = self.directory / "secrets.env"

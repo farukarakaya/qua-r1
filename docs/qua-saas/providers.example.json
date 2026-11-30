@@ -14,11 +14,6 @@
       "model": "vendor/your-reader-model-id",
       "api_key_env": "OPENROUTER_API_KEY"
     },
-    "news-summary": {
-      "provider": "gemini",
-      "model": "your-gemini-model-id",
-      "api_key_env": "GEMINI_API_KEY"
-    },
     "news-cluster": {
       "provider": "chat",
       "base_url": "https://openrouter.ai/api/v1",
