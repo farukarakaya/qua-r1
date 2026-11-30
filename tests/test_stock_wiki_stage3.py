@@ -542,6 +542,7 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
                 articles=tuple(
                     parse_rss_feed(self._foreks_feed(article), feed_url=feed, fetched_at=self.now)
                 ),
+                etag='"foreks-v1"',
             )
 
         failed_crawl = await crawl_news_feeds(
@@ -568,13 +569,41 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(source["excerpt"], "Ozet metni.")
         self.assertEqual(coverage["cursor_state"]["bodies_pending"], {canonicalize_url(article): 1})
 
-        retried = await crawl_news_feeds(
+        # A 304 response must not drop pending body retries, and pending retries skip validators.
+        not_modified_fetcher = AsyncMock(
+            return_value=FeedFetchResult(feed_url=feed, not_modified=True, etag='"foreks-v1"')
+        )
+        await crawl_news_feeds(
             self.worker,
             (feed,),
-            fetcher=AsyncMock(return_value=feed_result()),
+            fetcher=not_modified_fetcher,
             body_fetcher=body_fetcher,
             now=self.now,
         )
+        not_modified_fetcher.assert_awaited_once_with(feed, None)
+        async with self.worker.connect() as conn:
+            coverage = (
+                (
+                    await conn.execute(
+                        sa.select(models.source_coverage).where(
+                            models.source_coverage.c.subject_key == feed
+                        )
+                    )
+                )
+                .mappings()
+                .one()
+            )
+        self.assertEqual(coverage["cursor_state"]["bodies_pending"], {canonicalize_url(article): 1})
+
+        retry_fetcher = AsyncMock(return_value=feed_result())
+        retried = await crawl_news_feeds(
+            self.worker,
+            (feed,),
+            fetcher=retry_fetcher,
+            body_fetcher=body_fetcher,
+            now=self.now,
+        )
+        retry_fetcher.assert_awaited_once_with(feed, None)
         self.assertEqual(retried.bodies_failed, 0)
         async with self.worker.connect() as conn:
             sources = (await conn.execute(sa.select(models.source_revisions))).mappings().all()

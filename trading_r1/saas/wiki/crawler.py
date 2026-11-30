@@ -353,6 +353,8 @@ async def _read_foreks_bodies(
     fetch: BodyFetcher,
 ) -> tuple[FeedFetchResult, int, dict[str, int]]:
     """Fetch bodies for new Foreks links, then keep only the first 500 characters as the excerpt."""
+    if result.not_modified:
+        return result, 0, dict(pending)
     replacements: dict[str, NewsArticle] = {}
     for article in result.articles:
         excerpt = known_excerpts.get(article.external_id)
@@ -674,9 +676,12 @@ async def crawl_news_feeds(
             prior_cov = cov_rows.get(feed_url, {})
             prior_cursor = prior_cov.get("cursor_state") or {}
             try:
-                # Old revisions carry an older digest, so read the feed once without validators.
+                # Skip conditional validators when upgrading old digests or retrying failed bodies.
                 cursor = (
-                    prior_cursor if prior_cursor.get("digest_version") == _DIGEST_VERSION else None
+                    prior_cursor
+                    if prior_cursor.get("digest_version") == _DIGEST_VERSION
+                    and not prior_cursor.get("bodies_pending")
+                    else None
                 )
                 if fetcher is not None:
                     result = await fetcher(feed_url, cursor)
