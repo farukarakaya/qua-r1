@@ -3,6 +3,7 @@
 
 import { For, Show, createSignal, onCleanup } from "solid-js";
 import { ApiError, deleteIdea, getIdea, saveIdea } from "../lib/api.ts";
+import { requestConfirm } from "../lib/feedback.ts";
 import { t } from "../lib/i18n.ts";
 import type { MessageKey } from "../lib/messages.ts";
 import type { Idea, IdeaInput, IdeaLibrary, IdeaSummary } from "../lib/types.ts";
@@ -90,7 +91,14 @@ export function IdeasSettings(props: {
   }
 
   async function remove(idea: IdeaSummary) {
-    if (!window.confirm(t("ideas.deleteConfirm", { name: idea.name }))) return;
+    const confirmed = await requestConfirm({
+      title: t("feedback.confirmDeleteIdea"),
+      message: t("ideas.deleteConfirm", { name: idea.name }),
+      confirmLabel: t("ideas.delete"),
+      cancelLabel: t("feedback.cancel"),
+      danger: true,
+    });
+    if (!confirmed) return;
     setBusy(true);
     setError(null);
     try {
