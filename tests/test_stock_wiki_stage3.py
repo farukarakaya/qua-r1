@@ -212,6 +212,48 @@ class WikiStage3UnitTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(err.exception.code, "wiki_feed_fetch_failed")
 
+    def test_parse_news_sitemap_reads_titles_dates_and_duplicate_locs(self) -> None:
+        now = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
+        xml = """<?xml version="1.0" encoding="UTF-8"?>
+        <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"
+                xmlns:news="http://www.google.com/schemas/sitemap-news/0.9"
+                xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">
+          <url>
+            <loc>https://www.foreks.com/haber/detay/abc/AA/tr/wire-haber-01-12-26/</loc>
+            <news:news>
+              <news:publication><news:name>ForInvest</news:name></news:publication>
+              <news:publication_date>2026-11-30T21:47:44+00:00</news:publication_date>
+              <news:title>AA kaynakli haber</news:title>
+            </news:news>
+            <image:image><image:loc>https://news-files.foreks.com/images/x.jpeg</image:loc></image:image>
+          </url>
+          <url>
+            <loc>https://www.foreks.com/haber/detay/def/AA/tr/diger-haber-01-12-26/</loc>
+            <news:news>
+              <news:publication_date></news:publication_date>
+              <news:title>Diger haber</news:title>
+            </news:news>
+          </url>
+          <url>
+            <loc>https://www.foreks.com/haber/detay/abc/AA/tr/wire-haber-01-12-26/</loc>
+            <news:news><news:title>Tekrar</news:title></news:news>
+          </url>
+        </urlset>"""
+        articles = parse_rss_feed(
+            xml, feed_url="https://www.foreks.com/sitemap-news.xml", fetched_at=now
+        )
+
+        self.assertEqual(
+            [article.title for article in articles], ["AA kaynakli haber", "Diger haber"]
+        )
+        self.assertEqual(articles[0].published_at, datetime(2026, 11, 30, 21, 47, 44, tzinfo=UTC))
+        self.assertEqual(articles[1].published_at, now)
+        self.assertTrue(all(article.excerpt is None for article in articles))
+        self.assertEqual(
+            articles[0].canonical_url,
+            "https://www.foreks.com/haber/detay/abc/AA/tr/wire-haber-01-12-26",
+        )
+
     def test_rss_fingerprint_ignores_provider_dates_and_the_fetch_time(self) -> None:
         now = datetime(2026, 11, 28, 10, 0, tzinfo=UTC)
         feed = DEFAULT_WIKI_NEWS_FEEDS[0]
@@ -521,6 +563,61 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(sources), 3)
         stored = next(row for row in sources if row["url"] == canonicalize_url(article))
         self.assertEqual(stored["excerpt"], " ".join(body.split())[:500])
+
+    async def test_rss_and_sitemap_ingest_a_shared_url_once(self) -> None:
+        await self._reset_news_tables()
+        await self._seed_entities()
+        rss_feed = "https://www.foreks.com/rss"
+        sitemap_feed = "https://www.foreks.com/sitemap-news.xml"
+        shared = "https://www.foreks.com/haber/detay/abc/FRKS/tr/shared-01-12-26/"
+        wire = "https://www.foreks.com/haber/detay/def/AA/tr/wire-01-12-26/"
+        rss_xml = f"""<rss><channel><item>
+          <title>Shared story</title><link>{shared}</link>
+          <pubDate>Mon, 30 Nov 2026 21:47:44 GMT</pubDate>
+          <description>Shared summary.</description>
+        </item></channel></rss>"""
+        sitemap_xml = f"""<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"
+          xmlns:news="http://www.google.com/schemas/sitemap-news/0.9">
+          <url><loc>{shared}</loc><news:news>
+            <news:publication_date>2026-11-30T21:47:44+00:00</news:publication_date>
+            <news:title>Shared story</news:title>
+          </news:news></url>
+          <url><loc>{wire}</loc><news:news>
+            <news:publication_date>2026-11-30T22:00:00+00:00</news:publication_date>
+            <news:title>Wire story</news:title>
+          </news:news></url>
+        </urlset>"""
+        fetched: list[str] = []
+
+        async def body_fetcher(url: str) -> FetchedPage:
+            fetched.append(url)
+            return FetchedPage(url=url, text="THYAO govdesi", ok=True)
+
+        async def fetcher(feed_url: str, _cursor) -> FeedFetchResult:
+            xml = rss_xml if feed_url == rss_feed else sitemap_xml
+            return FeedFetchResult(
+                feed_url=feed_url,
+                articles=tuple(parse_rss_feed(xml, feed_url=feed_url, fetched_at=self.now)),
+            )
+
+        summary = await crawl_news_feeds(
+            self.worker,
+            (rss_feed, sitemap_feed),
+            fetcher=fetcher,
+            body_fetcher=body_fetcher,
+            now=self.now,
+        )
+
+        self.assertEqual(summary.articles_seen, 2)
+        self.assertEqual(
+            sorted(fetched),
+            sorted([canonicalize_url(shared), canonicalize_url(wire)]),
+        )
+        async with self.worker.connect() as conn:
+            urls = list((await conn.execute(sa.select(models.source_revisions.c.url))).scalars())
+        self.assertEqual(len(urls), 2)
+        self.assertEqual(urls.count(canonicalize_url(shared)), 1)
+        self.assertIn(canonicalize_url(wire), urls)
 
     async def test_failed_foreks_body_keeps_the_feed_excerpt_and_retries(self) -> None:
         await self._reset_news_tables()
