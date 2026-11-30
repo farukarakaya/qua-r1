@@ -1261,6 +1261,7 @@ export function App() {
                                 reports={reportsByRunId()}
                                 livePhaseByRun={livePhaseByRun()}
                                 livePlanByRun={livePlanByRun()}
+                                sources={trail().sources}
                                 partialSourceCount={trail().sources.length + trail().publications.length}
                                 draft={followDraft()}
                                 onDraftChange={setFollowDraft}

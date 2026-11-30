@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseMarkdown, sanitizeHref } from "./markdown.ts";
+import { extractHeadings, parseMarkdown, sanitizeHref } from "./markdown.ts";
 
 test("sanitizeHref allows only http and https URLs", () => {
   assert.equal(sanitizeHref("https://www.kap.org.tr/tr/Bildirim/1"), "https://www.kap.org.tr/tr/Bildirim/1");
@@ -86,4 +86,23 @@ test("parseMarkdown parses headings, citations, tables, and strips unsafe links"
     assert.equal(blocks[3].items[0][1].kind, "link");
     assert.equal(blocks[3].items[1][1].kind, "text");
   }
+});
+
+test("extractHeadings returns H1 to H3 entries with deterministic IDs", () => {
+  const blocks = parseMarkdown(
+    [
+      "# Executive **Summary** [1]",
+      "",
+      "## Margin Drivers",
+      "",
+      "### Fuel Costs",
+      "",
+      "#### Ignored H4",
+    ].join("\n"),
+  );
+  assert.deepEqual(extractHeadings(blocks, "run-1"), [
+    { id: "run-1-h-0", level: 1, text: "Executive Summary" },
+    { id: "run-1-h-1", level: 2, text: "Margin Drivers" },
+    { id: "run-1-h-2", level: 3, text: "Fuel Costs" },
+  ]);
 });
