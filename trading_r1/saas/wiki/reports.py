@@ -61,7 +61,6 @@ _BROKER_RE = re.compile(r"\(([^()]+)\)\s*$")
 _PLACEHOLDER_SUMMARY = "Raporun tamamına buradan ulaşabilirsiniz."
 _TITLE_PREFIX = "ANALİZ-"
 _PDF_PAGE_LIMIT = 10
-_ENTITY_TEXT_LIMIT = 1500
 _REPORT_CONCURRENCY = 2
 _REPORT_ATTEMPTS = 3
 _PENDING_REPORTS_LIMIT = 20
@@ -109,8 +108,9 @@ def _parse_index_date(raw: str | None) -> datetime | None:
 
 
 def parse_analysis_index(text: str) -> list[BrokerReport]:
-    """Parse the Foreks analysis index into report references."""
+    """Parse the Foreks analysis index into deduplicated report references."""
     reports: list[BrokerReport] = []
+    seen_urls: set[str] = set()
     for block in re.split(r"^### ", text, flags=re.MULTILINE)[1:]:
         lines = block.splitlines()
         if not lines:
@@ -131,6 +131,9 @@ def parse_analysis_index(text: str) -> list[BrokerReport]:
         )
         broker = match.group(1).strip() if (match := _BROKER_RE.search(title)) else None
         url = canonicalize_url(detail.group(1))
+        if url in seen_urls:
+            continue
+        seen_urls.add(url)
         reports.append(
             BrokerReport(
                 title=title,
@@ -308,7 +311,7 @@ async def crawl_broker_reports(
         if not excerpt:
             skipped += 1
             continue
-        match_text = f"{report.title} {content.text[:_ENTITY_TEXT_LIMIT]}"
+        match_text = f"{report.title} {content.text}"
         entity_keys = _match_entities(match_text, ticker_map, name_patterns)
         dirty_entities.update(entity_keys)
         digest = _article_digest(report.title, excerpt, report.url)

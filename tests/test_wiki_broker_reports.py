@@ -58,7 +58,7 @@ CONTENT = """<html><body><div class="newsMainBody">
   </div>
 </div></body></html>"""
 
-PDF_TEXT = "Turk Hava Yollari THYAO aciga satis raporu. " * 40
+PDF_TEXT = ("Piyasa aciga satis gunluk bulteni ozeti. " * 60) + "Turk Hava Yollari THYAO."
 
 
 def _page(url: str, text: str) -> FetchedPage:
@@ -73,6 +73,11 @@ class BrokerReportParsingTests(unittest.TestCase):
 ### ANALİZ- Sektör Notu
 - **Tarih:** 2026-11-30 17:00
 - **Özet:** Sektör notu.
+- **Detay:** [Analizi oku](https://www.foreks.com/haber/detay/abcdef0123456789/FRKS/tr/sektor-notu/)
+
+### ANALİZ- Tekrar Sektör Notu
+- **Tarih:** 2026-11-30 17:00
+- **Özet:** Tekrar.
 - **Detay:** [Analizi oku](https://www.foreks.com/haber/detay/abcdef0123456789/FRKS/tr/sektor-notu/)
 """
         )
