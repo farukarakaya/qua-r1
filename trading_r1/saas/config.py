@@ -28,6 +28,7 @@ DEFAULT_PILOT_TOOLS: tuple[str, ...] = (
     "data.market.prices",
     "data.market.quotes",
     "data.market.news",
+    "data.market.foreks_news",
     "data.market.aligned_prices",
     "data.market.bist",
     "data.market.bist_screen",
@@ -193,6 +194,7 @@ class HostedConfig(BaseModel):
     wiki_crawl_concurrency: int = Field(1, ge=1)
     wiki_crawl_enabled: bool = False
     wiki_news_feeds: tuple[str, ...] = DEFAULT_WIKI_NEWS_FEEDS
+    wiki_news_fetch_bodies: bool = True
     wiki_news_tier2_enabled: bool = True
     wiki_news_poll_cron: str = "*/15 * * * *"
     wiki_periodic_fetch_cron: str = "30 18 * * 1-5"

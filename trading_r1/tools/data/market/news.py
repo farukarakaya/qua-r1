@@ -40,7 +40,8 @@ _DESCRIPTION = (
     "cite it by that number, and open it with `visit` when the summary is not enough; the web "
     "`search` covers what this store does not. For BIST (XIST:THYAO or THYAO.IS), returns "
     "recent KAP company disclosures instead; dates and optional title text filter this recent "
-    "feed, and sentiment is not supported."
+    "feed, and sentiment is not supported. For Turkish market news and media coverage, use "
+    "`data.market.foreks_news`."
 )
 # borsapy's KAP provider constructs disclosure links in this exact form.
 _KAP_LINK = re.compile(r"https://www\.kap\.org\.tr/tr/Bildirim/[0-9]+")

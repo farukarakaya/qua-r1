@@ -311,7 +311,7 @@ class SaasSeamsTests(unittest.IsolatedAsyncioTestCase):
             ask_questions=AsyncMock(return_value=[]),
         )
         self.assertIn("ask_user", run_registry.names())
-        self.assertEqual(len(run_registry.names()), 76)
+        self.assertEqual(len(run_registry.names()), 77)
 
     async def test_hosted_clarification_respects_wrap_up_deadline(self) -> None:
         ask = ToolCall(

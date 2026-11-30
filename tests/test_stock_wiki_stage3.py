@@ -494,6 +494,50 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(rows[0]["content_sha256"], rows[1]["content_sha256"])
         self.assertTrue(all(row["raw_payload"] is None for row in rows))
 
+    async def test_summary_only_crawl_skips_browser_and_uses_the_feed_excerpt(self) -> None:
+        await self._reset_news_tables()
+        await self._seed_entities()
+        feed = "https://news.test/feed"
+        xml = """<rss><channel><item>
+          <title>Company development</title>
+          <link>https://news.test/development</link>
+          <pubDate>Fri, 28 Nov 2026 09:30:00 GMT</pubDate>
+          <description>THYAO announced a fleet order.</description>
+        </item></channel></rss>"""
+        result = FeedFetchResult(
+            feed_url=feed, articles=tuple(parse_rss_feed(xml, feed_url=feed, fetched_at=self.now))
+        )
+        feed_fetch = AsyncMock(return_value=result)
+        with patch("trading_r1.saas.wiki.crawler.ArticleBrowser") as browser:
+            summary = await crawl_news_feeds(
+                self.worker,
+                (feed,),
+                fetcher=feed_fetch,
+                article_fetcher=self.article_fetch,
+                summarize_article=self.article_summary,
+                fetch_bodies=False,
+            )
+        browser.assert_not_called()
+        self.article_fetch.assert_not_awaited()
+        self.article_summary.assert_not_awaited()
+        self.assertEqual(summary.articles_seen, 1)
+        async with self.worker.connect() as conn:
+            source = (await conn.execute(sa.select(models.source_revisions))).mappings().one()
+            coverage = (
+                (
+                    await conn.execute(
+                        sa.select(models.source_coverage).where(
+                            models.source_coverage.c.subject_key == feed
+                        )
+                    )
+                )
+                .mappings()
+                .one()
+            )
+        self.assertEqual(source["excerpt"], "THYAO announced a fleet order.")
+        self.assertEqual(coverage["cursor_state"]["pending_articles"], [])
+        self.assertFalse(coverage["cursor_state"]["articles_read"])
+
     async def test_unchanged_200_feed_skips_browser_but_processes_new_articles(self) -> None:
         await self._reset_news_tables()
         feed = DEFAULT_WIKI_NEWS_FEEDS[0]

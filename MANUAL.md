@@ -141,6 +141,12 @@ For BIST quotes, use `data.market.quotes`. For recent KAP company disclosures, u
 press coverage or a historical news archive. Use `XIST:<name>` in symbol search to look up
 BIST companies. Known indices such as `XIST:XU100` also support daily price history.
 
+`data.market.foreks_news` reads the public Foreks RSS feed. It returns recent Turkish market
+headlines and a short summary, not full text. The feed covers roughly the last 12 hours, has no
+sentiment or event tags, and matches a BIST ticker only when the article mentions the exact
+ticker. The hosted default assumes a single-user deployment; showing Foreks content to third
+parties needs a redistribution license.
+
 `data.market.bist` serves BIST company profiles, financial statements, dividends, capital
 changes (including paid rights), holders, analyst targets, expected filing windows, KAP
 disclosure text, and index constituents. Use `dataset="corporate_actions"` for dividends and
@@ -257,7 +263,9 @@ uv run trading-r1 --config qua.yaml serve
 uv run trading-r1 --config qua.yaml --env-file .env saas dev
 ```
 
-`saas dev` runs migrations, the API, and the worker with dev auth; in production run `saas migrate`, `saas api`, and `saas worker` separately (news crawls also require Chromium and a display or Xvfb).
+`saas dev` runs migrations, the API, and the worker with dev auth; in production run `saas migrate`, `saas api`, and `saas worker` separately (news crawls also require Chromium and a display or Xvfb unless `wiki_news_fetch_bodies` is false).
+
+Set `wiki_news_fetch_bodies: false` to ingest feed summaries without opening articles. The worker then never launches Chromium, so its image can omit the Chromium binary and Xvfb; keep the `playwright` Python package installed because `browser.py` imports it. The first poll after switching writes a new revision for each article still in the feed, and switching back to `true` re-fetches recent articles once.
 
 | YAML section | Configures |
 |---|---|
