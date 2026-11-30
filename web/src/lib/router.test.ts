@@ -31,6 +31,15 @@ test("parseRoute and routeToPath handle home, invite, workspace, session, and se
   });
   assert.equal(routeToPath({ kind: "settings", workspaceId: "ws-123" }), "/w/ws-123/settings");
 
+  assert.deepEqual(parseRoute("/privacy"), { kind: "legal", page: "privacy" });
+  assert.equal(routeToPath({ kind: "legal", page: "privacy" }), "/privacy");
+
+  assert.deepEqual(parseRoute("/terms/"), { kind: "legal", page: "terms" });
+  assert.equal(routeToPath({ kind: "legal", page: "terms" }), "/terms");
+
+  assert.deepEqual(parseRoute("/disclaimer"), { kind: "legal", page: "disclaimer" });
+  assert.equal(routeToPath({ kind: "legal", page: "disclaimer" }), "/disclaimer");
+
   assert.deepEqual(parseRoute("/w/%ZZ"), { kind: "home" });
   assert.deepEqual(parseRoute("/invite/%ZZ"), { kind: "home" });
 });

@@ -945,6 +945,77 @@ summary.qua-publication small {
   padding: 0 16px;
 }
 
+.qua-signin-shell {
+  max-width: 880px;
+  width: 100%;
+  margin: 56px auto;
+  padding: 0 16px;
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
+}
+
+.qua-signin-showcase {
+  gap: 14px;
+}
+
+.qua-signin-lead {
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.qua-sample-card {
+  display: grid;
+  gap: 6px;
+  padding: 12px;
+  border: 1px solid var(--qua-border);
+  border-radius: 8px;
+  background: var(--qua-nav);
+}
+
+.qua-sample-sources {
+  font-size: 12px;
+  color: var(--qua-accent);
+  font-weight: 500;
+}
+
+.qua-signin-disclaimer {
+  font-size: 12px;
+}
+
+.qua-legal-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--qua-border);
+}
+
+.qua-link-btn {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--qua-muted);
+  font-size: 12px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.qua-link-btn:hover,
+.qua-link-btn[aria-current="page"] {
+  color: var(--qua-accent);
+}
+
+@media (max-width: 760px) {
+  .qua-signin-shell {
+    grid-template-columns: 1fr;
+    margin: 24px auto;
+  }
+}
+
 .qua-field {
   display: grid;
   gap: 5px;
@@ -1130,5 +1201,16 @@ textarea:focus-visible {
   .qua-select,
   .qua-input {
     font-size: 16px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }

@@ -1,8 +1,13 @@
 // Copyright 2026 Tauric Research
 // SPDX-License-Identifier: Apache-2.0
 
+export type LegalPage = "privacy" | "terms" | "disclaimer";
+
+const LEGAL_PAGES = new Set<string>(["privacy", "terms", "disclaimer"]);
+
 export type AppRoute =
   | { kind: "home" }
+  | { kind: "legal"; page: LegalPage }
   | { kind: "invite"; token: string }
   | { kind: "workspace"; workspaceId: string }
   | { kind: "session"; workspaceId: string; sessionId: string }
@@ -15,6 +20,9 @@ export function parseRoute(pathname: string): AppRoute {
     parts = clean.split("/").filter(Boolean).map(decodeURIComponent);
   } catch {
     return { kind: "home" };
+  }
+  if (parts.length === 1 && LEGAL_PAGES.has(parts[0])) {
+    return { kind: "legal", page: parts[0] as LegalPage };
   }
   if (parts.length === 2 && parts[0] === "invite") {
     return { kind: "invite", token: parts[1] };
@@ -39,6 +47,8 @@ export function routeToPath(route: AppRoute): string {
   switch (route.kind) {
     case "home":
       return "/";
+    case "legal":
+      return `/${route.page}`;
     case "invite":
       return `/invite/${encodeURIComponent(route.token)}`;
     case "workspace":
