@@ -192,7 +192,7 @@ def _atom_link(entry: ET.Element) -> str | None:
 
 
 def parse_rss_feed(xml_text: str, *, feed_url: str, fetched_at: datetime) -> list[NewsArticle]:
-    """Parse RSS 2.0 or Atom XML into deduplicated ``NewsArticle`` items."""
+    """Parse RSS 2.0, Atom or news sitemap XML into deduplicated ``NewsArticle`` items."""
     try:
         root = ET.fromstring(xml_text.strip())
     except ET.ParseError as exc:
@@ -211,6 +211,22 @@ def parse_rss_feed(xml_text: str, *, feed_url: str, fetched_at: datetime) -> lis
                     _child_text(item, "link"),
                     _child_text(item, "pubDate", "published", "updated", "date"),
                     _child_text(item, "description", "summary", "encoded"),
+                )
+            )
+    elif root.tag.rsplit("}", 1)[-1] == "urlset":
+        for url_node in root:
+            if url_node.tag.rsplit("}", 1)[-1] != "url":
+                continue
+            news = next(
+                (child for child in url_node if child.tag.rsplit("}", 1)[-1] == "news"),
+                None,
+            )
+            entries.append(
+                (
+                    _child_text(news, "title") if news is not None else None,
+                    _child_text(url_node, "loc"),
+                    _child_text(news, "publication_date") if news is not None else None,
+                    None,
                 )
             )
     else:
@@ -278,7 +294,7 @@ async def fetch_rss_feed(
     cursor: Mapping[str, Any] | None = None,
     timeout_s: float = 15.0,
 ) -> FeedFetchResult:
-    """Fetch one RSS/Atom feed using conditional HTTP headers when available."""
+    """Fetch one RSS, Atom or news sitemap feed using conditional HTTP headers when available."""
     headers = {"User-Agent": _USER_AGENT}
     if cursor:
         if etag := cursor.get("etag"):
@@ -619,6 +635,7 @@ async def crawl_news_feeds(
     feeds_failed = 0
     articles_seen = 0
     bodies_failed = 0
+    seen_urls: set[str] = set()
     read_body = body_fetcher or _default_body_fetcher
 
     async with worker_db.connect() as conn, conn.begin():
@@ -711,6 +728,13 @@ async def crawl_news_feeds(
                     )
                 continue
 
+            result = replace(
+                result,
+                articles=tuple(
+                    article for article in result.articles if article.canonical_url not in seen_urls
+                ),
+            )
+            seen_urls.update(article.canonical_url for article in result.articles)
             result, failed, pending = await _read_foreks_bodies(
                 result,
                 known_excerpts=known_excerpts,

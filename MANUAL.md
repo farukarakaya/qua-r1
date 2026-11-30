@@ -265,7 +265,7 @@ uv run trading-r1 --config qua.yaml --env-file .env saas dev
 
 `saas dev` runs migrations, the API, and the worker with dev auth. In production, run `saas migrate`, `saas api`, and `saas worker` separately.
 
-Wiki news ingestion reads headlines and excerpts from the configured RSS feeds over HTTP. For Foreks article links it also reads the article page once, over HTTP, to match companies and KAP IDs in the full text; only the first 500 characters are stored. You can remove `wiki_news_fetch_bodies` and `wiki_article_model_profile` from existing configurations. Feeds previously crawled in full are refreshed from RSS on the first successful poll.
+Wiki news ingestion reads headlines and excerpts from the configured RSS feeds and news sitemaps over HTTP. For Foreks article links it also reads the article page once, over HTTP, to match companies and KAP IDs in the full text; only the first 500 characters are stored. You can remove `wiki_news_fetch_bodies` and `wiki_article_model_profile` from existing configurations. Feeds previously crawled in full are refreshed from RSS on the first successful poll.
 
 | YAML section | Configures |
 |---|---|
