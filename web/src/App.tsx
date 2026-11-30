@@ -4,9 +4,11 @@
 import { For, Show, batch, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { AuthGate } from "./components/AuthGate.tsx";
 import { FeedbackLayer } from "./components/FeedbackLayer.tsx";
+import { SpinnerIcon } from "./components/Icons.tsx";
 import { InviteAcceptView } from "./components/InviteAcceptView.tsx";
 import { LanguageSwitcher } from "./components/LanguageSwitcher.tsx";
 import { LegalView } from "./components/LegalView.tsx";
+import { LoadingSkeleton } from "./components/RunProgress.tsx";
 import { NewResearchView, SessionView } from "./components/SessionView.tsx";
 import { SettingsView } from "./components/SettingsView.tsx";
 import { SourcesRail } from "./components/SourcesRail.tsx";
@@ -968,7 +970,7 @@ export function App() {
         when={!booting()}
         fallback={
           <main class="qua-center-shell">
-            <p class="qua-muted">{t("app.loading")}</p>
+            <LoadingSkeleton lines={3} label={t("app.loading")} />
           </main>
         }
       >
@@ -1068,6 +1070,15 @@ export function App() {
                     </button>
                   </div>
                 </header>
+
+                <Show when={connectionState() === "reconnecting"}>
+                  <div class="qua-alert qua-alert-warning qua-top-banner" role="status">
+                    <span class="qua-banner-text">
+                      <SpinnerIcon />
+                      <span>{t("app.reconnectingBanner")}</span>
+                    </span>
+                  </div>
+                </Show>
 
                 <Show when={bannerError()}>
                   <div class="qua-alert qua-alert-warning" role="alert">
@@ -1237,7 +1248,7 @@ export function App() {
                             when={activeSession()}
                             fallback={
                               <div class="qua-main">
-                                <p class="qua-muted">{t("app.loadingSession")}</p>
+                                <LoadingSkeleton lines={4} label={t("app.loadingSession")} />
                               </div>
                             }
                           >

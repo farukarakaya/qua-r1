@@ -30,6 +30,7 @@ import type {
   Workspace,
 } from "../lib/types.ts";
 import { IdeasSettings } from "./IdeasSettings.tsx";
+import { LoadingSkeleton } from "./RunProgress.tsx";
 
 export function SettingsView(props: {
   workspace: Workspace;
@@ -215,7 +216,7 @@ export function SettingsView(props: {
       </Show>
 
       <Show when={loading()}>
-        <p class="qua-muted">{t("settings.loading")}</p>
+        <LoadingSkeleton lines={3} label={t("settings.loading")} />
       </Show>
 
       <Show when={props.workspace.role === "owner" && usage()}>

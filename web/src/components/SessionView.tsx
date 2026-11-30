@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { For, Show, createEffect, createMemo, createSignal, on } from "solid-js";
-import { formatNumber, modeLabel, phaseLabel, planStatusLabel, roleLabel, statusLabel, t } from "../lib/i18n.ts";
+import { formatNumber, modeLabel, roleLabel, t } from "../lib/i18n.ts";
 import type {
   AttachmentRef,
   ClarificationAnswer,
@@ -14,9 +14,10 @@ import type {
   Workspace,
 } from "../lib/types.ts";
 import { ClarificationForm } from "./ClarificationForm.tsx";
-import { CloseIcon, PaperclipIcon, SendIcon, SpinnerIcon } from "./Icons.tsx";
+import { AlertIcon, CloseIcon, PaperclipIcon, SendIcon, SpinnerIcon } from "./Icons.tsx";
 import { IdeaPicker } from "./IdeaPicker.tsx";
 import { MarkdownView } from "./MarkdownView.tsx";
+import { LoadingSkeleton, PlanStepper, StatusChip } from "./RunProgress.tsx";
 
 const ATTACHMENT_ACCEPT =
   "image/png,image/jpeg,image/webp,image/gif,.pdf,.txt,.md,.csv,.json";
@@ -154,16 +155,6 @@ const SAMPLE_PROMPTS = [
   "research.sampleAkbnk",
   "research.sampleHoldings",
 ] as const;
-
-function toneForStatus(status: string): string {
-  if (status === "completed" || status === "running") {
-    return "accent";
-  }
-  if (status === "queued" || status === "cancelled" || status === "interrupted") {
-    return "warning";
-  }
-  return "danger";
-}
 
 function ModePicker(props: {
   mode: string;
@@ -501,6 +492,24 @@ export function SessionView(props: ComposerIdeas & {
         </Show>
       </div>
 
+      <Show when={pendingQuestion()}>
+        <div class="qua-alert qua-alert-warning qua-top-banner" role="alert">
+          <span class="qua-banner-text">
+            <AlertIcon />
+            <span>{t("session.clarificationBanner")}</span>
+          </span>
+          <button
+            type="button"
+            class="qua-action"
+            onClick={() =>
+              document.getElementById("qua-clarification-anchor")?.scrollIntoView({ behavior: "smooth" })
+            }
+          >
+            {t("session.jumpToQuestion")}
+          </button>
+        </div>
+      </Show>
+
       <div class="qua-turns" role="region" aria-label={t("session.history")} tabindex="0" ref={chatHistory}>
         <Show when={props.runs.length === 0}>
           <p class="qua-muted">{t("session.noTurns")}</p>
@@ -530,9 +539,7 @@ export function SessionView(props: ComposerIdeas & {
                   <span class="qua-turn-label">
                     {t("session.turn", { seq: formatNumber(run.session_seq), mode: modeLabel(run.mode) })}
                   </span>
-                  <span class="qua-status" data-tone={toneForStatus(run.status)}>
-                    {statusLabel(run.status)}
-                  </span>
+                  <StatusChip status={run.status} />
                 </div>
 
                 <p class="qua-question">{run.question}</p>
@@ -563,32 +570,23 @@ export function SessionView(props: ComposerIdeas & {
 
                 <Show when={isActive()}>
                   <div class="qua-card">
-                    <p class="qua-muted" role="status">
-                      {t("activity.phase", { phase: phaseLabel(livePhase()) })}
-                    </p>
+                    <PlanStepper
+                      items={planItems()}
+                      phase={livePhase()}
+                      startedAt={run.started_at || run.created_at}
+                    />
                     <Show when={run.pending_clarification} keyed>
                       {(request) => (
-                        <ClarificationForm
-                          request={request}
-                          onAnswer={(answers) => props.onAnswer(run.id, request.request_id, answers)}
-                        />
+                        <div id="qua-clarification-anchor">
+                          <ClarificationForm
+                            request={request}
+                            onAnswer={(answers) => props.onAnswer(run.id, request.request_id, answers)}
+                          />
+                        </div>
                       )}
                     </Show>
                     <Show when={run.waiting_for_answer && !run.pending_clarification}>
                       <p class="qua-muted" role="status">{t("session.waitingForSubmitter")}</p>
-                    </Show>
-                    <Show when={planItems().length > 0}>
-                      <ol class="qua-steps">
-                        <For each={planItems()}>
-                          {(item) => (
-                            <li
-                              aria-current={item.status === "in_progress" ? "step" : undefined}
-                            >
-                              {item.step} ({planStatusLabel(item.status)})
-                            </li>
-                          )}
-                        </For>
-                      </ol>
                     </Show>
                     <Show when={canCancel()}>
                       <div>
@@ -613,7 +611,7 @@ export function SessionView(props: ComposerIdeas & {
                 <Show when={run.status === "completed"}>
                   <Show
                     when={report()}
-                    fallback={<p class="qua-muted">{t("session.loadingReport")}</p>}
+                    fallback={<LoadingSkeleton lines={4} label={t("session.loadingReport")} />}
                   >
                     {(rep) => (
                       <>

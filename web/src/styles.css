@@ -350,7 +350,9 @@ textarea {
 }
 
 .qua-status {
-  display: inline-block;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   padding: 3px 9px;
   border-radius: 5px;
   background: var(--qua-accent-soft);
@@ -358,6 +360,150 @@ textarea {
   font-size: 11px;
   font-weight: 675;
   text-transform: capitalize;
+  white-space: nowrap;
+}
+
+.qua-status[data-tone="running"] {
+  background: var(--qua-surface);
+  color: var(--qua-accent);
+  border: 1px solid var(--qua-accent);
+}
+
+.qua-status[data-tone="neutral"] {
+  background: var(--qua-nav);
+  color: var(--qua-muted);
+}
+
+.qua-top-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.qua-banner-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.qua-progress-box {
+  display: grid;
+  gap: 10px;
+}
+
+.qua-progress-phase {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 500;
+  color: var(--qua-accent);
+}
+
+.qua-elapsed {
+  font-size: 12px;
+  color: var(--qua-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.qua-progress-track {
+  position: relative;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--qua-nav);
+  overflow: hidden;
+}
+
+.qua-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--qua-accent);
+  transition: width 0.25s ease;
+}
+
+.qua-progress-indeterminate {
+  width: 35%;
+  animation: qua-slide 1.3s ease-in-out infinite;
+}
+
+@keyframes qua-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+.qua-stepper {
+  list-style: none;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+
+.qua-step {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--qua-muted);
+}
+
+.qua-step-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.qua-step-done {
+  color: var(--qua-text);
+}
+
+.qua-step-done .qua-step-icon {
+  color: var(--qua-accent);
+}
+
+.qua-step-active {
+  color: var(--qua-text);
+  font-weight: 500;
+}
+
+.qua-step-active .qua-step-icon {
+  color: var(--qua-accent);
+}
+
+.qua-step-state {
+  font-size: 11px;
+  color: var(--qua-muted);
+}
+
+.qua-skeleton-card {
+  display: grid;
+  gap: 10px;
+  padding: 16px;
+  border: 1px solid var(--qua-border);
+  border-radius: 10px;
+  background: var(--qua-surface);
+}
+
+.qua-skeleton-line {
+  height: 12px;
+  border-radius: 6px;
+  background: var(--qua-nav);
+  animation: qua-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes qua-pulse {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 1;
+  }
 }
 
 .qua-clarification {
