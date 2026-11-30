@@ -84,7 +84,7 @@ def _clean_text(raw: str | None) -> str:
     """The feed's HTML description as plain text."""
     if not raw:
         return ""
-    return " ".join(html.unescape(_TAG_RE.sub(" ", raw)).split())
+    return " ".join(_TAG_RE.sub(" ", html.unescape(raw)).split())
 
 
 def _published(raw: str | None) -> dt.datetime | None:
@@ -140,7 +140,7 @@ async def _fetch_feed() -> str:
             httpx.AsyncClient(timeout=15.0, follow_redirects=True, trust_env=False) as client,
             client.stream("GET", _FEED_URL, headers={"User-Agent": USER_AGENT}) as response,
         ):
-            if response.status_code >= 400:
+            if not (200 <= response.status_code < 300):
                 raise ToolError(
                     f"Foreks RSS returned HTTP {response.status_code}.",
                     code="foreks_feed_fetch_failed",
@@ -217,7 +217,8 @@ async def _handler(req: ForeksNewsRequest) -> Result:
         raise ToolError(
             f"No recent Foreks articles{matched}{scope}. The feed covers about the last "
             "12 hours and `symbol` matches the literal ticker only. Use data.market.news "
-            "for older or global coverage."
+            "for older or global coverage.",
+            code="foreks_news_no_match",
         )
     articles.number(items)
     return Result(

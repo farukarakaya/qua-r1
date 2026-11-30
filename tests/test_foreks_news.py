@@ -19,8 +19,8 @@ RSS = """<?xml version="1.0" encoding="UTF-8"?>
       <title>THYAO yeni filo siparisi acikladi</title>
       <link>https://news.test/a</link>
       <pubDate>Fri, 28 Nov 2026 09:30:00 GMT</pubDate>
-      <description><![CDATA[<img src="x.jpg"/><p>Turk Hava Yollari <strong>THYAO</strong>
-        yeni filo siparisi verdi.</p>]]></description>
+      <description><![CDATA[<img src="x.jpg"/><p>Turk Hava Yollari &amp; <strong>THYAO</strong>
+        &lt;em&gt;yeni filo&lt;/em&gt; siparisi verdi.</p>]]></description>
     </item>
     <item>
       <title>Duplicate link</title>
@@ -85,22 +85,20 @@ class _Stream:
 
 
 class _Client:
-    response = _Response()
-    error: Exception | None = None
-
-    def __init__(self, **_: object) -> None:
-        pass
+    def __init__(self, response: _Response | None = None, error: Exception | None = None) -> None:
+        self._response = response or _Response()
+        self._error = error
 
     async def __aenter__(self):
-        if self.error is not None:
-            raise self.error
+        if self._error is not None:
+            raise self._error
         return self
 
     async def __aexit__(self, *args) -> bool:
         return False
 
     def stream(self, *args, **kwargs) -> _Stream:
-        return _Stream(self.response)
+        return _Stream(self._response)
 
 
 class ForeksNewsTests(unittest.IsolatedAsyncioTestCase):
@@ -108,7 +106,7 @@ class ForeksNewsTests(unittest.IsolatedAsyncioTestCase):
         items = foreks_news._parse_feed(RSS)
         self.assertEqual(len(items), 5)
         thyao = next(item for item in items if item["url"].endswith("/a"))
-        self.assertEqual(thyao["summary"], "Turk Hava Yollari THYAO yeni filo siparisi verdi.")
+        self.assertEqual(thyao["summary"], "Turk Hava Yollari & THYAO yeni filo siparisi verdi.")
         sektorel = next(item for item in items if item["url"].endswith("/b"))
         self.assertEqual(sektorel["published"], "2026-11-28T09:45:00Z")
 
@@ -126,9 +124,10 @@ class ForeksNewsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.provenance.as_of, "2026-11-28")
 
     async def test_query_folds_turkish_text(self) -> None:
-        with patch.object(foreks_news, "_fetch_feed", AsyncMock(return_value=RSS)):
-            result = await foreks_news.SPEC.handler(foreks_news.ForeksNewsRequest(query="sirket"))
-        self.assertEqual([item.url for item in result.output.items], ["https://news.test/e"])
+        for query in ("sirket", "ŞİRKET", "artirdi", "ARTIRDI"):
+            with patch.object(foreks_news, "_fetch_feed", AsyncMock(return_value=RSS)):
+                result = await foreks_news.SPEC.handler(foreks_news.ForeksNewsRequest(query=query))
+            self.assertEqual([item.url for item in result.output.items], ["https://news.test/e"])
 
     async def test_symbol_matches_the_exact_ticker_only(self) -> None:
         for symbol in ("XIST:THYAO", "THYAO.IS"):
@@ -170,9 +169,10 @@ class ForeksNewsTests(unittest.IsolatedAsyncioTestCase):
     async def test_no_match_and_limit_validation(self) -> None:
         with (
             patch.object(foreks_news, "_fetch_feed", AsyncMock(return_value=RSS)),
-            self.assertRaisesRegex(ToolError, "12 hours"),
+            self.assertRaisesRegex(ToolError, "12 hours") as ctx,
         ):
             await foreks_news.SPEC.handler(foreks_news.ForeksNewsRequest(query="zzz"))
+        self.assertEqual(ctx.exception.code, "foreks_news_no_match")
         with self.assertRaises(ValidationError):
             foreks_news.ForeksNewsRequest(limit=foreks_news.NEWS_PAGE + 1)
 
@@ -188,23 +188,26 @@ class ForeksNewsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cited, [(bibliography, 4), (bibliography, 5)])
 
     async def test_fetch_errors_are_explicit(self) -> None:
-        with patch.object(foreks_news.httpx, "AsyncClient", lambda **kwargs: _Client()):
-            _Client.response = _Response(status=503)
-            with self.assertRaisesRegex(ToolError, "HTTP 503"):
+        cases = (
+            (_Client(response=_Response(status=503)), "HTTP 503"),
+            (
+                _Client(response=_Response(chunks=(b"x" * (foreks_news._MAX_BYTES + 1),))),
+                "size limit",
+            ),
+            (_Client(error=httpx.ConnectError("no route")), "unavailable"),
+        )
+        for client, pattern in cases:
+            with (
+                patch.object(foreks_news.httpx, "AsyncClient", Mock(return_value=client)),
+                self.assertRaisesRegex(ToolError, pattern) as ctx,
+            ):
                 await foreks_news._fetch_feed()
-
-            _Client.response = _Response(chunks=(b"x" * (foreks_news._MAX_BYTES + 1),))
-            with self.assertRaisesRegex(ToolError, "size limit"):
-                await foreks_news._fetch_feed()
-
-            _Client.error = httpx.ConnectError("no route")
-            with self.assertRaisesRegex(ToolError, "unavailable"):
-                await foreks_news._fetch_feed()
-        _Client.error = None
+            self.assertEqual(ctx.exception.code, "foreks_feed_fetch_failed")
 
     async def test_malformed_xml_is_explicit(self) -> None:
         with (
             patch.object(foreks_news, "_fetch_feed", AsyncMock(return_value="<rss>")),
-            self.assertRaisesRegex(ToolError, "malformed XML"),
+            self.assertRaisesRegex(ToolError, "malformed XML") as ctx,
         ):
             await foreks_news.SPEC.handler(foreks_news.ForeksNewsRequest())
+        self.assertEqual(ctx.exception.code, "foreks_feed_parse_failed")

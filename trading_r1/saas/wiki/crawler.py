@@ -679,11 +679,13 @@ async def crawl_news_feeds(
                 if fetcher is not None:
                     result = await fetcher(feed_url, prior_cursor)
                 else:
-                    # Older coverage predates article fetching and needs one unconditional read.
+                    # Summary-only or older coverage needs one unconditional read for bodies.
                     result = await fetch_rss_feed(
                         feed_url,
                         client=client,
-                        cursor=prior_cursor if prior_cursor.get("articles_read") else None,
+                        cursor=prior_cursor
+                        if (not fetch_bodies or prior_cursor.get("articles_read"))
+                        else None,
                     )
             except Exception as exc:
                 feeds_failed += 1
@@ -740,7 +742,7 @@ async def crawl_news_feeds(
             )
             cursor_state = {
                 **(batch.coverage.cursor_state or {}),
-                "articles_read": True,
+                "articles_read": fetch_bodies,
                 "pending_articles": pending,
                 "processed_rss": dict(list(processed_rss.items())[-_CURSOR_SEEN_LIMIT:]),
             }

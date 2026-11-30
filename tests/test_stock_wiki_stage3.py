@@ -536,6 +536,7 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(source["excerpt"], "THYAO announced a fleet order.")
         self.assertEqual(coverage["cursor_state"]["pending_articles"], [])
+        self.assertFalse(coverage["cursor_state"]["articles_read"])
 
     async def test_unchanged_200_feed_skips_browser_but_processes_new_articles(self) -> None:
         await self._reset_news_tables()
