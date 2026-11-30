@@ -170,10 +170,19 @@ export interface RunSourcesResponse {
   evidence: EvidenceSummary[];
 }
 
+export interface ReportSummary {
+  ticker?: string;
+  rating?: string;
+  confidence?: string;
+  price?: string;
+  as_of?: string;
+}
+
 export interface ReportPayload {
   workspace_id: string;
   run_id: string;
   body_markdown: string;
+  summary?: ReportSummary | null;
   model: string;
   mode: string;
   elapsed_s: number | null;

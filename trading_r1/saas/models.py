@@ -448,6 +448,7 @@ reports = sa.Table(
     sa.Column("body_markdown", sa.Text, nullable=False),
     sa.Column("citations", pg.JSONB, nullable=False),
     sa.Column("data_summary", pg.JSONB, nullable=False),
+    sa.Column("summary", pg.JSONB(none_as_null=True), nullable=True),
     sa.Column("model", sa.Text, nullable=False),
     sa.Column("mode", sa.Text, nullable=False),
     sa.Column("elapsed_s", sa.Float, nullable=True),

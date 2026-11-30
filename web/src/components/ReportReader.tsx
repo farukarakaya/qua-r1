@@ -3,9 +3,9 @@
 
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { pushToast } from "../lib/feedback.ts";
-import { formatNumber, t } from "../lib/i18n.ts";
+import { formatDateTime, formatNumber, t } from "../lib/i18n.ts";
 import { extractHeadings, parseMarkdown } from "../lib/markdown.ts";
-import type { ReportPayload, RunSource } from "../lib/types.ts";
+import type { ReportPayload, ReportSummary, RunSource } from "../lib/types.ts";
 import { AlertIcon, CopyIcon, ShareIcon } from "./Icons.tsx";
 import { MarkdownView } from "./MarkdownView.tsx";
 
@@ -13,6 +13,10 @@ function formatReportDetails(report: ReportPayload): string {
   const model = t("session.model", { model: report.model || t("session.hostedModel") });
   if (report.elapsed_s == null) return model;
   return `${model} | ${t("session.elapsed", { seconds: formatNumber(report.elapsed_s) })}`;
+}
+
+function hasVerdictSummary(summary: ReportSummary | null | undefined): summary is ReportSummary {
+  return !!summary && Boolean(summary.ticker || summary.rating || summary.confidence || summary.price || summary.as_of);
 }
 
 export function ReportReader(props: {
@@ -81,6 +85,53 @@ export function ReportReader(props: {
           </div>
           <p>{t("session.demoReport")}</p>
         </div>
+      </Show>
+
+      <Show when={hasVerdictSummary(props.report.summary) ? props.report.summary : null}>
+        {(summary) => (
+          <section class="qua-verdict-header" aria-label={t("report.verdict")}>
+            <Show when={summary().ticker}>
+              {(val) => (
+                <div class="qua-verdict-item">
+                  <span class="qua-verdict-label">{t("report.ticker")}</span>
+                  <strong class="qua-verdict-value">{val()}</strong>
+                </div>
+              )}
+            </Show>
+            <Show when={summary().rating}>
+              {(val) => (
+                <div class="qua-verdict-item">
+                  <span class="qua-verdict-label">{t("report.rating")}</span>
+                  <strong class="qua-verdict-value qua-verdict-rating">{val()}</strong>
+                </div>
+              )}
+            </Show>
+            <Show when={summary().confidence}>
+              {(val) => (
+                <div class="qua-verdict-item">
+                  <span class="qua-verdict-label">{t("report.confidence")}</span>
+                  <strong class="qua-verdict-value">{val()}</strong>
+                </div>
+              )}
+            </Show>
+            <Show when={summary().price}>
+              {(val) => (
+                <div class="qua-verdict-item">
+                  <span class="qua-verdict-label">{t("report.price")}</span>
+                  <strong class="qua-verdict-value">{val()}</strong>
+                </div>
+              )}
+            </Show>
+            <Show when={summary().as_of}>
+              {(val) => (
+                <div class="qua-verdict-item">
+                  <span class="qua-verdict-label">{t("report.asOf")}</span>
+                  <strong class="qua-verdict-value">{formatDateTime(val())}</strong>
+                </div>
+              )}
+            </Show>
+          </section>
+        )}
       </Show>
 
       <div class="qua-report-toolbar">

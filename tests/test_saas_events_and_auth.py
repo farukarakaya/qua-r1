@@ -780,3 +780,59 @@ class SaasEventsAndAuthTests(unittest.IsolatedAsyncioTestCase):
         )
         fallback = hydrate_history_messages(dehydrated, {})
         self.assertIn("[Attachment unavailable: chart.png]", fallback[0]["content"][1]["text"])
+
+    async def test_report_summary_normalization_and_stub_verdict_header(self) -> None:
+        from trading_r1.saas.engine import (
+            EngineRunRequest,
+            StubResearchEngine,
+            normalize_report_summary,
+        )
+
+        self.assertIsNone(normalize_report_summary(None))
+        self.assertIsNone(normalize_report_summary({}))
+        self.assertIsNone(normalize_report_summary({"ticker": "  ", "rating": True, "extra": "x"}))
+        self.assertEqual(
+            normalize_report_summary(
+                {
+                    "ticker": " XIST:THYAO ",
+                    "rating": "Constructive",
+                    "confidence": "High",
+                    "price": "312.50 TRY",
+                    "as_of": "2026-11-25",
+                    "ignored": "secret",
+                }
+            ),
+            {
+                "ticker": "XIST:THYAO",
+                "rating": "Constructive",
+                "confidence": "High",
+                "price": "312.50 TRY",
+                "as_of": "2026-11-25",
+            },
+        )
+
+        outcome = await StubResearchEngine(step_delay_s=0).execute(
+            EngineRunRequest(
+                workspace_id=str(uuid4()),
+                session_id=str(uuid4()),
+                run_id=str(uuid4()),
+                question="Review THYAO margins",
+                mode="auto",
+                history=[],
+                prior_evidence=[],
+                next_evidence_num=1,
+                prior_sources=[],
+                decision_checkpoint=None,
+                model_profile="stub",
+                reader_profile=None,
+                enable_istfin=False,
+                allowed_tools=(),
+                per_run_timeout_s=30,
+                per_run_tool_limit=5,
+                provider_credentials={},
+            ),
+            on_event=lambda _kind, _payload: None,
+        )
+        self.assertEqual(outcome.status, "completed")
+        self.assertIsNotNone(outcome.report_summary)
+        self.assertEqual(outcome.report_summary["ticker"], "XIST:THYAO")

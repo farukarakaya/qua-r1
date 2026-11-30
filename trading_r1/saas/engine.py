@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Protocol
@@ -87,6 +87,24 @@ class EngineRunRequest:
     idea_snapshot: dict[str, str] | None = None
 
 
+_REPORT_SUMMARY_FIELDS = ("ticker", "rating", "confidence", "price", "as_of")
+
+
+def normalize_report_summary(raw: Mapping[str, Any] | None) -> dict[str, str] | None:
+    """Keep only non-empty allowlisted verdict header fields; return None when empty."""
+    if not isinstance(raw, Mapping):
+        return None
+    out: dict[str, str] = {}
+    for key in _REPORT_SUMMARY_FIELDS:
+        val = raw.get(key)
+        if val is None or isinstance(val, bool):
+            continue
+        text = str(val).strip()
+        if text:
+            out[key] = text[:120]
+    return out or None
+
+
 @dataclass
 class EngineRunOutcome:
     """Normalized outcome of one research engine execution."""
@@ -95,6 +113,7 @@ class EngineRunOutcome:
     report_markdown: str = ""
     citations: list[dict[str, Any]] = field(default_factory=list)
     data_summary: list[dict[str, Any]] = field(default_factory=list)
+    report_summary: dict[str, str] | None = None
     continuation_messages: list[dict[str, Any]] = field(default_factory=list)
     evidence_records: list[dict[str, Any]] = field(default_factory=list)
     new_sources: list[dict[str, Any]] = field(default_factory=list)
@@ -311,6 +330,15 @@ class StubResearchEngine:
             report_markdown=markdown,
             citations=citations,
             data_summary=data_summary,
+            report_summary=normalize_report_summary(
+                {
+                    "ticker": "XIST:THYAO",
+                    "rating": "Constructive",
+                    "confidence": "Medium",
+                    "price": "312.50 TRY",
+                    "as_of": "2026-11-25",
+                }
+            ),
             continuation_messages=continuation,
             evidence_records=[rec.to_dict()],
             new_sources=[
@@ -529,6 +557,7 @@ class HostedResearchEngine:
             report_markdown=markdown,
             citations=citations,
             data_summary=data_summary,
+            report_summary=normalize_report_summary(traj.get("report_summary")),
             continuation_messages=new_messages,
             evidence_records=new_evidence,
             new_sources=new_sources,
