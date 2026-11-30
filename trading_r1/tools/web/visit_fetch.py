@@ -80,12 +80,12 @@ async def _parse(fn: Callable[..., str], *args: object) -> str:
     return await asyncio.wait_for(job, timeout=_PARSE_TIMEOUT_S)
 
 
-def _extract_pdf(content: bytes) -> str:
+def _extract_pdf(content: bytes, max_pages: int | None = None) -> str:
     import pdfplumber
 
     parts: list[str] = []
     with pdfplumber.open(io.BytesIO(content)) as pdf:
-        for page in pdf.pages:
+        for page in pdf.pages[:max_pages]:
             parts.append(page.extract_text() or "")
     return "\n".join(parts)
 
@@ -174,18 +174,26 @@ class _PublicTransport(httpx.AsyncBaseTransport):
         await self._transport.aclose()
 
 
-async def _fetch_once(url: str, timeout: float) -> FetchedPage:
+async def _fetch_once(
+    url: str,
+    timeout: float,
+    *,
+    extract: bool = True,
+    max_pages: int | None = None,
+    user_agent: str | None = None,
+) -> FetchedPage:
     """One GET -> extracted text; retryable failures carry a ``retryable:`` prefix."""
     import trafilatura
 
     pinned = _pin_public_fetches.get()
+    headers = {**_FETCH_HEADERS, "User-Agent": user_agent} if user_agent else _FETCH_HEADERS
     try:
         async with asyncio.timeout(timeout):
             async with (
                 httpx.AsyncClient(
                     follow_redirects=True,
                     timeout=timeout,
-                    headers=_FETCH_HEADERS,
+                    headers=headers,
                     event_hooks=None if pinned else {"request": [_public_only]},
                     transport=_PublicTransport() if pinned else None,
                     trust_env=not pinned,
@@ -196,6 +204,8 @@ async def _fetch_once(url: str, timeout: float) -> FetchedPage:
                     return FetchedPage(
                         url=url, text="", ok=False, error=f"retryable:HTTP {resp.status_code}"
                     )
+                if not extract and resp.status_code >= 400:
+                    return FetchedPage(url=url, text="", ok=False, error=f"HTTP {resp.status_code}")
                 body = bytearray()
                 async for chunk in resp.aiter_bytes():
                     body += chunk
@@ -203,8 +213,12 @@ async def _fetch_once(url: str, timeout: float) -> FetchedPage:
                         return FetchedPage(url=url, text="", ok=False, error="page too large")
                 ctype = resp.headers.get("content-type", "").lower()
                 encoding = resp.encoding or "utf-8"
+        if not extract:
+            return FetchedPage(
+                url=url, text=bytes(body).decode(encoding, errors="replace"), ok=True
+            )
         if "pdf" in ctype or url.lower().endswith(".pdf"):
-            text = await _parse(_extract_pdf, bytes(body))
+            text = await _parse(_extract_pdf, bytes(body), max_pages)
         else:
             text = await _parse(trafilatura.extract, body.decode(encoding, errors="replace"))
         text = (text or "").strip()
@@ -226,17 +240,43 @@ def _settled(page: FetchedPage) -> FetchedPage:
     return page
 
 
-async def quick_fetch(url: str, *, timeout: float | None = None) -> FetchedPage:
+async def quick_fetch(
+    url: str,
+    *,
+    timeout: float | None = None,
+    max_pages: int | None = None,
+    user_agent: str | None = None,
+) -> FetchedPage:
     """Single-attempt fetch for quick search-result readability validation."""
-    return _settled(await _fetch_once(url, timeout or runtime_config().fetch.quick_timeout_s))
+    return _settled(
+        await _fetch_once(
+            url,
+            timeout or runtime_config().fetch.quick_timeout_s,
+            max_pages=max_pages,
+            user_agent=user_agent,
+        )
+    )
 
 
-async def http_fetch(url: str, *, timeout: float | None = None) -> FetchedPage:
+async def fetch_text(
+    url: str, *, timeout: float | None = None, user_agent: str | None = None
+) -> FetchedPage:
+    """Single-attempt GET returning the decoded body without HTML or PDF extraction."""
+    return _settled(
+        await _fetch_once(
+            url, timeout or runtime_config().fetch.timeout_s, extract=False, user_agent=user_agent
+        )
+    )
+
+
+async def http_fetch(
+    url: str, *, timeout: float | None = None, max_pages: int | None = None
+) -> FetchedPage:
     """Default fetcher: HTTP GET -> extracted text, retrying transient failures."""
     page = FetchedPage(url=url, text="", ok=False, error="no attempt")
     fetch = runtime_config().fetch
     for attempt in range(fetch.attempts):
-        page = await _fetch_once(url, timeout or fetch.timeout_s)
+        page = await _fetch_once(url, timeout or fetch.timeout_s, max_pages=max_pages)
         if page.ok or not (page.error or "").startswith("retryable:"):
             break
         if attempt < fetch.attempts - 1:

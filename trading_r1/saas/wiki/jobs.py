@@ -29,6 +29,7 @@ from trading_r1.saas.wiki.crawler import (
     crawl_news_feeds,
     run_periodic_bist_fetch,
 )
+from trading_r1.saas.wiki.reports import crawl_broker_reports
 from trading_r1.saas.wiki.service import (
     BACKGROUND_REFRESH_TIMEOUT_S,
     SOURCE_PROVIDERS,
@@ -156,6 +157,8 @@ async def _run_news_crawl(config: HostedConfig, client: DBOSClient | None) -> Ne
             config.wiki_news_feeds,
             enqueue_brief=enqueue,
         )
+        if config.wiki_foreks_reports_enabled:
+            await crawl_broker_reports(db, enqueue_brief=enqueue)
         if config.wiki_news_tier2_enabled:
             cluster = await EventClusterer(
                 db,
