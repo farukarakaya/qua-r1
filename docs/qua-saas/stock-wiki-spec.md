@@ -446,9 +446,9 @@ Extend [HostedConfig](../../trading_r1/saas/config.py#L90) and [worker.py](../..
 ### Stage 3 news crawler & periodic fetchers
 
 - **Periodic data fetcher:** Polls `XU100` KAP `FR` list, daily prices, and daily ratios after BIST close via `IngestionService` (60s refresh timeout per issuer, atomic `cursor_state`). When sector metadata is missing, reporting-group lookup probes `XI_29` and `UFRS` and accepts the group only if a single group returns statement rows (empty or ambiguous responses fail explicitly).
-- **RSS news ingestion:** Fetch configured feeds with conditional HTTP GET and public-IP guards. Retain the headline, feed excerpt, metadata, and content hash (`metadata_excerpt`). Article URLs are stored for citations.
+- **RSS news ingestion:** Fetch configured feeds with conditional HTTP GET and public-IP guards. Retain the headline, a 500-character excerpt, metadata, and content hash (`metadata_excerpt`). Foreks article bodies are read once per item over HTTP to extract that excerpt and match entities; the body itself is never stored. Article URLs are stored for citations.
 - **News crawler two-tier linking:**
-  1. **Tier 1 (deterministic):** Match explicit KAP disclosure IDs (`kap.org.tr/tr/Bildirim/<id>`), canonical URLs, content hashes, and company or ticker mentions in headlines and excerpts. Articles citing an existing KAP disclosure attach to that `wiki.events` row (`is_primary = false`) without overwriting filing figures.
+  1. **Tier 1 (deterministic):** Match explicit KAP disclosure IDs (`kap.org.tr/tr/Bildirim/<id>`), canonical URLs, content hashes, and company or ticker mentions in the headline, the stored excerpt and the Foreks body used to build it. Articles citing an existing KAP disclosure attach to that `wiki.events` row (`is_primary = false`) without overwriting filing figures.
   2. **Tier 2 (optional LLM clustering):** Runs on every crawl pass using a composite `(commit_seq, event_id)` cursor (`cluster_reviewed_seq`) and `wiki.event_redirects` (`0004_wiki_event_redirects`) with one bounded output-token retry on truncation. Low-confidence matches (`confidence < 0.80`) stay separate, and news claims never overwrite filing-backed `wiki.observations`.
 
 ## 8. Stage 1-3 deliverables and offline test plan

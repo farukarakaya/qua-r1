@@ -9,11 +9,12 @@ import asyncio
 import hashlib
 import html
 import json
+import logging
 import re
 import uuid
 import xml.etree.ElementTree as ET
 from collections.abc import Awaitable, Callable, Collection, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
@@ -46,7 +47,13 @@ from trading_r1.saas.wiki.service import (
     SourceRefresher,
 )
 from trading_r1.tools.data import bist
-from trading_r1.tools.web.visit_fetch import BlockedAddressError, _PublicTransport
+from trading_r1.tools.web.visit_fetch import (
+    BlockedAddressError,
+    FetchedPage,
+    _PublicTransport,
+    pin_public_fetches,
+    quick_fetch,
+)
 
 _TRACKING_PARAMS = frozenset({"fbclid", "gclid", "mc_cid", "mc_eid", "ref", "src"})
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
@@ -55,6 +62,12 @@ _KAP_REF_RE = re.compile(r"\bKAP(?:\s+Bildirim(?:i)?|\s+ID)?\s*[:#]?\s*(\d{5,})\
 _TICKER_RE = re.compile(r"(?<![A-Z0-9])([A-Z]{4,5})(?![A-Z0-9])")
 _EXCERPT_LIMIT = 500
 _MAX_FEED_BYTES = 5 * 1024 * 1024
+_DIGEST_VERSION = 2
+_FOREKS_ARTICLE_PATH = "/haber/detay/"
+_BODY_CONCURRENCY = 4
+_BODY_ATTEMPTS = 3
+_PENDING_BODIES_LIMIT = 50
+_LOG = logging.getLogger(__name__)
 # The provider key for RSS news feeds. It predates other feeds and stays for coverage rows.
 _RSS_PROVIDER = "investing_rss"
 
@@ -65,6 +78,7 @@ def _fold_tr(text: str) -> str:
 
 _USER_AGENT = "QuaResearchWiki/1.0"
 _PERIODIC_FAMILIES = ("daily_prices", "financial_statements", "kap_disclosures", "daily_ratios")
+type BodyFetcher = Callable[[str], Awaitable[FetchedPage]]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -78,6 +92,7 @@ class NewsArticle:
     content_sha256: str
     published_at: datetime
     excerpt: str | None = None
+    body: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -96,6 +111,7 @@ class NewsCrawlSummary:
     articles_seen: int
     changed_commits: tuple[int, ...] = ()
     dirty_entities: tuple[str, ...] = ()
+    bodies_failed: int = 0
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -142,6 +158,17 @@ def _parse_datetime(raw: str | None, fallback: datetime) -> datetime:
             parsed = parsed.replace(tzinfo=UTC)
         return parsed.astimezone(UTC)
     return fallback
+
+
+def _article_digest(title: str, excerpt: str | None, canonical_url: str) -> str:
+    """Fingerprint what is stored, not the provider date string, so feeds agree on one revision."""
+    return hashlib.sha256(
+        json.dumps(
+            [title, excerpt or "", canonical_url],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode()
+    ).hexdigest()
 
 
 def _child_text(node: ET.Element, *names: str) -> str | None:
@@ -212,13 +239,7 @@ def parse_rss_feed(xml_text: str, *, feed_url: str, fetched_at: datetime) -> lis
         seen_urls.add(canon)
         description = _clean_text(raw_desc)
         excerpt = description[:_EXCERPT_LIMIT] or None
-        digest = hashlib.sha256(
-            json.dumps(
-                [title, description, canon, raw_pub or ""],
-                ensure_ascii=False,
-                separators=(",", ":"),
-            ).encode()
-        ).hexdigest()
+        digest = _article_digest(title, excerpt, canon)
         articles.append(
             NewsArticle(
                 feed_url=feed_url,
@@ -312,6 +333,93 @@ async def fetch_rss_feed(
     )
 
 
+def _is_foreks_article(url: str) -> bool:
+    parsed = urlparse(url)
+    return parsed.netloc.lower() in {"www.foreks.com", "foreks.com"} and parsed.path.startswith(
+        _FOREKS_ARTICLE_PATH
+    )
+
+
+async def _default_body_fetcher(url: str) -> FetchedPage:
+    with pin_public_fetches():
+        return await quick_fetch(url)
+
+
+async def _read_foreks_bodies(
+    result: FeedFetchResult,
+    *,
+    known_excerpts: Mapping[str, str | None],
+    pending: Mapping[str, int],
+    fetch: BodyFetcher,
+) -> tuple[FeedFetchResult, int, dict[str, int]]:
+    """Fetch bodies for new Foreks links, then keep only the first 500 characters as the excerpt."""
+    replacements: dict[str, NewsArticle] = {}
+    for article in result.articles:
+        excerpt = known_excerpts.get(article.external_id)
+        if _is_foreks_article(article.url) and excerpt and excerpt != article.excerpt:
+            digest = _article_digest(article.title, excerpt, article.url)
+            replacements[article.canonical_url] = replace(
+                article,
+                excerpt=excerpt,
+                revision_key=digest[:16],
+                content_sha256=digest,
+            )
+    candidates = [
+        article
+        for article in result.articles
+        if _is_foreks_article(article.url)
+        and (article.external_id not in known_excerpts or article.url in pending)
+    ]
+    if not candidates:
+        return _apply_bodies(result, replacements), 0, {}
+    semaphore = asyncio.Semaphore(_BODY_CONCURRENCY)
+
+    async def read(article: NewsArticle) -> FetchedPage:
+        async with semaphore:
+            return await fetch(article.url)
+
+    pages = await asyncio.gather(*(read(article) for article in candidates), return_exceptions=True)
+    failures: dict[str, tuple[datetime, int]] = {}
+    failed = 0
+    for article, page in zip(candidates, pages, strict=True):
+        if isinstance(page, FetchedPage) and page.ok and page.text.strip():
+            text = " ".join(page.text.split())
+            excerpt = text[:_EXCERPT_LIMIT]
+            digest = _article_digest(article.title, excerpt, article.canonical_url)
+            replacements[article.canonical_url] = replace(
+                article,
+                body=text,
+                excerpt=excerpt,
+                revision_key=digest[:16],
+                content_sha256=digest,
+            )
+            continue
+        failed += 1
+        attempts = int(pending.get(article.url, 0)) + 1
+        if attempts < _BODY_ATTEMPTS:
+            failures[article.url] = (article.published_at, attempts)
+    pending_out = {
+        url: attempts
+        for url, (_, attempts) in sorted(
+            failures.items(), key=lambda item: item[1][0], reverse=True
+        )[:_PENDING_BODIES_LIMIT]
+    }
+    return _apply_bodies(result, replacements), failed, pending_out
+
+
+def _apply_bodies(
+    result: FeedFetchResult, replacements: Mapping[str, NewsArticle]
+) -> FeedFetchResult:
+    if not replacements:
+        return result
+    return replace(
+        result,
+        articles=tuple(
+            replacements.get(article.canonical_url, article) for article in result.articles
+        ),
+    )
+
+
 def _extract_kap_id(text: str) -> str | None:
     if match := _KAP_URL_RE.search(text):
         return match.group(1)
@@ -376,6 +484,7 @@ def build_news_batch(
     entity_rows: list[Mapping[str, Any]],
     alias_rows: list[Mapping[str, Any]],
     prior_cursor: Mapping[str, Any] | None,
+    bodies_pending: Mapping[str, int] | None = None,
     checked_at: datetime,
 ) -> tuple[IngestBatch, set[str]]:
     """Convert one fetched feed into a Tier 1 deterministic ``IngestBatch``."""
@@ -388,7 +497,7 @@ def build_news_batch(
     for article in result.articles:
         if latest_pub is None or article.published_at > latest_pub:
             latest_pub = article.published_at
-        text = f"{article.title} {article.excerpt or ''}"
+        text = f"{article.title} {article.body or article.excerpt or ''}"
         entity_keys = _match_entities(text, ticker_map, name_patterns)
         dirty_entities.update(entity_keys)
         kap_id = _extract_kap_id(f"{text} {article.canonical_url}")
@@ -460,11 +569,13 @@ def build_news_batch(
                 grouping_tier="deterministic",
             )
 
-    cursor_state: dict[str, Any] = {}
+    cursor_state: dict[str, Any] = {"digest_version": _DIGEST_VERSION}
     if result.etag:
         cursor_state["etag"] = result.etag
     if result.last_modified:
         cursor_state["last_modified"] = result.last_modified
+    if bodies_pending:
+        cursor_state["bodies_pending"] = dict(bodies_pending)
     prior_pub = (prior_cursor or {}).get("last_published_at")
     if prior_pub:
         previous_pub = datetime.fromisoformat(str(prior_pub))
@@ -495,21 +606,52 @@ async def crawl_news_feeds(
     feeds: Collection[str],
     *,
     fetcher: Callable[[str, Mapping[str, Any] | None], Awaitable[FeedFetchResult]] | None = None,
+    body_fetcher: BodyFetcher | None = None,
     enqueue_brief: EnqueueBrief | None = None,
     now: datetime | None = None,
 ) -> NewsCrawlSummary:
-    """Fetch and idempotently ingest headlines and excerpts from each RSS feed."""
+    """Fetch and idempotently ingest headlines, excerpts and Foreks bodies from each RSS feed."""
     ingestion = IngestionService()
     changed_commits: list[int] = []
     dirty_entities: set[str] = set()
     feeds_failed = 0
     articles_seen = 0
+    bodies_failed = 0
+    read_body = body_fetcher or _default_body_fetcher
 
     async with worker_db.connect() as conn, conn.begin():
         entity_rows = [dict(r) for r in (await conn.execute(sa.select(db.entities))).mappings()]
         alias_rows = [
             dict(r) for r in (await conn.execute(sa.select(db.entity_aliases))).mappings()
         ]
+        latest = (
+            sa.select(
+                db.source_revisions.c.external_id,
+                db.source_revisions.c.excerpt,
+                sa.func.row_number()
+                .over(
+                    partition_by=db.source_revisions.c.external_id,
+                    order_by=(
+                        db.source_revisions.c.observed_at.desc(),
+                        db.source_revisions.c.commit_seq.desc(),
+                    ),
+                )
+                .label("rank"),
+            )
+            .where(
+                db.source_revisions.c.provider == _RSS_PROVIDER,
+                db.source_revisions.c.source_kind == "news_article",
+            )
+            .subquery()
+        )
+        known_excerpts = {
+            row["external_id"]: row["excerpt"]
+            for row in (
+                await conn.execute(
+                    sa.select(latest.c.external_id, latest.c.excerpt).where(latest.c.rank == 1)
+                )
+            ).mappings()
+        }
         cov_rows = {
             row["subject_key"]: dict(row)
             for row in (
@@ -532,8 +674,10 @@ async def crawl_news_feeds(
             prior_cov = cov_rows.get(feed_url, {})
             prior_cursor = prior_cov.get("cursor_state") or {}
             try:
-                # Refresh old body-based revisions from the feed before resuming conditional GETs.
-                cursor = None if prior_cursor.get("articles_read") else prior_cursor
+                # Old revisions carry an older digest, so read the feed once without validators.
+                cursor = (
+                    prior_cursor if prior_cursor.get("digest_version") == _DIGEST_VERSION else None
+                )
                 if fetcher is not None:
                     result = await fetcher(feed_url, cursor)
                 else:
@@ -562,12 +706,20 @@ async def crawl_news_feeds(
                     )
                 continue
 
+            result, failed, pending = await _read_foreks_bodies(
+                result,
+                known_excerpts=known_excerpts,
+                pending=prior_cursor.get("bodies_pending") or {},
+                fetch=read_body,
+            )
+            bodies_failed += failed
             articles_seen += len(result.articles)
             batch, dirty = build_news_batch(
                 result,
                 entity_rows=entity_rows,
                 alias_rows=alias_rows,
                 prior_cursor=prior_cursor,
+                bodies_pending=pending,
                 checked_at=now or utc_now(),
             )
             async with worker_db.begin() as conn:
@@ -576,6 +728,8 @@ async def crawl_news_feeds(
                 changed_commits.append(ingest_result.commit_seq)
                 dirty_entities.update(dirty)
 
+    if bodies_failed:
+        _LOG.warning("wiki news body fetch failed for %d article(s)", bodies_failed)
     if dirty_entities and enqueue_brief is not None:
         await SourceRefresher(worker_db, enqueue_brief=enqueue_brief).enqueue_dirty(dirty_entities)
 
@@ -585,6 +739,7 @@ async def crawl_news_feeds(
         articles_seen=articles_seen,
         changed_commits=tuple(changed_commits),
         dirty_entities=tuple(sorted(dirty_entities)),
+        bodies_failed=bodies_failed,
     )
 
 
