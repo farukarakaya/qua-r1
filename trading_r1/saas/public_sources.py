@@ -15,7 +15,9 @@ _DATA_TABLE = re.compile(
 )
 
 
-def reader_markdown(markdown: str, *, inline: bool) -> str:
+def reader_markdown(markdown: str, *, inline: bool, disclaimer: bool = True) -> str:
+    """The stored body as a reader sees it: without the data table, and without the trailing
+    disclaimer when the reader renders its own localized one."""
     suffix = "\n\n" + DISCLAIMER
     text = markdown.rstrip()
     if not text.endswith(suffix):
@@ -24,7 +26,7 @@ def reader_markdown(markdown: str, *, inline: bool) -> str:
     body = _DATA_TABLE.sub("", body.removesuffix("\n\n## Data\n\n" + DATA_EARLIER))
     if inline:
         body, _ = split_references(body)
-    return body.rstrip() + suffix + "\n"
+    return body.rstrip() + (suffix if disclaimer else "") + "\n"
 
 
 # Older evidence identifies the transport alongside the publisher.

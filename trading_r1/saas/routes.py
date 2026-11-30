@@ -2065,7 +2065,9 @@ async def get_report(
         )
     if row is None:
         raise HTTPException(status_code=404, detail="Report not found.")
-    body = reader_markdown(row["body_markdown"], inline=inline and format == "json")
+    body = reader_markdown(
+        row["body_markdown"], inline=inline and format == "json", disclaimer=format != "json"
+    )
     if format == "markdown":
         return Response(
             content=body,

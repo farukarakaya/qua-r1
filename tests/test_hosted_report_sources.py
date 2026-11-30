@@ -23,6 +23,9 @@ class HostedReportSourcesTest(TestCase):
         self.assertEqual(
             reader_markdown(snapshot.markdown(), inline=True), f"{answer}\n\n{DISCLAIMER}\n"
         )
+        reader = reader_markdown(snapshot.markdown(), inline=True, disclaimer=False)
+        self.assertEqual(reader, f"{answer}\n")
+        self.assertNotIn(DISCLAIMER, reader)
         download = reader_markdown(snapshot.markdown(), inline=False)
         self.assertIn("## References", download)
         self.assertNotIn("calc()", download)
