@@ -162,6 +162,7 @@ async def _run_news_crawl(config: HostedConfig, client: DBOSClient | None) -> Ne
                 provider_credentials=config.provider_credentials,
             ).summarize,
             enqueue_brief=enqueue,
+            fetch_bodies=config.wiki_news_fetch_bodies,
         )
         if config.wiki_news_tier2_enabled:
             cluster = await EventClusterer(

@@ -228,6 +228,7 @@ saas:
   - data.market.prices
   - data.market.quotes
   - data.market.news
+  - data.market.foreks_news
   - data.market.aligned_prices
   - data.market.bist
   - data.market.bist_screen
@@ -316,12 +317,10 @@ saas:
 
   # Background wiki ingestion. Cron schedules use Europe/Istanbul time.
   wiki_crawl_enabled: false
+  # Foreks summaries only. Code default: fetch_bodies true with the Investing feeds.
   wiki_news_feeds:
-  - https://tr.investing.com/rss/news_1067.rss
-  - https://tr.investing.com/rss/news_14.rss
-  - https://tr.investing.com/rss/news_289.rss
-  - https://tr.investing.com/rss/news_12.rss
-  - https://tr.investing.com/rss/news_11.rss
+  - https://www.foreks.com/rss
+  wiki_news_fetch_bodies: false
   wiki_news_tier2_enabled: true
   wiki_news_poll_cron: '*/15 * * * *'
   wiki_periodic_fetch_cron: 30 18 * * 1-5

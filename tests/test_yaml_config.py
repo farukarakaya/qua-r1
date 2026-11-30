@@ -47,6 +47,7 @@ saas:
   model_profile: analyst
   wiki_article_model_profile: reader
   wiki_news_feeds: [https://news.example/feed.rss]
+  wiki_news_fetch_bodies: false
   allowed_tools: [web.search, data.market.wiki_brief]
   wiki_crawl_enabled: true
   enable_istfin: true
@@ -67,6 +68,7 @@ class YamlConfigurationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(cfg.allowed_tools, ("web.search", "data.market.wiki_brief"))
         self.assertEqual(cfg.wiki_news_feeds, ("https://news.example/feed.rss",))
+        self.assertFalse(cfg.wiki_news_fetch_bodies)
         self.assertTrue(cfg.enable_istfin)
         self.assertTrue(cfg.wiki_crawl_enabled)
         self.assertEqual(cfg.wiki_platform_daily_token_budget, 250000)

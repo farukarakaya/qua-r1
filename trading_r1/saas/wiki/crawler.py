@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import html
 import json
@@ -58,6 +59,8 @@ _EXCERPT_LIMIT = 500
 _CURSOR_SEEN_LIMIT = 200
 _MAX_ARTICLE_ATTEMPTS = 3
 _MAX_FEED_BYTES = 5 * 1024 * 1024
+# The provider key for RSS news feeds. It predates other feeds and stays for coverage rows.
+_RSS_PROVIDER = "investing_rss"
 
 
 def _fold_tr(text: str) -> str:
@@ -335,7 +338,7 @@ async def _analyze_article(
     async with worker_db.connect() as conn:
         summary = await conn.scalar(
             sa.select(sources.c.excerpt).where(
-                sources.c.provider == "investing_rss",
+                sources.c.provider == _RSS_PROVIDER,
                 sources.c.source_kind == "news_article",
                 sources.c.external_id == article.external_id,
                 sources.c.revision_key == digest[:16],
@@ -521,7 +524,7 @@ def build_news_batch(
         primary_key = f"kap:{kap_id}" if kap_id else None
 
         revision = SourceRevisionInput(
-            provider="investing_rss",
+            provider=_RSS_PROVIDER,
             source_kind="news_article",
             external_id=article.external_id,
             revision_key=article.revision_key,
@@ -611,7 +614,7 @@ def build_news_batch(
         actor_kind="crawler",
         summary=f"Crawl RSS feed {result.feed_url}",
         coverage=CoverageWindow(
-            provider="investing_rss",
+            provider=_RSS_PROVIDER,
             data_family="news_feed",
             subject_key=result.feed_url,
             covered_through=covered_through,
@@ -632,6 +635,7 @@ async def crawl_news_feeds(
     article_fetcher: Callable[[str], Awaitable[str]] | None = None,
     fetcher: Callable[[str, Mapping[str, Any] | None], Awaitable[FeedFetchResult]] | None = None,
     enqueue_brief: EnqueueBrief | None = None,
+    fetch_bodies: bool = True,
     now: datetime | None = None,
 ) -> NewsCrawlSummary:
     """Fetch and idempotently ingest each configured RSS feed."""
@@ -652,7 +656,7 @@ async def crawl_news_feeds(
             for row in (
                 await conn.execute(
                     sa.select(db.source_coverage).where(
-                        db.source_coverage.c.provider == "investing_rss",
+                        db.source_coverage.c.provider == _RSS_PROVIDER,
                         db.source_coverage.c.data_family == "news_feed",
                     )
                 )
@@ -666,7 +670,7 @@ async def crawl_news_feeds(
             follow_redirects=True,
             trust_env=False,
         ) as client,
-        ArticleBrowser() as browser,
+        ArticleBrowser() if fetch_bodies else contextlib.nullcontext() as browser,
     ):
         for feed_url in feeds:
             prior_cov = cov_rows.get(feed_url, {})
@@ -694,7 +698,7 @@ async def crawl_news_feeds(
                 async with worker_db.begin() as conn:
                     await ingestion.record_coverage_failure(
                         conn,
-                        provider="investing_rss",
+                        provider=_RSS_PROVIDER,
                         data_family="news_feed",
                         subject_key=feed_url,
                         error_code=error_code,
@@ -706,9 +710,16 @@ async def crawl_news_feeds(
                 continue
 
             articles_seen += len(result.articles)
-            result, pending, exhausted, article_error = await _read_articles(
-                worker_db, result, prior_cursor, article_fetcher or browser.fetch, summarize_article
-            )
+            if fetch_bodies:
+                result, pending, exhausted, article_error = await _read_articles(
+                    worker_db,
+                    result,
+                    prior_cursor,
+                    article_fetcher or browser.fetch,
+                    summarize_article,
+                )
+            else:
+                pending, exhausted, article_error = [], [], None
             # Save analyzed and retry-exhausted RSS versions atomically with coverage state.
             processed_rss = dict(prior_cursor.get("processed_rss") or {})
             for article in result.articles:
