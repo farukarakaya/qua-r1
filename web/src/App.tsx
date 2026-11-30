@@ -3,12 +3,15 @@
 
 import { For, Show, batch, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { AuthGate } from "./components/AuthGate.tsx";
+import { FeedbackLayer } from "./components/FeedbackLayer.tsx";
 import { InviteAcceptView } from "./components/InviteAcceptView.tsx";
 import { LanguageSwitcher } from "./components/LanguageSwitcher.tsx";
 import { LegalView } from "./components/LegalView.tsx";
 import { NewResearchView, SessionView } from "./components/SessionView.tsx";
 import { SettingsView } from "./components/SettingsView.tsx";
 import { SourcesRail } from "./components/SourcesRail.tsx";
+import { validateFilesForUpload } from "./lib/attachments.ts";
+import { pushToast, requestConfirm } from "./lib/feedback.ts";
 import {
   ApiError,
   answerRun,
@@ -99,6 +102,7 @@ export function App() {
   const [newAttachments, setNewAttachments] = createSignal<AttachmentRef[]>([]);
   const [followAttachments, setFollowAttachments] = createSignal<AttachmentRef[]>([]);
   const [uploadingTarget, setUploadingTarget] = createSignal<"new" | "follow" | null>(null);
+  const [uploadingFiles, setUploadingFiles] = createSignal<string[]>([]);
   const [deletingSessionId, setDeletingSessionId] = createSignal<string | null>(null);
   const [submitting, setSubmitting] = createSignal(false);
   const [actionBusyRunId, setActionBusyRunId] = createSignal<string | null>(null);
@@ -492,6 +496,12 @@ export function App() {
                 setTrail({ sources: srcData.sources, publications: srcData.publications ?? [] });
               }
               await loadMissingReports(workspaceId, detail.runs, () => ac.signal.aborted);
+              const finished = detail.runs.find((r) => r.id === runId);
+              if (finished?.status === "completed") {
+                pushToast(t("toast.runFinished"), "success");
+              } else if (finished?.status === "failed") {
+                pushToast(t("toast.runFailed"), "error");
+              }
             } catch (err) {
               if (!ac.signal.aborted) {
                 await handleUnauthorizedOrAccessLost(err);
@@ -622,37 +632,57 @@ export function App() {
       return;
     }
     const existing = target === "new" ? newAttachments() : followAttachments();
-    if (existing.length + files.length > 5) {
-      setComposerError("app.attachmentLimit");
+    const checked = validateFilesForUpload(files, existing.length);
+    if (checked.error) {
+      if (checked.error.code === "limit") {
+        setComposerError("app.attachmentLimit");
+      } else if (checked.error.code === "empty") {
+        setComposerError(new Error(t("app.attachmentEmpty", { filename: checked.error.filename })));
+      } else if (checked.error.code === "unsupported") {
+        setComposerError(
+          new Error(t("app.attachmentUnsupported", { filename: checked.error.filename })),
+        );
+      } else {
+        setComposerError(
+          new Error(
+            t("app.attachmentTooLarge", {
+              filename: checked.error.filename,
+              max: checked.error.maxLabel,
+            }),
+          ),
+        );
+      }
       return;
     }
     setUploadingTarget(target);
+    setUploadingFiles(checked.valid.map((f) => f.name));
     setComposerError(null);
-    const uploaded: AttachmentRef[] = [];
-    const appendUploaded = (items: AttachmentRef[]) => {
+    const appendUploaded = (item: AttachmentRef) => {
       if (
-        items.length > 0 &&
         currentWorkspaceId() === w.id &&
         (target === "new" || activeSession()?.id === s?.id)
       ) {
         if (target === "new") {
-          setNewAttachments((prev) => [...prev, ...items]);
+          setNewAttachments((prev) => [...prev, item]);
         } else {
-          setFollowAttachments((prev) => [...prev, ...items]);
+          setFollowAttachments((prev) => [...prev, item]);
         }
       }
     };
     try {
-      for (const file of files) {
+      for (const file of checked.valid) {
         const ref = await uploadAttachment(w.id, file, s?.id);
-        uploaded.push(ref);
+        appendUploaded(ref);
+        setUploadingFiles((prev) => {
+          const idx = prev.indexOf(file.name);
+          return idx >= 0 ? [...prev.slice(0, idx), ...prev.slice(idx + 1)] : prev;
+        });
       }
-      appendUploaded(uploaded);
     } catch (err) {
-      appendUploaded(uploaded);
       reportActionError(err, "app.attachFailed", true);
     } finally {
       setUploadingTarget(null);
+      setUploadingFiles([]);
     }
   }
 
@@ -682,7 +712,14 @@ export function App() {
     if (!w || deletingSessionId()) {
       return;
     }
-    if (!window.confirm(t("app.deleteSessionConfirm", { title }))) {
+    const confirmed = await requestConfirm({
+      title: t("feedback.confirmDeleteSession"),
+      message: t("app.deleteSessionConfirm", { title }),
+      confirmLabel: t("session.delete"),
+      cancelLabel: t("feedback.cancel"),
+      danger: true,
+    });
+    if (!confirmed) {
       return;
     }
     setDeletingSessionId(sessionId);
@@ -908,8 +945,10 @@ export function App() {
   }
 
   return (
-    <Show
-      when={route().kind !== "legal"}
+    <>
+      <FeedbackLayer />
+      <Show
+        when={route().kind !== "legal"}
       fallback={
         <LegalView
           page={(route() as { kind: "legal"; page: "privacy" | "terms" | "disclaimer" }).page}
@@ -1184,6 +1223,7 @@ export function App() {
                               ideaId={ideaId()}
                               onIdeaChange={setIdeaId}
                               attachments={newAttachments()}
+                              uploadingFiles={uploadingTarget() === "new" ? uploadingFiles() : []}
                               uploadingAttachments={uploadingTarget() === "new"}
                               onUploadAttachments={(files) => void onUploadFiles(files, "new")}
                               onRemoveAttachment={(aid) => void onRemoveAttachment(aid, "new")}
@@ -1219,6 +1259,7 @@ export function App() {
                                 ideaId={ideaId()}
                                 onIdeaChange={setIdeaId}
                                 attachments={followAttachments()}
+                                uploadingFiles={uploadingTarget() === "follow" ? uploadingFiles() : []}
                                 uploadingAttachments={uploadingTarget() === "follow"}
                                 onUploadAttachments={(files) =>
                                   void onUploadFiles(files, "follow")
@@ -1262,5 +1303,6 @@ export function App() {
         </Show>
       </Show>
     </Show>
+    </>
   );
 }

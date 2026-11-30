@@ -1,7 +1,7 @@
 // Copyright 2026 Tauric Research
 // SPDX-License-Identifier: Apache-2.0
 
-import { For, Show, createEffect, createMemo, on } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, on } from "solid-js";
 import { formatNumber, modeLabel, phaseLabel, planStatusLabel, roleLabel, statusLabel, t } from "../lib/i18n.ts";
 import type {
   AttachmentRef,
@@ -14,6 +14,7 @@ import type {
   Workspace,
 } from "../lib/types.ts";
 import { ClarificationForm } from "./ClarificationForm.tsx";
+import { CloseIcon, PaperclipIcon, SendIcon, SpinnerIcon } from "./Icons.tsx";
 import { IdeaPicker } from "./IdeaPicker.tsx";
 import { MarkdownView } from "./MarkdownView.tsx";
 
@@ -67,11 +68,12 @@ function AttachmentBadge(props: { att: AttachmentRef }) {
 
 function StagedAttachments(props: {
   attachments: AttachmentRef[];
+  uploadingFiles: string[];
   disabled?: boolean;
   onRemove: (attachmentId: string) => void;
 }) {
   return (
-    <Show when={props.attachments.length > 0}>
+    <Show when={props.attachments.length > 0 || props.uploadingFiles.length > 0}>
       <ul class="qua-attachments" aria-label={t("composer.stagedAttachments")}>
         <For each={props.attachments}>
           {(att) => (
@@ -86,8 +88,16 @@ function StagedAttachments(props: {
                 disabled={props.disabled}
                 onClick={() => props.onRemove(att.id)}
               >
-                x
+                <CloseIcon />
               </button>
+            </li>
+          )}
+        </For>
+        <For each={props.uploadingFiles}>
+          {(filename) => (
+            <li class="qua-attachment-chip qua-attachment-uploading" role="status">
+              <SpinnerIcon />
+              <span class="qua-attachment-name">{t("composer.uploadingFile", { filename })}</span>
             </li>
           )}
         </For>
@@ -130,7 +140,9 @@ function AttachFilesButton(props: {
         disabled={props.disabled || props.uploading}
         onClick={() => inputRef?.click()}
       >
-        <span class="qua-composer-icon" aria-hidden="true">{props.uploading ? "…" : "📎︎"}</span>
+        <span class="qua-btn-icon" aria-hidden="true">
+          {props.uploading ? <SpinnerIcon /> : <PaperclipIcon />}
+        </span>
         <span class="qua-composer-button-text">{label()}</span>
       </button>
     </>
@@ -195,6 +207,7 @@ function PromptComposer(props: ComposerIdeas & {
   mode: string;
   onModeChange: (v: string) => void;
   attachments: AttachmentRef[];
+  uploadingFiles: string[];
   uploadingAttachments: boolean;
   onUploadAttachments: (files: File[]) => void;
   onRemoveAttachment: (attachmentId: string) => void;
@@ -203,11 +216,57 @@ function PromptComposer(props: ComposerIdeas & {
   errorMsg: string | null;
   onSubmit: () => void;
 }) {
+  let textareaRef: HTMLTextAreaElement | undefined;
+  let dragDepth = 0;
+  const [dragging, setDragging] = createSignal(false);
   const submitLabel = () => props.submitting ? props.submittingLabel : props.submitLabel;
+
+  createEffect(() => {
+    void props.draft;
+    if (!textareaRef) return;
+    textareaRef.style.height = "auto";
+    if (textareaRef.scrollHeight > 0) {
+      textareaRef.style.height = `${Math.min(textareaRef.scrollHeight, 200)}px`;
+    }
+  });
+
+  function hasFiles(ev: DragEvent): boolean {
+    const types = ev.dataTransfer?.types;
+    return !!types && Array.from(types).includes("Files");
+  }
+
   return (
     <form
       class="qua-composer"
-      classList={{ "qua-composer-compact": props.compact }}
+      classList={{
+        "qua-composer-compact": props.compact,
+        "qua-composer-dragging": dragging(),
+      }}
+      onDragEnter={(e) => {
+        if (props.disabled || !hasFiles(e)) return;
+        e.preventDefault();
+        dragDepth += 1;
+        setDragging(true);
+      }}
+      onDragOver={(e) => {
+        if (props.disabled || !hasFiles(e)) return;
+        e.preventDefault();
+      }}
+      onDragLeave={(e) => {
+        if (!hasFiles(e)) return;
+        dragDepth = Math.max(0, dragDepth - 1);
+        if (dragDepth === 0) setDragging(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        dragDepth = 0;
+        setDragging(false);
+        if (props.disabled || props.submitting) return;
+        const dropped = e.dataTransfer?.files;
+        if (dropped && dropped.length > 0) {
+          props.onUploadAttachments(Array.from(dropped));
+        }
+      }}
       onSubmit={(e) => {
         e.preventDefault();
         props.onSubmit();
@@ -217,6 +276,9 @@ function PromptComposer(props: ComposerIdeas & {
         <label for={props.id}>{props.label}</label>
       </Show>
       <textarea
+        ref={(el) => {
+          textareaRef = el;
+        }}
         id={props.id}
         class="qua-textarea"
         aria-label={props.compact ? props.label : undefined}
@@ -224,6 +286,22 @@ function PromptComposer(props: ComposerIdeas & {
         placeholder={props.placeholder}
         value={props.draft}
         onInput={(e) => props.onDraftChange(e.currentTarget.value)}
+        onKeyDown={(e) => {
+          if (
+            e.key === "Enter" &&
+            !e.shiftKey &&
+            !e.ctrlKey &&
+            !e.metaKey &&
+            !e.altKey &&
+            !e.isComposing &&
+            !window.matchMedia?.("(pointer: coarse)").matches
+          ) {
+            e.preventDefault();
+            if (!props.disabled && !props.submitting && !props.uploadingAttachments) {
+              props.onSubmit();
+            }
+          }
+        }}
         onPaste={(e) => {
           const files = extractClipboardFiles(e);
           if (files.length > 0 && !props.disabled) {
@@ -233,8 +311,12 @@ function PromptComposer(props: ComposerIdeas & {
         }}
         disabled={props.disabled}
       />
+      <Show when={dragging()}>
+        <p class="qua-drop-hint">{t("composer.dropFiles")}</p>
+      </Show>
       <StagedAttachments
         attachments={props.attachments}
+        uploadingFiles={props.uploadingFiles}
         disabled={props.disabled || props.submitting || props.uploadingAttachments}
         onRemove={props.onRemoveAttachment}
       />
@@ -270,7 +352,9 @@ function PromptComposer(props: ComposerIdeas & {
           title={submitLabel()}
           disabled={props.disabled || props.submitting || props.uploadingAttachments}
         >
-          <span class="qua-composer-icon" aria-hidden="true">{props.submitting ? "…" : "↑"}</span>
+          <span class="qua-btn-icon" aria-hidden="true">
+            {props.submitting ? <SpinnerIcon /> : <SendIcon />}
+          </span>
           <span class="qua-composer-button-text">{submitLabel()}</span>
         </button>
       </div>
@@ -285,6 +369,7 @@ export function NewResearchView(props: ComposerIdeas & {
   mode: string;
   onModeChange: (v: string) => void;
   attachments: AttachmentRef[];
+  uploadingFiles: string[];
   uploadingAttachments: boolean;
   onUploadAttachments: (files: File[]) => void;
   onRemoveAttachment: (attachmentId: string) => void;
@@ -336,6 +421,7 @@ export function NewResearchView(props: ComposerIdeas & {
         ideaId={props.ideaId}
         onIdeaChange={props.onIdeaChange}
         attachments={props.attachments}
+        uploadingFiles={props.uploadingFiles}
         uploadingAttachments={props.uploadingAttachments}
         onUploadAttachments={props.onUploadAttachments}
         onRemoveAttachment={props.onRemoveAttachment}
@@ -361,6 +447,7 @@ export function SessionView(props: ComposerIdeas & {
   mode: string;
   onModeChange: (v: string) => void;
   attachments: AttachmentRef[];
+  uploadingFiles: string[];
   uploadingAttachments: boolean;
   onUploadAttachments: (files: File[]) => void;
   onRemoveAttachment: (attachmentId: string) => void;
@@ -618,6 +705,7 @@ export function SessionView(props: ComposerIdeas & {
         ideaId={props.ideaId}
         onIdeaChange={props.onIdeaChange}
         attachments={props.attachments}
+        uploadingFiles={props.uploadingFiles}
         uploadingAttachments={props.uploadingAttachments}
         onUploadAttachments={props.onUploadAttachments}
         onRemoveAttachment={props.onRemoveAttachment}

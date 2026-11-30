@@ -10,6 +10,7 @@ import {
   listMembers,
   revokeMember,
 } from "../lib/api.ts";
+import { pushToast, requestConfirm } from "../lib/feedback.ts";
 import {
   auditActionLabel,
   auditTargetLabel,
@@ -131,7 +132,14 @@ export function SettingsView(props: {
 
   async function onRevoke(member: MemberRecord) {
     const label = member.display_name || member.email || member.user_id;
-    if (!window.confirm(t("settings.revokeConfirm", { name: label }))) {
+    const confirmed = await requestConfirm({
+      title: t("feedback.confirmRevokeMember"),
+      message: t("settings.revokeConfirm", { name: label }),
+      confirmLabel: t("settings.revoke"),
+      cancelLabel: t("feedback.cancel"),
+      danger: true,
+    });
+    if (!confirmed) {
       return;
     }
     setRevokingId(member.user_id);
@@ -163,6 +171,7 @@ export function SettingsView(props: {
     try {
       await navigator.clipboard.writeText(link);
       setCopied(true);
+      pushToast(t("toast.copied"), "success");
     } catch {
       setCopied(false);
     }
