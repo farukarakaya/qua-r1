@@ -35,6 +35,7 @@ from trading_r1.saas.wiki.crawler import (
 from trading_r1.saas.wiki.freshness import is_coverage_fresh
 from trading_r1.saas.wiki.ingestion import EntityInput, IngestBatch, IngestionService
 from trading_r1.saas.worker import start_worker_async, stop_worker_async
+from trading_r1.tools.web.visit_fetch import FetchedPage
 
 RSS_FIXTURE = """<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0">
@@ -211,7 +212,7 @@ class WikiStage3UnitTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(err.exception.code, "wiki_feed_fetch_failed")
 
-    def test_rss_fingerprint_tracks_provider_dates_without_using_the_fetch_time(self) -> None:
+    def test_rss_fingerprint_ignores_provider_dates_and_the_fetch_time(self) -> None:
         now = datetime(2026, 11, 28, 10, 0, tzinfo=UTC)
         feed = DEFAULT_WIKI_NEWS_FEEDS[0]
         xml = """<rss><channel><item><title>Development</title>
@@ -221,7 +222,10 @@ class WikiStage3UnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first.content_sha256, later.content_sha256)
         dated = xml.replace("</item>", "<pubDate>Fri, 28 Nov 2026 09:30:00 GMT</pubDate></item>")
         updated = parse_rss_feed(dated, feed_url=feed, fetched_at=now)[0]
-        self.assertNotEqual(first.content_sha256, updated.content_sha256)
+        self.assertEqual(first.content_sha256, updated.content_sha256)
+        edited = xml.replace("Development", "Updated development")
+        changed = parse_rss_feed(edited, feed_url=feed, fetched_at=now)[0]
+        self.assertNotEqual(first.content_sha256, changed.content_sha256)
 
     async def test_fetch_rss_feed_uses_conditional_headers_and_handles_304_and_errors(self) -> None:
         seen_headers: list[dict[str, str]] = []
@@ -394,7 +398,243 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(event["summary"], excerpt)
         self.assertEqual(coverage["status"], "ok")
         self.assertIsNone(coverage["error_code"])
-        self.assertEqual(set(coverage["cursor_state"]), {"etag", "last_published_at"})
+        self.assertEqual(
+            set(coverage["cursor_state"]), {"digest_version", "etag", "last_published_at"}
+        )
+
+    def _foreks_feed(self, *links: str) -> str:
+        items = "".join(
+            "<item><title>Foreks gelismesi</title>"
+            f"<link>{link}</link>"
+            "<pubDate>Mon, 30 Nov 2026 21:47:44 GMT</pubDate>"
+            "<description>Ozet metni.</description></item>"
+            for link in links
+        )
+        return f"<rss><channel>{items}</channel></rss>"
+
+    async def test_foreks_body_links_entities_and_kap_ids(self) -> None:
+        await self._reset_news_tables()
+        thyao, _ = await self._seed_entities()
+        feed = "https://www.foreks.com/rss"
+        article = (
+            "https://www.foreks.com/haber/detay/"
+            "6b0def0095131d72027e65dd/PICNEWS/tr/test-haber-01-12-26/"
+        )
+        body = (
+            "Turk Hava Yollari THYAO yeni bir siparis duyurdu. "
+            "Ayrintilar https://www.kap.org.tr/tr/Bildirim/900123 adresinde. "
+            + "Uzun govde metni. "
+            * 40
+        )
+        fetched: list[str] = []
+
+        async def body_fetcher(url: str) -> FetchedPage:
+            fetched.append(url)
+            return FetchedPage(url=url, text=body, ok=True)
+
+        summary = await crawl_news_feeds(
+            self.worker,
+            (feed,),
+            fetcher=AsyncMock(
+                return_value=FeedFetchResult(
+                    feed_url=feed,
+                    articles=tuple(
+                        parse_rss_feed(
+                            self._foreks_feed(article), feed_url=feed, fetched_at=self.now
+                        )
+                    ),
+                )
+            ),
+            body_fetcher=body_fetcher,
+            now=self.now,
+        )
+
+        self.assertEqual(fetched, [canonicalize_url(article)])
+        self.assertEqual(summary.bodies_failed, 0)
+        async with self.worker.connect() as conn:
+            source = (await conn.execute(sa.select(models.source_revisions))).mappings().one()
+            event = (await conn.execute(sa.select(models.events))).mappings().one()
+            linked = set(
+                (
+                    await conn.execute(
+                        sa.select(models.entities.c.canonical_key)
+                        .join(
+                            models.event_entities,
+                            models.event_entities.c.entity_id == models.entities.c.id,
+                        )
+                        .where(models.event_entities.c.event_id == event["id"])
+                    )
+                ).scalars()
+            )
+        self.assertEqual(source["excerpt"], " ".join(body.split())[:500])
+        self.assertEqual(source["retention_mode"], "metadata_excerpt")
+        self.assertIsNone(source["raw_payload"])
+        self.assertIn(thyao, linked)
+        self.assertEqual(event["primary_filing_key"], "kap:900123")
+
+    async def test_foreks_bodies_are_fetched_once_and_keep_the_body_excerpt(self) -> None:
+        await self._reset_news_tables()
+        await self._seed_entities()
+        feed = "https://www.foreks.com/rss"
+        article = "https://www.foreks.com/haber/detay/abc/FRKS/tr/haber-01-12-26/"
+        calendar = "https://www.foreks.com/haberler/ekonomik-takvim/detay/abc/"
+        external = "https://tr.investing.com/news/other"
+        body = "Sirket ayrintisi. " * 40
+        fetched: list[str] = []
+
+        async def body_fetcher(url: str) -> FetchedPage:
+            fetched.append(url)
+            return FetchedPage(url=url, text=body, ok=True)
+
+        def feed_result() -> FeedFetchResult:
+            return FeedFetchResult(
+                feed_url=feed,
+                articles=tuple(
+                    parse_rss_feed(
+                        self._foreks_feed(article, calendar, external),
+                        feed_url=feed,
+                        fetched_at=self.now,
+                    )
+                ),
+            )
+
+        first = await crawl_news_feeds(
+            self.worker,
+            (feed,),
+            fetcher=AsyncMock(return_value=feed_result()),
+            body_fetcher=body_fetcher,
+            now=self.now,
+        )
+        replay = await crawl_news_feeds(
+            self.worker,
+            (feed,),
+            fetcher=AsyncMock(return_value=feed_result()),
+            body_fetcher=body_fetcher,
+            now=self.now,
+        )
+
+        self.assertEqual(fetched, [canonicalize_url(article)])
+        self.assertEqual(len(first.changed_commits), 1)
+        self.assertEqual(replay.changed_commits, ())
+        async with self.worker.connect() as conn:
+            sources = (await conn.execute(sa.select(models.source_revisions))).mappings().all()
+        self.assertEqual(len(sources), 3)
+        stored = next(row for row in sources if row["url"] == canonicalize_url(article))
+        self.assertEqual(stored["excerpt"], " ".join(body.split())[:500])
+
+    async def test_failed_foreks_body_keeps_the_feed_excerpt_and_retries(self) -> None:
+        await self._reset_news_tables()
+        thyao, _ = await self._seed_entities()
+        feed = "https://www.foreks.com/rss"
+        article = "https://www.foreks.com/haber/detay/abc/FRKS/tr/haber-02-12-26/"
+        body = "Turk Hava Yollari THYAO govdesi. " * 40
+        pages = [
+            FetchedPage(url=canonicalize_url(article), text="", ok=False, error="timeout"),
+            FetchedPage(url=canonicalize_url(article), text=body, ok=True),
+        ]
+
+        async def body_fetcher(_url: str) -> FetchedPage:
+            return pages.pop(0)
+
+        def feed_result() -> FeedFetchResult:
+            return FeedFetchResult(
+                feed_url=feed,
+                articles=tuple(
+                    parse_rss_feed(self._foreks_feed(article), feed_url=feed, fetched_at=self.now)
+                ),
+                etag='"foreks-v1"',
+            )
+
+        failed_crawl = await crawl_news_feeds(
+            self.worker,
+            (feed,),
+            fetcher=AsyncMock(return_value=feed_result()),
+            body_fetcher=body_fetcher,
+            now=self.now,
+        )
+        self.assertEqual(failed_crawl.bodies_failed, 1)
+        async with self.worker.connect() as conn:
+            source = (await conn.execute(sa.select(models.source_revisions))).mappings().one()
+            coverage = (
+                (
+                    await conn.execute(
+                        sa.select(models.source_coverage).where(
+                            models.source_coverage.c.subject_key == feed
+                        )
+                    )
+                )
+                .mappings()
+                .one()
+            )
+        self.assertEqual(source["excerpt"], "Ozet metni.")
+        self.assertEqual(coverage["cursor_state"]["bodies_pending"], {canonicalize_url(article): 1})
+
+        # A 304 response must not drop pending body retries, and pending retries skip validators.
+        not_modified_fetcher = AsyncMock(
+            return_value=FeedFetchResult(feed_url=feed, not_modified=True, etag='"foreks-v1"')
+        )
+        await crawl_news_feeds(
+            self.worker,
+            (feed,),
+            fetcher=not_modified_fetcher,
+            body_fetcher=body_fetcher,
+            now=self.now,
+        )
+        not_modified_fetcher.assert_awaited_once_with(feed, None)
+        async with self.worker.connect() as conn:
+            coverage = (
+                (
+                    await conn.execute(
+                        sa.select(models.source_coverage).where(
+                            models.source_coverage.c.subject_key == feed
+                        )
+                    )
+                )
+                .mappings()
+                .one()
+            )
+        self.assertEqual(coverage["cursor_state"]["bodies_pending"], {canonicalize_url(article): 1})
+
+        retry_fetcher = AsyncMock(return_value=feed_result())
+        retried = await crawl_news_feeds(
+            self.worker,
+            (feed,),
+            fetcher=retry_fetcher,
+            body_fetcher=body_fetcher,
+            now=self.now,
+        )
+        retry_fetcher.assert_awaited_once_with(feed, None)
+        self.assertEqual(retried.bodies_failed, 0)
+        async with self.worker.connect() as conn:
+            sources = (await conn.execute(sa.select(models.source_revisions))).mappings().all()
+            coverage = (
+                (
+                    await conn.execute(
+                        sa.select(models.source_coverage).where(
+                            models.source_coverage.c.subject_key == feed
+                        )
+                    )
+                )
+                .mappings()
+                .one()
+            )
+            linked = set(
+                (
+                    await conn.execute(
+                        sa.select(models.entities.c.canonical_key).join(
+                            models.event_entities,
+                            models.event_entities.c.entity_id == models.entities.c.id,
+                        )
+                    )
+                ).scalars()
+            )
+        self.assertEqual(len(sources), 2)
+        self.assertEqual(
+            max(sources, key=lambda row: row["commit_seq"])["excerpt"],
+            " ".join(body.split())[:500],
+        )
+        self.assertNotIn("bodies_pending", coverage["cursor_state"])
+        self.assertIn(thyao, linked)
 
     async def test_news_crawler_replay_idempotency_and_partial_feed_failures(self) -> None:
         await self._reset_news_tables()
