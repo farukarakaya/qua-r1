@@ -590,6 +590,7 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Research brief", report_obj["body_markdown"])
                 self.assertEqual(len(report_obj["citations"]), 1)
                 self.assertEqual(len(report_obj["data_summary"]), 1)
+                self.assertEqual(report_obj["summary"]["ticker"], "XIST:THYAO")
 
                 rep_md = await client.get(
                     f"/api/v1/workspaces/{ws_a}/runs/{rid_a}/report?format=markdown"

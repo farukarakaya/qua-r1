@@ -874,6 +874,7 @@ async def _finalize_run(
                     body_markdown=outcome.report_markdown,
                     citations=citations,
                     data_summary=data_summary,
+                    summary=outcome.report_summary,
                     model=outcome.model
                     or str((run_row["profile_snapshot"] or {}).get("profile") or ""),
                     mode=str(run_row["mode"]),

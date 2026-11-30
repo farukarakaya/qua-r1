@@ -2077,6 +2077,7 @@ async def get_report(
             "workspace_id": str(row["workspace_id"]),
             "run_id": str(row["run_id"]),
             "body_markdown": body,
+            "summary": row.get("summary"),
             **(
                 {"citations": row["citations"], "data_summary": row["data_summary"]}
                 if not inline
