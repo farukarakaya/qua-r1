@@ -10,13 +10,14 @@ import type {
   PlanItemData,
   ReportPayload,
   RunRecord,
+  RunSource,
   SessionMeta,
   Workspace,
 } from "../lib/types.ts";
 import { ClarificationForm } from "./ClarificationForm.tsx";
 import { AlertIcon, CloseIcon, PaperclipIcon, SendIcon, SpinnerIcon } from "./Icons.tsx";
 import { IdeaPicker } from "./IdeaPicker.tsx";
-import { MarkdownView } from "./MarkdownView.tsx";
+import { ReportReader } from "./ReportReader.tsx";
 import { LoadingSkeleton, PlanStepper, StatusChip } from "./RunProgress.tsx";
 
 const ATTACHMENT_ACCEPT =
@@ -31,12 +32,6 @@ function formatBytes(bytes: number): string {
   }
   const megabytes = bytes / (1024 * 1024);
   return `${formatNumber(Math.round(megabytes * 10) / 10)} MB`;
-}
-
-function formatReportDetails(report: ReportPayload): string {
-  const model = t("session.model", { model: report.model || t("session.hostedModel") });
-  if (report.elapsed_s == null) return model;
-  return `${model} | ${t("session.elapsed", { seconds: formatNumber(report.elapsed_s) })}`;
 }
 
 function extractClipboardFiles(ev: ClipboardEvent): File[] {
@@ -432,6 +427,7 @@ export function SessionView(props: ComposerIdeas & {
   reports: Record<string, ReportPayload>;
   livePhaseByRun: Record<string, string>;
   livePlanByRun: Record<string, PlanItemData[]>;
+  sources: RunSource[];
   partialSourceCount: number;
   draft: string;
   onDraftChange: (v: string) => void;
@@ -453,6 +449,13 @@ export function SessionView(props: ComposerIdeas & {
   onSelectCitation: (index: number) => void;
 }) {
   let chatHistory: HTMLDivElement | undefined;
+  const sourcesByIndex = createMemo(() => {
+    const map: Record<number, RunSource> = {};
+    for (const src of props.sources) {
+      map[src.index] = src;
+    }
+    return map;
+  });
   const hasActiveRun = createMemo(() =>
     props.runs.some((r) => r.status === "queued" || r.status === "running"),
   );
@@ -614,29 +617,12 @@ export function SessionView(props: ComposerIdeas & {
                     fallback={<LoadingSkeleton lines={4} label={t("session.loadingReport")} />}
                   >
                     {(rep) => (
-                      <>
-                        <Show when={rep().model === "stub-bist-1"}>
-                          <p class="qua-alert qua-alert-warning">
-                            {t("session.demoReport")}
-                          </p>
-                        </Show>
-                        <div class="qua-turn-header">
-                          <span class="qua-muted">{formatReportDetails(rep())}</span>
-                          <button
-                            type="button"
-                            class="qua-action"
-                            onClick={() => props.onDownloadMarkdown(run.id)}
-                          >
-                            {t("session.download")}
-                          </button>
-                        </div>
-
-                        <MarkdownView
-                          markdown={rep().body_markdown}
-                          onSelectCitation={props.onSelectCitation}
-                        />
-
-                      </>
+                      <ReportReader
+                        report={rep()}
+                        sourcesByIndex={sourcesByIndex()}
+                        onDownloadMarkdown={() => props.onDownloadMarkdown(run.id)}
+                        onSelectCitation={props.onSelectCitation}
+                      />
                     )}
                   </Show>
                 </Show>

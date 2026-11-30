@@ -206,3 +206,47 @@ export function parseMarkdown(markdown: string): BlockNode[] {
 
   return blocks;
 }
+
+export interface OutlineHeading {
+  id: string;
+  level: 1 | 2 | 3;
+  text: string;
+}
+
+function flattenInlineText(nodes: readonly InlineNode[]): string {
+  return nodes
+    .map((node) => {
+      switch (node.kind) {
+        case "text":
+        case "code":
+        case "link":
+          return node.text;
+        case "strong":
+        case "em":
+          return flattenInlineText(node.children);
+        case "citation":
+          return "";
+      }
+    })
+    .join("")
+    .trim();
+}
+
+export function extractHeadings(blocks: readonly BlockNode[], idPrefix: string): OutlineHeading[] {
+  const headings: OutlineHeading[] = [];
+  let index = 0;
+  for (const block of blocks) {
+    if (block.kind === "heading" && block.level <= 3) {
+      const text = flattenInlineText(block.children);
+      if (text) {
+        headings.push({
+          id: `${idPrefix}-h-${index}`,
+          level: block.level as 1 | 2 | 3,
+          text,
+        });
+      }
+      index += 1;
+    }
+  }
+  return headings;
+}

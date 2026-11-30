@@ -1445,6 +1445,131 @@ textarea:focus-visible {
   }
 }
 
+.qua-report-reader {
+  display: grid;
+  gap: 12px;
+}
+
+.qua-demo-banner {
+  display: grid;
+  gap: 4px;
+  padding: 12px 14px;
+  border: 2px solid var(--qua-warning);
+  border-radius: 8px;
+  background: var(--qua-warning-soft);
+  color: var(--qua-warning);
+  font-size: 13px;
+}
+
+.qua-demo-banner-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.qua-report-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.qua-outline {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--qua-border);
+  border-radius: 8px;
+  background: var(--qua-surface);
+  overflow-x: auto;
+}
+
+.qua-outline-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--qua-muted);
+  white-space: nowrap;
+}
+
+.qua-outline-list {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.qua-outline-item {
+  padding: 3px 8px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--qua-muted);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.qua-outline-item:hover,
+.qua-outline-active {
+  border-color: var(--qua-accent);
+  background: var(--qua-accent-soft);
+  color: var(--qua-accent);
+}
+
+.qua-outline-nested {
+  font-size: 11px;
+}
+
+.qua-markdown :is(h1, h2, h3) {
+  scroll-margin-top: 56px;
+}
+
+.qua-cite-wrap {
+  position: relative;
+  display: inline-block;
+}
+
+.qua-cite-card {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: calc(100% + 6px);
+  z-index: 30;
+  display: grid;
+  gap: 3px;
+  width: min(260px, 70vw);
+  padding: 8px 10px;
+  border: 1px solid var(--qua-border);
+  border-radius: 8px;
+  background: var(--qua-surface);
+  color: var(--qua-text);
+  box-shadow: 0 6px 20px rgb(0 0 0 / 16%);
+  font-size: 12px;
+  line-height: 1.4;
+  text-align: left;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s ease;
+}
+
+.qua-cite-wrap:hover .qua-cite-card,
+.qua-cite-wrap:focus-within .qua-cite-card {
+  opacity: 1;
+}
+
+.qua-report-disclaimer {
+  padding-top: 10px;
+  border-top: 1px solid var(--qua-border);
+  font-size: 12px;
+  color: var(--qua-muted);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
