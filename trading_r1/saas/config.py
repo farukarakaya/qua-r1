@@ -195,6 +195,7 @@ class HostedConfig(BaseModel):
     wiki_crawl_enabled: bool = False
     wiki_news_feeds: tuple[str, ...] = DEFAULT_WIKI_NEWS_FEEDS
     wiki_news_tier2_enabled: bool = True
+    wiki_foreks_reports_enabled: bool = False
     wiki_news_poll_cron: str = "*/15 * * * *"
     wiki_periodic_fetch_cron: str = "30 18 * * 1-5"
     wiki_model_profile: str = "gpt"

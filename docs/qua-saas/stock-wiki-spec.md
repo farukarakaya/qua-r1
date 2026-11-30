@@ -450,6 +450,7 @@ Extend [HostedConfig](../../trading_r1/saas/config.py#L90) and [worker.py](../..
 - **News crawler two-tier linking:**
   1. **Tier 1 (deterministic):** Match explicit KAP disclosure IDs (`kap.org.tr/tr/Bildirim/<id>`), canonical URLs, content hashes, and company or ticker mentions in the headline, the stored excerpt and the Foreks body used to build it. Articles citing an existing KAP disclosure attach to that `wiki.events` row (`is_primary = false`) without overwriting filing figures.
   2. **Tier 2 (optional LLM clustering):** Runs on every crawl pass using a composite `(commit_seq, event_id)` cursor (`cluster_reviewed_seq`) and `wiki.event_redirects` (`0004_wiki_event_redirects`) with one bounded output-token retry on truncation. Low-confidence matches (`confidence < 0.80`) stay separate, and news claims never overwrite filing-backed `wiki.observations`.
+- **Broker reports (opt-in):** `wiki_foreks_reports_enabled` adds the Foreks analysis index (`llms-analysis.txt`). Each new bulletin is read from `news-content.foreks.com`, its public HTTPS PDF attachment is parsed for the first ten pages, and only metadata, a 500-character excerpt and entity links are stored (`broker_report`, `metadata_only`, `metadata_excerpt`). Items without prose or with scanned PDFs are skipped, and failed reads keep the coverage cursor at the failed date for the next pass.
 
 ## 8. Stage 1-3 deliverables and offline test plan
 

@@ -317,6 +317,8 @@ saas:
   - https://www.foreks.com/rss
   - https://www.foreks.com/sitemap-news.xml
   wiki_news_tier2_enabled: true
+  # Opt-in: broker bulletins from the Foreks analysis index. PDFs are parsed but not stored.
+  wiki_foreks_reports_enabled: false
   wiki_news_poll_cron: '*/15 * * * *'
   wiki_periodic_fetch_cron: 30 18 * * 1-5
 
