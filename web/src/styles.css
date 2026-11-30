@@ -641,8 +641,107 @@ textarea {
   padding-inline: 8px;
 }
 
-.qua-composer-icon {
-  display: none;
+.qua-composer-dragging {
+  border-color: var(--qua-accent);
+  background: var(--qua-accent-soft);
+}
+
+.qua-drop-hint {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--qua-accent);
+}
+
+.qua-btn-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.qua-attachment-uploading {
+  opacity: 0.85;
+}
+
+.qua-spin {
+  animation: qua-spin 0.9s linear infinite;
+}
+
+@keyframes qua-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.qua-toasts {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 60;
+  display: grid;
+  gap: 8px;
+  max-width: min(360px, calc(100vw - 32px));
+}
+
+.qua-toast {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--qua-border);
+  border-radius: 8px;
+  background: var(--qua-surface);
+  color: var(--qua-text);
+  box-shadow: 0 6px 20px rgb(0 0 0 / 16%);
+  font-size: 13px;
+}
+
+.qua-toast-success {
+  border-color: var(--qua-accent);
+  background: var(--qua-accent-soft);
+  color: var(--qua-accent);
+}
+
+.qua-toast-error {
+  border-color: var(--qua-danger);
+  background: var(--qua-danger-soft);
+  color: var(--qua-danger);
+}
+
+.qua-toast-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.qua-confirm-dialog {
+  max-inline-size: min(26rem, calc(100% - 24px));
+  inline-size: 100%;
+  padding: 18px;
+  border: 1px solid var(--qua-border);
+  border-radius: 10px;
+  background: var(--qua-surface);
+  color: var(--qua-text);
+}
+
+.qua-confirm-dialog::backdrop {
+  background: rgb(0 0 0 / 55%);
+}
+
+.qua-confirm-body {
+  display: grid;
+  gap: 12px;
+}
+
+.qua-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
 }
 
 .qua-idea-trigger {
@@ -1104,10 +1203,6 @@ textarea:focus-visible {
   }
   .qua-composer-compact .qua-composer-icon-button {
     min-inline-size: 44px;
-  }
-  .qua-composer-compact .qua-composer-icon {
-    display: inline;
-    font-size: 18px;
   }
   .qua-composer-compact .qua-composer-button-text {
     display: none;
