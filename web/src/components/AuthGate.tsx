@@ -1,17 +1,21 @@
 // Copyright 2026 Tauric Research
 // SPDX-License-Identifier: Apache-2.0
 
-import { Show, createSignal, onMount } from "solid-js";
+import { For, Show, createSignal, onMount } from "solid-js";
 import { ApiError, checkEmail, devLogin, firebaseLogin } from "../lib/api.ts";
 import { completeSignInLink, isEmailLinkUrl, sendSignInLink, storedEmail } from "../lib/firebase.ts";
 import { errorLabel, t, type UiError } from "../lib/i18n.ts";
+import type { LegalPage } from "../lib/router.ts";
 import type { AuthConfig, AuthResponse } from "../lib/types.ts";
 import { LanguageSwitcher } from "./LanguageSwitcher.tsx";
+
+const LEGAL_PAGES: readonly LegalPage[] = ["privacy", "terms", "disclaimer"];
 
 export function AuthGate(props: {
   authConfig: AuthConfig;
   pendingInviteToken: string | null;
   onAuthenticated: (auth: AuthResponse) => Promise<void> | void;
+  onOpenLegal: (page: LegalPage) => void;
 }) {
   const [subject, setSubject] = createSignal("alice");
   const [displayName, setDisplayName] = createSignal("Alice Analyst");
@@ -95,16 +99,28 @@ export function AuthGate(props: {
   }
 
   return (
-    <main class="qua-center-shell">
+    <main class="qua-signin-shell">
+      <section class="qua-card qua-signin-showcase" aria-label={t("document.title")}>
+        <div class="qua-brand">
+          <span class="qua-mark" aria-hidden="true">Q</span>
+          <span>{t("document.title")}</span>
+        </div>
+        <p class="qua-signin-lead">{t("auth.subtitle")}</p>
+        <p class="qua-muted">{t("auth.valueStatement")}</p>
+        <div class="qua-sample-card">
+          <span class="qua-context">{t("auth.previewLabel")}</span>
+          <strong>{t("auth.previewTitle")}</strong>
+          <p class="qua-muted">{t("auth.previewExcerpt")}</p>
+          <span class="qua-sample-sources">{t("auth.previewSource")}</span>
+        </div>
+        <p class="qua-muted qua-signin-disclaimer">{t("auth.disclaimer")}</p>
+      </section>
+
       <section class="qua-card" aria-labelledby="qua-signin-title">
         <div class="qua-card-header">
-          <div class="qua-brand">
-            <span class="qua-mark" aria-hidden="true">Q</span>
-            <h1 id="qua-signin-title">{t("auth.title")}</h1>
-          </div>
+          <h1 id="qua-signin-title">{t("auth.title")}</h1>
           <LanguageSwitcher />
         </div>
-        <p class="qua-muted">{t("auth.subtitle")}</p>
 
         <Show when={props.pendingInviteToken}>
           <div class="qua-alert">
@@ -215,6 +231,16 @@ export function AuthGate(props: {
             {t("auth.noProvider")}
           </p>
         </Show>
+
+        <nav class="qua-legal-links" aria-label={t("legal.nav")}>
+          <For each={LEGAL_PAGES}>
+            {(page) => (
+              <button type="button" class="qua-link-btn" onClick={() => props.onOpenLegal(page)}>
+                {t(`legal.${page}`)}
+              </button>
+            )}
+          </For>
+        </nav>
       </section>
     </main>
   );

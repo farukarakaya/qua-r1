@@ -44,7 +44,6 @@ export { locale };
 export function syncDocumentLocale(loc: Locale) {
   if (typeof document !== "undefined") {
     document.documentElement.lang = loc;
-    document.title = (loc === "tr" ? tr : en)["document.title"];
   }
 }
 

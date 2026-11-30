@@ -5,6 +5,7 @@ import { For, Show, batch, createEffect, createMemo, createSignal, onCleanup, on
 import { AuthGate } from "./components/AuthGate.tsx";
 import { InviteAcceptView } from "./components/InviteAcceptView.tsx";
 import { LanguageSwitcher } from "./components/LanguageSwitcher.tsx";
+import { LegalView } from "./components/LegalView.tsx";
 import { NewResearchView, SessionView } from "./components/SessionView.tsx";
 import { SettingsView } from "./components/SettingsView.tsx";
 import { SourcesRail } from "./components/SourcesRail.tsx";
@@ -104,7 +105,25 @@ export function App() {
   const [bannerError, setBannerError] = createSignal<UiError | null>(null);
   const [composerError, setComposerError] = createSignal<UiError | null>(null);
 
-  createEffect(() => syncDocumentLocale(locale()));
+  createEffect(() => {
+    const loc = locale();
+    syncDocumentLocale(loc);
+    const r = route();
+    let page: string | null = null;
+    if (r.kind === "legal") {
+      page = t(`legal.${r.page}`);
+    } else if (!booting() && !user()) {
+      page = t("title.signIn");
+    } else if (r.kind === "settings") {
+      page = t("title.settings");
+    } else if (r.kind === "invite") {
+      page = t("title.invite");
+    } else if (r.kind === "session") {
+      const title = activeSession()?.title?.trim();
+      if (title) page = title;
+    }
+    document.title = page ? t("title.page", { page }) : t("document.title");
+  });
 
   let streamAbort: AbortController | null = null;
   let workspaceLoadGen = 0;
@@ -264,7 +283,7 @@ export function App() {
         return;
       }
       const r = route();
-      if (r.kind === "invite" && !preferredWorkspaceId) {
+      if ((r.kind === "invite" || r.kind === "legal") && !preferredWorkspaceId) {
         return;
       }
       if (
@@ -890,23 +909,41 @@ export function App() {
 
   return (
     <Show
-      when={!booting()}
+      when={route().kind !== "legal"}
       fallback={
-        <main class="qua-center-shell">
-          <p class="qua-muted">{t("app.loading")}</p>
-        </main>
+        <LegalView
+          page={(route() as { kind: "legal"; page: "privacy" | "terms" | "disclaimer" }).page}
+          onSelectPage={(page) => applyRoute({ kind: "legal", page })}
+          onBack={() => {
+            const firstWorkspace = workspaces()[0];
+            if (user() && firstWorkspace) {
+              applyRoute({ kind: "workspace", workspaceId: firstWorkspace.id });
+            } else {
+              applyRoute({ kind: "home" });
+            }
+          }}
+        />
       }
     >
       <Show
-        when={user()}
+        when={!booting()}
         fallback={
-          <AuthGate
-            authConfig={authConfig()}
-            pendingInviteToken={pendingInviteToken()}
-            onAuthenticated={onAuthenticated}
-          />
+          <main class="qua-center-shell">
+            <p class="qua-muted">{t("app.loading")}</p>
+          </main>
         }
       >
+        <Show
+          when={user()}
+          fallback={
+            <AuthGate
+              authConfig={authConfig()}
+              pendingInviteToken={pendingInviteToken()}
+              onAuthenticated={onAuthenticated}
+              onOpenLegal={(page) => applyRoute({ kind: "legal", page })}
+            />
+          }
+        >
         {(u) => {
           const activeRoute = () => route();
           return (
@@ -1222,6 +1259,7 @@ export function App() {
             </Show>
           );
         }}
+        </Show>
       </Show>
     </Show>
   );
