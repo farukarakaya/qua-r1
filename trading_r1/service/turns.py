@@ -11,6 +11,7 @@ import logging
 from typing import Any
 
 from trading_r1.providers import ModelProfile, get_profile
+from trading_r1.providers.client import conversation_scope
 from trading_r1.providers.discovery import with_context_window
 from trading_r1.providers.health import ensure_local_ready
 from trading_r1.research import run_logged
@@ -42,24 +43,27 @@ async def session_turn(
         document_context = await asyncio.to_thread(catalog_context) if use_documents else ""
         # a dead local backend fails here in seconds, not after compaction's retries
         if run_kw.get("client") is None and profile.reader_profile:
-            await ensure_local_ready(profile, get_profile(profile.reader_profile))
+            # The readiness probe belongs to this turn, so it carries the session's ID.
+            with conversation_scope(session_id):
+                await ensure_local_ready(profile, get_profile(profile.reader_profile))
         try:
-            async with asyncio.timeout(runtime_config().limits.per_call_timeout_s):
-                await compact_before_turn(
-                    state.SESSIONS,
-                    session_id,
-                    question,
-                    profile=await with_context_window(profile),
-                    config=config,
-                    emit=on_event or (lambda _kind, _data: None),
-                    overhead=await asyncio.to_thread(
-                        state.prompt_overhead_of,
+            with conversation_scope(session_id):
+                async with asyncio.timeout(runtime_config().limits.per_call_timeout_s):
+                    await compact_before_turn(
+                        state.SESSIONS,
                         session_id,
-                        mode,
-                        document_context,
-                        use_istfin=use_istfin,
-                    ),
-                )
+                        question,
+                        profile=await with_context_window(profile),
+                        config=config,
+                        emit=on_event or (lambda _kind, _data: None),
+                        overhead=await asyncio.to_thread(
+                            state.prompt_overhead_of,
+                            session_id,
+                            mode,
+                            document_context,
+                            use_istfin=use_istfin,
+                        ),
+                    )
         except TimeoutError:  # the turn goes on with the context it has
             _LOG.warning("compacting %s took too long; the turn goes on", session_id)
         if not await asyncio.to_thread(state.SESSIONS.turn_count, session_id):

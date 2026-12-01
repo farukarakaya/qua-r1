@@ -30,6 +30,7 @@ from trading_r1.providers.base import (
     function_schemas,
     tool_arguments,
 )
+from trading_r1.providers.client import profile_headers
 from trading_r1.providers.profiles import ModelProfile
 from trading_r1.providers.usage import record
 
@@ -40,10 +41,21 @@ _BLOCKED_REASONS = frozenset(
 
 
 def _build_client(profile: ModelProfile) -> genai.Client:
-    return genai.Client(
+    client = genai.Client(
         api_key=profile.resolve_api_key() or None,
-        http_options=types.HttpOptions(timeout=int(profile.timeout_s * 1000)),  # ms
+        http_options=types.HttpOptions(
+            timeout=int(profile.timeout_s * 1000),  # ms
+            headers=profile_headers(profile) or None,
+        ),
     )
+    # The SDK owns these transports; disabling redirects avoids forwarding custom headers.
+    for http_client in (
+        getattr(client._api_client, "_async_httpx_client", None),
+        getattr(client._api_client, "_httpx_client", None),
+    ):
+        if http_client is not None:
+            http_client.follow_redirects = False
+    return client
 
 
 def _to_tools(tools: list[dict[str, Any]] | None) -> list[types.Tool] | None:

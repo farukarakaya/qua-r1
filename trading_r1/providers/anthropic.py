@@ -34,6 +34,7 @@ from trading_r1.providers.base import (
     tag_native,
     tool_arguments,
 )
+from trading_r1.providers.client import profile_headers, set_header
 from trading_r1.providers.profiles import ModelProfile
 from trading_r1.providers.usage import record
 
@@ -49,13 +50,17 @@ _FINISH = {
 
 def _build_client(profile: ModelProfile) -> anthropic.AsyncAnthropic:
     """The SDK's own retries are off: the runtime's one recovery policy retries."""
-    return anthropic.AsyncAnthropic(
+    client = anthropic.AsyncAnthropic(
         # with an address of its own, never the SDK's fallback to the environment's Anthropic key
         api_key=profile.resolve_api_key() or ("EMPTY" if profile.base_url else None),
         base_url=profile.base_url,
         timeout=profile.timeout_s,
         max_retries=0,
+        default_headers=profile_headers(profile) or None,
     )
+    # The SDK owns this transport; disabling redirects avoids forwarding custom headers.
+    client._client.follow_redirects = False
+    return client
 
 
 def _to_tools(tools: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
@@ -189,7 +194,10 @@ class AnthropicProvider(Provider):
     def models_request(self) -> tuple[str, dict[str, str]]:
         base = (self.profile.base_url or "https://api.anthropic.com").rstrip("/")
         key = self.profile.resolve_api_key()
-        return f"{base}/v1/models", {"x-api-key": key, "anthropic-version": _VERSION}
+        headers = profile_headers(self.profile)
+        set_header(headers, "x-api-key", key)
+        set_header(headers, "anthropic-version", _VERSION)
+        return f"{base}/v1/models", headers
 
     async def context_window(self) -> int | None:
         """``max_input_tokens`` on the model record."""

@@ -20,6 +20,7 @@ from fastapi import APIRouter, HTTPException, Path, Query
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
+from trading_r1.providers.client import conversation_scope
 from trading_r1.providers.discovery import with_context_window
 from trading_r1.report import render_html, snapshot_from_session
 from trading_r1.runtime.context_budget import compact_at, estimate_tokens, window_of
@@ -57,7 +58,10 @@ async def compact(req: CompactRequest) -> Any:
         history = await asyncio.to_thread(state.SESSIONS.history, req.session_id)
         if not history:
             return {"compacted": False, "reason": "unknown or empty session"}
-        with recorder.bind(state.SESSIONS.recording(req.session_id)):
+        with (
+            conversation_scope(req.session_id),
+            recorder.bind(state.SESSIONS.recording(req.session_id)),
+        ):
             new_history, stats = await summarize_history(
                 history, instruction=req.instruction, profile=profile
             )

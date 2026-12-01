@@ -30,6 +30,7 @@ env:
   ISTFIN_API_KEY: ${ISTFIN_API_KEY:-}
   EVDS_API_KEY: ${EVDS_API_KEY:-}
   GATEWAY_API_KEY: ${GATEWAY_API_KEY:-}
+  OPENCODE_API_KEY: ${OPENCODE_API_KEY:-}
 
   # Optional model environment overrides. Values here are defaults below .env/shell overrides.
   OPENAI_BASE_URL: null
@@ -57,6 +58,10 @@ profiles:
       presence_penalty: 0.0
     reasoning_effort: null
     extra_body: {}
+    # Extra HTTP headers for model requests. `session_header` names the header that carries
+    # the active conversation ID (for example x-opencode-session for OpenCode Go).
+    headers: {}
+    session_header: null
     adapter: null
     provider: chat
     role: backbone

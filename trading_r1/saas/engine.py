@@ -486,6 +486,7 @@ class HostedResearchEngine:
                     history=req.history or None,
                     mode=req.mode,
                     client=self._client,
+                    conversation_id=req.session_id,
                     config=runtime_cfg,
                     on_event=on_event,
                     stream_tokens=False,

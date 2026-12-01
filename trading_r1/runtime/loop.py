@@ -60,6 +60,13 @@ def _ui_tool_result(result: DispatchResult) -> str | None:
     return md[: _UI_RESULT_BUDGET - tail].rstrip() + "\n…\n" + md[-tail:].lstrip()
 
 
+def _rewritten(turn: AssistantTurn, content: str) -> dict[str, Any]:
+    """The turn's assistant message with rewritten text, keeping its native state."""
+    message = turn.to_message()
+    message["content"] = content
+    return message
+
+
 def _record_event(name: str, args: dict[str, Any], result: DispatchResult) -> dict | None:
     """The rail's view of a data result's evidence record: its id, the tool, what it is about,
     the date its data runs to and the upstream source; ``None`` for anything that is not a
@@ -326,6 +333,7 @@ class Run:
         self.send(events.Phase(label="verify"))
         before = list(state.messages)
         report: str | None = None
+        report_turn: AssistantTurn | None = None
         try:
             state.messages.append({"role": "user", "content": VERIFY_PROMPT})
             for step in range(self.cfg.verify.max_rounds + 1):
@@ -349,11 +357,15 @@ class Run:
                     await self.tool_step(turn)
                     continue
                 report = turn.content.strip() or None
+                if report:
+                    report_turn = turn
                 break
         finally:  # a run cut off mid-check too
             # the transcript keeps the report, not the checking: the draft gives way to the rewrite
             state.messages[:] = (
-                [*before[:-1], {"role": "assistant", "content": report}] if report else before
+                [*before[:-1], _rewritten(report_turn, report)]
+                if report and report_turn is not None
+                else before
             )
         return report
 
@@ -375,10 +387,12 @@ class Run:
             )
         except Exception:  # noqa: BLE001 (best-effort; keep the draft)
             return None
-        new = response.content.strip() if response else ""
+        if response is None:
+            return None
+        new = response.content.strip()
         if not new:
             return None
-        messages[:] = messages[:-1] + [{"role": "assistant", "content": new}]
+        messages[:] = messages[:-1] + [_rewritten(response, new)]
         return new
 
     async def wrap_up(self) -> None:
@@ -413,6 +427,6 @@ class Run:
             _LOG.warning("wrap-up returned no content; the run ends at its %s", at.value)
             state.termination = at
             return
-        state.messages += [prompt, {"role": "assistant", "content": report}]
+        state.messages += [prompt, _rewritten(response, report)]
         state.termination = Termination.BUDGET_REPORT
         self.send(events.LastMessage(content=report))  # replaces any draft streamed before the cut

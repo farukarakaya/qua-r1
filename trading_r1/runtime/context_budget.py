@@ -52,6 +52,9 @@ def _message_chars(message: dict[str, Any]) -> int:
     tcs = message.get("tool_calls")
     if tcs:
         total += len(json.dumps(tcs, ensure_ascii=False))
+    reasoning = message.get("reasoning_content")
+    if isinstance(reasoning, str):
+        total += len(reasoning)
     native = message.get("_native")
     if isinstance(native, dict):  # the provider's reasoning items (the rest repeats the message)
         for item in native.get("items") or ():

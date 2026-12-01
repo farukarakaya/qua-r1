@@ -237,6 +237,7 @@ class OpenAIProvider(Provider):
         max_tokens: int,
         on_delta: DeltaCallback | None = None,
     ) -> AssistantTurn:
+        owned = self.client is None
         cl = self.client or client_for(self.profile)
         effort = self.profile.reasoning_effort or "high"
         reasoning: dict[str, Any] = {"effort": effort}
@@ -255,15 +256,19 @@ class OpenAIProvider(Provider):
         if responses_tools:
             kwargs["tools"] = responses_tools
 
-        if on_delta is None:
-            resp = await cl.responses.create(**kwargs)
-        else:
-            async with cl.responses.stream(**kwargs) as stream:
-                async for ev in stream:
-                    if ev.type == "response.reasoning_summary_text.delta":
-                        on_delta("reasoning", ev.delta)
-                    elif ev.type == "response.output_text.delta":
-                        on_delta("content", ev.delta)
-                resp = await stream.get_final_response()
+        try:
+            if on_delta is None:
+                resp = await cl.responses.create(**kwargs)
+            else:
+                async with cl.responses.stream(**kwargs) as stream:
+                    async for ev in stream:
+                        if ev.type == "response.reasoning_summary_text.delta":
+                            on_delta("reasoning", ev.delta)
+                        elif ev.type == "response.output_text.delta":
+                            on_delta("content", ev.delta)
+                    resp = await stream.get_final_response()
+        finally:
+            if owned:
+                await cl.close()
         record_openai(self.profile.name, resp)
         return _turn_from_response(self.profile, resp)

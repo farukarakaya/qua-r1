@@ -24,6 +24,24 @@ If the terminal attaches to a separately running backend, that backend must also
 - `TR1_MY_GATEWAY_BASE_URL`, `TR1_MY_GATEWAY_MODEL`, `TR1_MY_GATEWAY_API_KEY`, and `TR1_MY_GATEWAY_REASONING_EFFORT` override the example profile's file settings for the process. Profile names are uppercased and hyphens become underscores.
 - The configured gateway receives the prompts and tool results used in model requests. Only send data you are allowed to share with it.
 
+## Session headers
+
+Some gateways require a stable conversation ID on each request. Set `session_header` to the header name, and qua sends the active session ID, or a per-run ID when the run has no session. Use `headers` for fixed extra headers; if both name the same header, `session_header` wins.
+
+OpenCode Go is an OpenAI-compatible endpoint that requires a Console API key and an `x-opencode-session` header:
+
+```yaml
+profiles:
+  opencode-go:
+    provider: chat
+    base_url: https://opencode.ai/inference/go/openai/v1
+    model: deepseek-v4.1-flash
+    api_key_env: OPENCODE_API_KEY
+    reader_profile: opencode-go
+    context_window: 262144
+    session_header: x-opencode-session
+```
+
 ## Separate hosted analyst and wiki models
 
 Define hosted model profiles in `profiles` inside [qua.example.yaml](../qua.example.yaml) and select them under `saas`, or point both API and worker processes at a standalone JSON file via [providers.example.json](qua-saas/providers.example.json):

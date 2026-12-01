@@ -19,6 +19,7 @@ from typing import Any
 
 from trading_r1.assembly import build_tool_registry, default_skill_registry, run_binder
 from trading_r1.providers import ModelProfile, get_profile
+from trading_r1.providers.client import conversation_scope
 from trading_r1.providers.discovery import with_context_window
 from trading_r1.providers.health import ensure_local_ready
 from trading_r1.runtime.agent import Agent
@@ -106,13 +107,15 @@ async def run_research(
     fetcher: Any | None = None,
     allow_istfin_unattended: bool = False,
     attachments: list[dict[str, Any]] | None = None,
+    conversation_id: str | None = None,
 ) -> dict[str, Any]:
     """Run a deep-research trajectory end-to-end and return it (with citations).
 
     ``profile`` is the orchestrator (the caller chooses it; none is auto-selected);
     ``reader_profile`` is the cheaper/faster model `visit` uses. ``memory`` is the
     user's notes; ``evidence`` is the session's evidence store (a run without one starts its
-    own).
+    own). ``conversation_id`` binds the session header for the whole run, including readiness
+    and context discovery; without it the run gets its own ID or keeps an outer session's.
     """
     # Mode selects the prompt variant only: every mode has the same tool registry, so
     # switching mode mid-session never strands history that references a tool.
@@ -126,56 +129,60 @@ async def run_research(
         if not profile.reader_profile:
             raise ValueError(f"profile {profile.name!r} declares no reader_profile")
         reader_profile = get_profile(profile.reader_profile)
-    # A dead local backend (a dropped tunnel) fails here in seconds, not after the retry budget.
-    # An injected client owns its transport, so the profile's URL isn't what it would reach.
-    if client is None:
-        await ensure_local_ready(profile, reader_profile)
-    config = config or load_runtime_config()
-    profile = await with_context_window(profile)  # ask the server for its window, if it says
-    cache = FetchCache()
-    cache.seed([Citation(**source) for source in sources or []])  # a conversation's numbers last
-    skills = skill_registry if skill_registry is not None else default_skill_registry()
-    if policy is not RunPolicy.INTERACTIVE:
-        document_context = ""
-    agent = Agent(
-        profile=profile,
-        registry=build_tool_registry(
-            cache,
-            reader_profile,
-            engine=engine,
-            fetcher=fetcher,
-            client=client,
+    with conversation_scope(conversation_id):
+        # A dead local backend (a dropped tunnel) fails here in seconds, not after the retry
+        # budget. An injected client owns its transport, so the profile's URL isn't what it
+        # would reach.
+        if client is None:
+            await ensure_local_ready(profile, reader_profile)
+        config = config or load_runtime_config()
+        profile = await with_context_window(profile)  # ask the server for its window, if it says
+        cache = FetchCache()
+        # a conversation's numbers last
+        cache.seed([Citation(**source) for source in sources or []])
+        skills = skill_registry if skill_registry is not None else default_skill_registry()
+        if policy is not RunPolicy.INTERACTIVE:
+            document_context = ""
+        agent = Agent(
+            profile=profile,
+            registry=build_tool_registry(
+                cache,
+                reader_profile,
+                engine=engine,
+                fetcher=fetcher,
+                client=client,
+                config=config,
+                use_documents=bool(document_context),
+                use_istfin=use_istfin
+                and (policy is RunPolicy.INTERACTIVE or allow_istfin_unattended),
+                use_wiki=use_wiki,
+                allowed_tools=allowed_tools,
+            ),
             config=config,
-            use_documents=bool(document_context),
-            use_istfin=use_istfin and (policy is RunPolicy.INTERACTIVE or allow_istfin_unattended),
-            use_wiki=use_wiki,
-            allowed_tools=allowed_tools,
-        ),
-        config=config,
-        client=client,
-        finalize=citation_finalizer(cache),
-        bind=run_binder(skills),
-        skill_registry=skills,
-        stream_tokens=stream_tokens,
-        # One backbone pass over the draft, when the user turned it on: the model rereads its
-        # report against the sources it read and grounds any claim it can't support.
-        grounding_review=config.grounding.enabled,
-        mode=mode_spec,
-        elicit_timeout_s=elicit_timeout_s,
-        wait_for_answers=wait_for_answers,
-        memory=memory,
-        evidence=evidence,
-        policy=policy,
-        delivery=delivery,
-    )
-    with source_scope(cache), screen_capture_scope():
-        traj = await agent.run(
-            question,
-            on_event=on_event,
-            history=history,
-            reference_data="\n\n".join(filter(None, (turn_guidance, document_context))),
-            attachments=attachments,
+            client=client,
+            finalize=citation_finalizer(cache),
+            bind=run_binder(skills),
+            skill_registry=skills,
+            stream_tokens=stream_tokens,
+            # One backbone pass over the draft, when the user turned it on: the model rereads
+            # its report against the sources it read and grounds any claim it can't support.
+            grounding_review=config.grounding.enabled,
+            mode=mode_spec,
+            elicit_timeout_s=elicit_timeout_s,
+            wait_for_answers=wait_for_answers,
+            memory=memory,
+            evidence=evidence,
+            policy=policy,
+            delivery=delivery,
         )
+        with source_scope(cache), screen_capture_scope():
+            traj = await agent.run(
+                question,
+                on_event=on_event,
+                history=history,
+                reference_data="\n\n".join(filter(None, (turn_guidance, document_context))),
+                attachments=attachments,
+            )
     traj["citations"] = [c.to_dict() for c in cache.citations]
     return traj
 
@@ -231,7 +238,8 @@ async def run_logged(
 
     stop_logging = evidence.observe(rec.record_evidence)  # each record is logged as it is made
     try:
-        with recorder.bind(rec):  # every model and tool call of the run is recorded
+        with conversation_scope(session_id), recorder.bind(rec):
+            # every model and tool call of the run is recorded
             traj = await (run or run_research)(
                 question,
                 profile=profile,

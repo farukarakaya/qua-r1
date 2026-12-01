@@ -19,7 +19,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
-from trading_r1 import USER_AGENT
 from trading_r1.providers.profiles import ModelProfile
 
 # on_delta(kind, text) with kind in {"reasoning", "content"}: the streaming seam.
@@ -66,9 +65,14 @@ def function_schemas(tools: list[dict[str, Any]] | None) -> list[dict[str, Any]]
 
 
 def tag_native(profile: ModelProfile, items: list[dict[str, Any]]) -> dict[str, Any]:
-    """Provider-native turn items, marked with the protocol and model that wrote them: another
-    protocol or model cannot read them, and a provider replays only its own."""
-    return {"protocol": profile.provider, "model": profile.model, "items": items}
+    """Provider-native turn items, marked with the profile, protocol, and model that wrote them:
+    another profile cannot read them, and a provider replays only its own."""
+    return {
+        "profile": profile.name,
+        "protocol": profile.provider,
+        "model": profile.model,
+        "items": items,
+    }
 
 
 def native_items(profile: ModelProfile, message: dict[str, Any]) -> list[dict[str, Any]] | None:
@@ -77,6 +81,7 @@ def native_items(profile: ModelProfile, message: dict[str, Any]) -> list[dict[st
     native = message.get("_native")
     if (
         isinstance(native, dict)
+        and native.get("profile") == profile.name
         and native.get("protocol") == profile.provider
         and native.get("model") == profile.model
     ):
@@ -95,17 +100,18 @@ class Completion:
 @dataclass
 class AssistantTurn:
     """One assistant turn, normalized across providers: the visible content, any tool
-    calls, and why generation stopped. (Reasoning is surfaced live via the on_delta
-    streaming seam, not carried on the turn.)"""
+    calls, and why generation stopped. Reasoning is surfaced live via the on_delta seam and,
+    for providers that require it, carried in native history items."""
 
     content: str = ""
+    reasoning: str = ""
     tool_calls: list[ToolCall] = field(default_factory=list)
     finish_reason: str = "stop"
     # Opaque, provider-native turn items threaded back verbatim on the next request,
     # e.g. the OpenAI Responses reasoning items (encrypted) that must round-trip
-    # statelessly. Tagged with the protocol and model that wrote it (`tag_native`) and carried in
-    # the history under "_native"; only that provider reads it (the wire layer strips
-    # "_"-prefixed keys for everyone else).
+    # statelessly. Tagged with the profile, protocol, and model that wrote it (`tag_native`)
+    # and carried in the history under "_native"; only that profile reads it (the wire layer
+    # strips "_"-prefixed keys for everyone else).
     native: dict[str, Any] | None = None
 
     @property
@@ -150,13 +156,13 @@ class Provider(ABC):
     def models_request(self) -> tuple[str, dict[str, str]]:
         """The URL and headers that list the models the endpoint serves (the readiness probe).
         The default speaks the OpenAI-compatible ``/models`` with a bearer key."""
-        from trading_r1.providers.client import client_for
+        from trading_r1.providers.client import base_url_for, request_headers, set_header
 
         key = self.profile.resolve_api_key()
-        headers = {"User-Agent": USER_AGENT}
+        headers = request_headers(self.profile)
         if key and key != "EMPTY":
-            headers["Authorization"] = f"Bearer {key}"
-        return str(client_for(self.profile).base_url).rstrip("/") + "/models", headers
+            set_header(headers, "Authorization", f"Bearer {key}")
+        return base_url_for(self.profile).rstrip("/") + "/models", headers
 
     def is_overflow(self, message: str) -> bool:
         """Whether a 400's message says the prompt exceeds the context window."""

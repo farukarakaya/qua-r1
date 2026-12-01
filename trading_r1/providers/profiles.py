@@ -24,11 +24,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from trading_r1.providers.builtins import builtin_profiles, supplied_provider
 from trading_r1.state import credentials
@@ -37,6 +38,7 @@ from trading_r1.state.paths import state_dir
 from trading_r1.state.settings import persisted_backbone
 
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh"]
+_HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 
 
 class Generation(BaseModel):
@@ -87,6 +89,10 @@ class ModelProfile(BaseModel):
     generation: Generation = Field(default_factory=Generation)
     reasoning_effort: ReasoningEffort | None = None
     extra_body: dict[str, Any] = Field(default_factory=dict)
+    # Extra HTTP headers for this profile's model requests. ``session_header`` names one
+    # header whose value is the active conversation ID instead of a static value.
+    headers: dict[str, str] = Field(default_factory=dict)
+    session_header: str | None = None
     adapter: str | None = None  # quirk-adapter name (see providers/adapters)
     # The wire protocol the loop uses (providers/base.Provider): "chat" =
     # OpenAI-compatible Chat Completions (vLLM/Qwen, Gemini-compat); "openai-responses"
@@ -116,6 +122,25 @@ class ModelProfile(BaseModel):
         if self.api_key_env is None:
             return ""
         return (env if env is not None else credentials.overlay()).get(self.api_key_env, "")
+
+    @field_validator("headers")
+    @classmethod
+    def _valid_headers(cls, headers: dict[str, str]) -> dict[str, str]:
+        for name, value in headers.items():
+            if not _HEADER_NAME.fullmatch(name):
+                raise ValueError("contains an invalid HTTP header name")
+            if value != value.strip(" \t") or any(
+                char != "\t" and not " " <= char <= "~" for char in value
+            ):
+                raise ValueError(f"header {name!r} has an invalid value")
+        return headers
+
+    @field_validator("session_header")
+    @classmethod
+    def _valid_session_header(cls, name: str | None) -> str | None:
+        if name is not None and not _HEADER_NAME.fullmatch(name):
+            raise ValueError("is not a valid HTTP header name")
+        return name
 
 
 _BUILTIN_PROFILES = builtin_profiles()

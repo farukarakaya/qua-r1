@@ -17,11 +17,18 @@ from urllib.parse import urlsplit
 import httpx
 from openai.types.chat import ChatCompletion
 
-from trading_r1.providers.base import AssistantTurn, DeltaCallback, Provider, ToolCall
+from trading_r1.providers.base import (
+    AssistantTurn,
+    DeltaCallback,
+    Provider,
+    ToolCall,
+    tag_native,
+)
 from trading_r1.providers.client import complete, stream, tool_call_extra
+from trading_r1.providers.profiles import ModelProfile
 
 
-def turn_from_completion(cc: ChatCompletion) -> AssistantTurn:
+def turn_from_completion(cc: ChatCompletion, profile: ModelProfile | None = None) -> AssistantTurn:
     """Normalize a ``ChatCompletion`` (streamed or not) into an AssistantTurn."""
     if not cc.choices:
         return AssistantTurn(finish_reason="error")
@@ -37,10 +44,19 @@ def turn_from_completion(cc: ChatCompletion) -> AssistantTurn:
                 extra=tool_call_extra(tc) or None,
             )
         )
+    reasoning = getattr(msg, "reasoning_content", None) or getattr(msg, "reasoning", None)
+    reasoning = reasoning if isinstance(reasoning, str) else ""
+    native = (
+        tag_native(profile, [{"type": "reasoning", "text": reasoning}])
+        if profile is not None and reasoning
+        else None
+    )
     return AssistantTurn(
         content=msg.content or "",
+        reasoning=reasoning,
         tool_calls=calls,
         finish_reason=choice.finish_reason or "stop",
+        native=native,
     )
 
 
@@ -96,4 +112,4 @@ class ChatCompletionsProvider(Provider):
             cc = await complete(self.profile, messages, **kwargs)
         else:
             cc = await stream(self.profile, messages, on_delta=on_delta, **kwargs)
-        return turn_from_completion(cc)
+        return turn_from_completion(cc, self.profile)

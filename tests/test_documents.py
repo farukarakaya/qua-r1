@@ -104,8 +104,9 @@ class TestDocuments(unittest.TestCase):
             patch.object(
                 client,
                 "AsyncOpenAI",
+                # client_for supplies its own http_client; replace it with the mock transport.
                 side_effect=lambda **kwargs: AsyncOpenAI(
-                    **kwargs, http_client=httpx.AsyncClient(transport=transport)
+                    **{**kwargs, "http_client": httpx.AsyncClient(transport=transport)}
                 ),
             )
         )

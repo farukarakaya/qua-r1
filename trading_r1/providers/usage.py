@@ -73,9 +73,24 @@ def _strip_content_for_estimate(content: Any) -> tuple[Any, int]:
     return blocks, extra_tokens
 
 
+def _native_reasoning_bytes(native: Any) -> int:
+    """Bytes of chat reasoning items that will be replayed as ``reasoning_content``."""
+    if not isinstance(native, dict):
+        return 0
+    total = 0
+    for item in native.get("items") or ():
+        if isinstance(item, dict) and item.get("type") == "reasoning":
+            text = item.get("text")
+            if isinstance(text, str):
+                total += len(text.encode())
+    return total
+
+
 def _estimate_input_tokens(messages: list[dict[str, Any]], schema: Any) -> int:
-    """Estimate input tokens conservatively without inflating base64 or native reasoning."""
+    """Estimate input tokens conservatively without inflating base64, counting replayed native
+    reasoning."""
     extra_tokens = 0
+    native_bytes = 0
     cleaned: list[Any] = []
     for msg in messages:
         if not isinstance(msg, dict):
@@ -84,6 +99,7 @@ def _estimate_input_tokens(messages: list[dict[str, Any]], schema: Any) -> int:
         stripped: dict[str, Any] = {}
         for k, v in msg.items():
             if k == "_native":
+                native_bytes += _native_reasoning_bytes(v)
                 continue
             if k == "content":
                 norm_content, add = _strip_content_for_estimate(v)
@@ -93,7 +109,7 @@ def _estimate_input_tokens(messages: list[dict[str, Any]], schema: Any) -> int:
                 stripped[k] = v
         cleaned.append(stripped)
     payload_bytes = len(json.dumps((cleaned, schema), ensure_ascii=False).encode())
-    return (payload_bytes + 3) // 4 + 64 + extra_tokens
+    return (payload_bytes + native_bytes + 3) // 4 + 64 + extra_tokens
 
 
 @contextlib.contextmanager
