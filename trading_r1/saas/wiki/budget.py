@@ -18,12 +18,13 @@ from trading_r1.saas.wiki import models as db
 async def reserve_platform_tokens(
     db_engine: AsyncEngine,
     day: date,
-    tokens: int,
+    input_tokens: int,
     budget: int,
-) -> bool:
-    """Atomically reserve ``tokens`` against the daily platform budget row."""
-    if tokens > budget:
-        return False
+    *,
+    output_limit: int | None = None,
+    context_window: int | None = None,
+) -> int | None:
+    """Reserve prompt and output tokens, returning the allowance for the whole request."""
     table = db.platform_llm_usage
     async with db_engine.begin() as conn:
         await conn.execute(
@@ -31,21 +32,30 @@ async def reserve_platform_tokens(
             .values(usage_date=day, budget_tokens=budget, updated_at=utc_now())
             .on_conflict_do_nothing(index_elements=[table.c.usage_date])
         )
-        return (
-            await conn.scalar(
-                sa.update(table)
-                .where(
-                    table.c.usage_date == day,
-                    table.c.reserved_tokens + table.c.used_tokens + tokens <= budget,
-                )
-                .values(
-                    budget_tokens=budget,
-                    reserved_tokens=table.c.reserved_tokens + tokens,
-                    updated_at=utc_now(),
-                )
-                .returning(table.c.usage_date)
+        available = (
+            await conn.execute(
+                sa.select(budget - table.c.reserved_tokens - table.c.used_tokens)
+                .where(table.c.usage_date == day)
+                .with_for_update()
             )
-        ) is not None
+        ).scalar_one()
+        tokens = (
+            input_tokens + output_limit
+            if output_limit is not None
+            else min(available, context_window if context_window is not None else available)
+        )
+        if not input_tokens < tokens <= available:
+            return None
+        await conn.execute(
+            sa.update(table)
+            .where(table.c.usage_date == day)
+            .values(
+                budget_tokens=budget,
+                reserved_tokens=table.c.reserved_tokens + tokens,
+                updated_at=utc_now(),
+            )
+        )
+        return tokens
 
 
 async def settle_platform_tokens(

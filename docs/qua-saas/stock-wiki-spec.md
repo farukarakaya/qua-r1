@@ -429,7 +429,7 @@ Each company entity has five fixed section keys:
 ### Concurrency and cost control
 
 - **Triggering:** Ingestion computes a deterministic `basis_hash` from the latest input IDs/versions for each affected section and sets `wiki.brief_section_state.pending_basis_hash = basis_hash` (and `pending_since = now()` if newly dirty), then enqueues a `qua_wiki_briefs` job keyed by `(entity_id, section_key, basis_hash)`.
-- **Platform budget:** Before invoking the configured `wiki_model_profile`, the brief worker reserves and settles tokens against `wiki.platform_llm_usage` (separate from `qua.workspace_quota_periods`).
+- **Platform budget:** Briefs and news clustering reserve and settle tokens against `wiki.platform_llm_usage`. Each uses its model profile's `output_limit`. When unset, the request allowance comes from the remaining daily budget and the profile's context window, when present.
 - **Optimistic publish:** After generating the cited markdown (referencing `wiki.source_revisions` IDs), the worker locks `wiki.brief_section_state` (`FOR UPDATE`). If `pending_basis_hash != draft_basis_hash`, newer facts arrived mid-generation: discard the stale draft and enqueue one fresh job for the current `pending_basis_hash`. Otherwise, mark the previous `wiki.brief_sections` row `superseded`, insert the new `current` row, clear `pending_basis_hash`, and commit.
 
 ## 7. DBOS priority queues and Stage 3 feeds
@@ -449,7 +449,7 @@ Extend [HostedConfig](../../trading_r1/saas/config.py#L90) and [worker.py](../..
 - **RSS news ingestion:** Fetch configured feeds with conditional HTTP GET and public-IP guards. Retain the headline, a 500-character excerpt, metadata, and content hash (`metadata_excerpt`). Foreks article bodies are read once per item over HTTP to extract that excerpt and match entities; the body itself is never stored. Article URLs are stored for citations.
 - **News crawler two-tier linking:**
   1. **Tier 1 (deterministic):** Match explicit KAP disclosure IDs (`kap.org.tr/tr/Bildirim/<id>`), canonical URLs, content hashes, and company or ticker mentions in the headline, the stored excerpt and the Foreks body used to build it. Articles citing an existing KAP disclosure attach to that `wiki.events` row (`is_primary = false`) without overwriting filing figures.
-  2. **Tier 2 (optional LLM clustering):** Runs on every crawl pass using a composite `(commit_seq, event_id)` cursor (`cluster_reviewed_seq`) and `wiki.event_redirects` (`0004_wiki_event_redirects`) with one bounded output-token retry on truncation. Low-confidence matches (`confidence < 0.80`) stay separate, and news claims never overwrite filing-backed `wiki.observations`.
+  2. **Tier 2 (optional LLM clustering):** Runs on every crawl pass using a composite `(commit_seq, event_id)` cursor (`cluster_reviewed_seq`) and `wiki.event_redirects` (`0004_wiki_event_redirects`). A truncated response leaves the cursor in place for the next pass. Low-confidence matches (`confidence < 0.80`) stay separate, and news claims never overwrite filing-backed `wiki.observations`.
 
 ## 8. Stage 1-3 deliverables and offline test plan
 

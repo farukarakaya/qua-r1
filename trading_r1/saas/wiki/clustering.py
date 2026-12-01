@@ -21,13 +21,12 @@ from pydantic import BaseModel, ConfigDict, Field, FiniteFloat
 from sqlalchemy.dialects import postgresql as pg
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from trading_r1.providers import get_profile, provider_for
+from trading_r1.providers import ModelProfile, get_profile, provider_for
 from trading_r1.providers.usage import (
     TokenBudget,
     TokenBudgetExceeded,
     _estimate_input_tokens,
     bounded,
-    captured,
     reserve_request,
 )
 from trading_r1.saas.db import utc_now
@@ -48,7 +47,6 @@ _CANDIDATE_LIMIT = 25
 _ANCHOR_LIMIT = 30
 _ENTITY_PROMPT_LIMIT = 200
 _SUMMARY_CHAR_LIMIT = 2000
-_OUTPUT_STEPS = (1200, 4800)
 
 
 def _fold_tr(text: str) -> str:
@@ -122,9 +120,19 @@ class EventClusterer:
         self.classifier = classifier
 
     @asynccontextmanager
-    async def _reserve(self, reservation: int) -> AsyncIterator[TokenBudget]:
+    async def _reserve(
+        self, input_tokens: int, profile: ModelProfile | None = None
+    ) -> AsyncIterator[TokenBudget]:
         day = utc_now().date()
-        if not await reserve_platform_tokens(self.db, day, reservation, self.budget):
+        reservation = await reserve_platform_tokens(
+            self.db,
+            day,
+            input_tokens,
+            self.budget,
+            output_limit=profile.output_limit if profile is not None else None,
+            context_window=profile.context_window if profile is not None else None,
+        )
+        if reservation is None:
             raise TokenBudgetExceeded("The platform wiki token budget is exhausted.")
         with bounded(reservation) as meter:
             try:
@@ -147,19 +155,9 @@ class EventClusterer:
             profile = get_profile(self.profile, env=self.provider_credentials)
             if profile.provider == "openai-responses" and profile.reasoning_effort is None:
                 profile = profile.model_copy(update={"reasoning_effort": "low"})
-            for output_tokens in _OUTPUT_STEPS:
-                output_cap = profile.capped(output_tokens)
-                async with self._reserve(input_tokens + output_cap):
-                    with (
-                        captured() as usage,
-                        reserve_request(messages, None, output_cap) as allowed,
-                    ):
-                        turn = await provider_for(profile).generate(messages, max_tokens=allowed)
-                if turn.finish_reason != "length":
-                    break
-                # The retry sends the same prompt. Reserve for its observed input size.
-                if usage and (reported_input := usage[-1]["prompt_tokens"]):
-                    input_tokens = max(_estimate_input_tokens(messages, None), reported_input)
+            async with self._reserve(input_tokens, profile) as meter:
+                with reserve_request(messages, None, meter.limit - input_tokens) as allowed:
+                    turn = await provider_for(profile).generate(messages, max_tokens=allowed)
         if turn.finish_reason != "stop":
             raise ValueError("The clustering model did not complete its response.")
         content = turn.content.strip()
@@ -319,8 +317,7 @@ class EventClusterer:
                 raw_decision, _ = await self._classify(payload)
             else:
                 input_tokens = _estimate_input_tokens(_messages(payload), None)
-                reservation = input_tokens * len(_OUTPUT_STEPS) + sum(_OUTPUT_STEPS)
-                async with self._reserve(reservation) as meter:
+                async with self._reserve(input_tokens) as meter:
                     raw_decision, used = await self.classifier(payload)
                     meter.charged = max(used, meter.charged)
             decision = ClusterResponse.model_validate(raw_decision)

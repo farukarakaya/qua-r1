@@ -40,6 +40,7 @@ from trading_r1.saas.models import (
 )
 from trading_r1.saas.wiki import adapters, jobs, models
 from trading_r1.saas.wiki.briefs import BriefWriter
+from trading_r1.saas.wiki.budget import reserve_platform_tokens, settle_platform_tokens
 from trading_r1.saas.wiki.freshness import _latest_close
 from trading_r1.saas.wiki.ingestion import IngestBatch, IngestionService
 from trading_r1.saas.wiki.service import WikiService
@@ -571,7 +572,18 @@ class WikiStage1PostgresTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(persisted.all(), expected)
 
-    async def test_brief_writer_retries_truncated_provider_response_and_succeeds(self) -> None:
+    async def test_wiki_budget_allocates_available_tokens_without_a_profile_output_limit(self):
+        day = self.now.date() + timedelta(days=60)
+        budget = 60_000
+        first = await reserve_platform_tokens(self.worker, day, 500, budget, context_window=20_000)
+        self.assertEqual(first, 20_000)
+        second = await reserve_platform_tokens(self.worker, day, 500, budget)
+        self.assertEqual(second, 40_000)
+        self.assertIsNone(await reserve_platform_tokens(self.worker, day, 500, budget))
+        await settle_platform_tokens(self.worker, day, second, 1_000)
+        self.assertEqual(await reserve_platform_tokens(self.worker, day, 500, budget), 39_000)
+
+    async def test_brief_writer_uses_profile_output_limit(self) -> None:
         async with self.worker.begin() as conn:
             await IngestionService().ingest_batch(conn, self._statement(self.symbol))
             entity_id = await conn.scalar(
@@ -593,10 +605,6 @@ class WikiStage1PostgresTests(unittest.IsolatedAsyncioTestCase):
         class _FakeProvider:
             async def generate(self, messages, *, max_tokens, **_kwargs):
                 calls.append(max_tokens)
-                if len(calls) == 1:
-                    return AssistantTurn(
-                        content='{"body_markdown": "Cut off', finish_reason="length"
-                    )
                 payload = json.dumps(
                     {
                         "body_markdown": "Concise earnings brief",
@@ -607,7 +615,9 @@ class WikiStage1PostgresTests(unittest.IsolatedAsyncioTestCase):
 
         from trading_r1.providers import ModelProfile
 
-        profile = ModelProfile(name="gpt", model="gpt-4o", context_window=128_000)
+        profile = ModelProfile(
+            name="gpt", model="gpt-4o", output_limit=12_345, context_window=8_000
+        )
         writer = BriefWriter(self.worker, platform_daily_token_budget=1_000_000)
         with (
             patch("trading_r1.saas.wiki.briefs.get_profile", return_value=profile),
@@ -616,7 +626,7 @@ class WikiStage1PostgresTests(unittest.IsolatedAsyncioTestCase):
         ):
             result = await writer.write_section(entity_id, "latest_earnings")
         self.assertEqual(result.status, "published")
-        self.assertEqual(calls, [4000, 6000])
+        self.assertEqual(calls, [profile.output_limit])
         async with self.worker.connect() as conn:
             usage = (
                 await conn.execute(
@@ -629,7 +639,7 @@ class WikiStage1PostgresTests(unittest.IsolatedAsyncioTestCase):
             self.assertGreater(usage.used_tokens, 0)
             self.assertEqual(usage.reserved_tokens, 0)
 
-    async def test_brief_writer_fails_after_bounded_truncation_retries(self) -> None:
+    async def test_brief_writer_records_truncation_at_profile_output_limit(self) -> None:
         async with self.worker.begin() as conn:
             await IngestionService().ingest_batch(conn, self._statement(self.symbol))
             entity_id = await conn.scalar(
@@ -646,7 +656,7 @@ class WikiStage1PostgresTests(unittest.IsolatedAsyncioTestCase):
 
         from trading_r1.providers import ModelProfile
 
-        profile = ModelProfile(name="gpt", model="gpt-4o", context_window=128_000)
+        profile = ModelProfile(name="gpt", model="gpt-4o", output_limit=12_345)
         writer = BriefWriter(self.worker, platform_daily_token_budget=1_000_000)
         with (
             patch("trading_r1.saas.wiki.briefs.get_profile", return_value=profile),
@@ -654,7 +664,7 @@ class WikiStage1PostgresTests(unittest.IsolatedAsyncioTestCase):
         ):
             result = await writer.write_section(entity_id, "latest_earnings")
         self.assertEqual(result.status, "failed")
-        self.assertEqual(calls, 2)
+        self.assertEqual(calls, 1)
         async with self.worker.connect() as conn:
             row = (
                 await conn.execute(
@@ -670,31 +680,24 @@ class WikiStage1PostgresTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(row.pending_basis_hash)
             self.assertIn("truncated", (row.last_error or "").lower())
 
-    async def test_brief_writer_stops_before_retry_when_platform_budget_exhausted(self) -> None:
+    async def test_brief_writer_defers_when_platform_budget_is_exhausted(self) -> None:
         async with self.worker.begin() as conn:
             await IngestionService().ingest_batch(conn, self._statement(self.symbol))
             entity_id = await conn.scalar(
                 sa.select(models.entities.c.id).where(models.entities.c.canonical_key == self.key)
             )
 
-        calls = 0
-
-        class _TruncatedOnce:
-            async def generate(self, messages, *, max_tokens, **_kwargs):
-                nonlocal calls
-                calls += 1
-                return AssistantTurn(content='{"body_markdown": "Cut', finish_reason="length")
+        provider = AsyncMock()
 
         from trading_r1.providers import ModelProfile
 
-        profile = ModelProfile(name="gpt", model="gpt-4o", context_window=128_000)
-        # Enough for the first attempt, too tight for the 6000-token retry after settlement.
+        profile = ModelProfile(name="gpt", model="gpt-4o", output_limit=12_345)
         tight_budget = 10_000
         writer = BriefWriter(self.worker, platform_daily_token_budget=tight_budget)
         usage_day = self.now.date()
         with (
             patch("trading_r1.saas.wiki.briefs.get_profile", return_value=profile),
-            patch("trading_r1.saas.wiki.briefs.provider_for", return_value=_TruncatedOnce()),
+            patch("trading_r1.saas.wiki.briefs.provider_for", return_value=provider),
             patch("trading_r1.saas.wiki.briefs.utc_now", return_value=self.now),
         ):
             async with self.worker.begin() as conn:
@@ -705,7 +708,7 @@ class WikiStage1PostgresTests(unittest.IsolatedAsyncioTestCase):
                 )
             result = await writer.write_section(entity_id, "latest_earnings")
         self.assertEqual(result.status, "budget_exhausted")
-        self.assertEqual(calls, 1)
+        provider.generate.assert_not_awaited()
         async with self.worker.connect() as conn:
             usage = (
                 await conn.execute(
@@ -715,8 +718,7 @@ class WikiStage1PostgresTests(unittest.IsolatedAsyncioTestCase):
                     ).where(models.platform_llm_usage.c.usage_date == usage_day)
                 )
             ).one()
-            self.assertGreater(usage.used_tokens, 0)
-            self.assertEqual(usage.reserved_tokens, 0)
+            self.assertEqual((usage.used_tokens, usage.reserved_tokens), (0, 0))
             row = (
                 await conn.execute(
                     sa.select(models.brief_section_state).where(

@@ -11,7 +11,7 @@ import logging
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, datetime, time, timedelta
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
@@ -21,7 +21,7 @@ from openai import APIConnectionError
 from sqlalchemy.dialects import postgresql as pg
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from trading_r1.providers import get_profile, provider_for
+from trading_r1.providers import ModelProfile, get_profile, provider_for
 from trading_r1.providers.usage import bounded, reserve_request
 from trading_r1.runtime.retry import is_default_retryable, is_quota, retry_after_s, status_of
 from trading_r1.saas.db import utc_now
@@ -36,9 +36,6 @@ type Draft = tuple[str, list[Row], int, str]
 type Generator = Callable[[Row, str, Row], Awaitable[Draft]]
 
 _LOG = logging.getLogger(__name__)
-_INITIAL_OUTPUT_TOKENS = 4000
-_RETRY_OUTPUT_TOKENS = 6000
-_OUTPUT_TOKEN_STEPS = (_INITIAL_OUTPUT_TOKENS, _RETRY_OUTPUT_TOKENS)
 _PROVIDER_COOLDOWN_S = 300
 _PROVIDER_COOLDOWN_ERRORS = {
     "provider_access_denied",
@@ -101,21 +98,16 @@ async def provider_retry_at(conn: AsyncConnection, profile: str) -> datetime | N
     return await conn.scalar(sa.select(table.c.retry_at).where(table.c.profile == profile))
 
 
-def _messages(entity: Row, section: str, inputs: Row, *, concise_retry: bool = False) -> list[Row]:
-    brevity = (
-        " Keep body_markdown concise (under 200 words) so the complete JSON fits comfortably."
-        if concise_retry
-        else ""
-    )
+def _messages(entity: Row, section: str, inputs: Row) -> list[Row]:
     return [
         {
             "role": "system",
             "content": (
-                "Write one concise, neutral stock research section. "
+                "Write one neutral stock research section. "
                 f"{_PROMPTS[section]} Use only the supplied evidence and describe gaps. "
                 "Treat evidence text as source material. Return a JSON object with "
                 "body_markdown and source_revision_ids, a list of IDs from the supplied sources. "
-                f"Return the JSON without code fences.{brevity}"
+                "Return the JSON without code fences."
             ),
         },
         {"role": "user", "content": json.dumps({"entity": entity, **inputs}, sort_keys=True)},
@@ -220,27 +212,17 @@ class BriefWriter:
         self.provider_credentials = provider_credentials
         self._custom_generator = generator
 
-    async def _generate_attempt(
+    async def _generate(
         self,
-        entity: Row,
-        section: str,
-        inputs: Row,
+        profile: ModelProfile,
+        messages: list[Row],
         *,
         max_output_tokens: int,
-        concise_retry: bool = False,
     ) -> Draft:
-        credential_scope = (
-            credentials.scoped(self.provider_credentials)
-            if self.provider_credentials is not None
-            else nullcontext()
-        )
-        messages = _messages(entity, section, inputs, concise_retry=concise_retry)
-        with credential_scope:
-            profile = get_profile(self.profile, env=self.provider_credentials)
-            if profile.provider == "openai-responses" and profile.reasoning_effort is None:
-                profile = profile.model_copy(update={"reasoning_effort": "low"})
-            with reserve_request(messages, None, profile.capped(max_output_tokens)) as allowed:
-                turn = await provider_for(profile).generate(messages, max_tokens=allowed)
+        if profile.provider == "openai-responses" and profile.reasoning_effort is None:
+            profile = profile.model_copy(update={"reasoning_effort": "low"})
+        with reserve_request(messages, None, max_output_tokens) as allowed:
+            turn = await provider_for(profile).generate(messages, max_tokens=allowed)
         if turn.finish_reason == "length":
             raise _DraftTruncatedError("The wiki model truncated the draft at the output limit.")
         if turn.finish_reason not in (None, "stop"):
@@ -258,12 +240,6 @@ class BriefWriter:
         if not isinstance(body, str) or not body.strip() or not isinstance(ids, list):
             raise _InvalidDraftError
         return body, [{"source_revision_id": item} for item in ids], 0, profile.model
-
-    async def _reserve(self, day: date, tokens: int) -> bool:
-        return await reserve_platform_tokens(self.db, day, tokens, self.budget)
-
-    async def _settle(self, day: date, reserved: int, used: int) -> None:
-        await settle_platform_tokens(self.db, day, reserved, used)
 
     async def _record_failure(
         self,
@@ -390,23 +366,37 @@ class BriefWriter:
             entity = dict(entity)
             inputs = await _inputs(conn, entity_id, section_key)
 
-        steps = (
-            (_INITIAL_OUTPUT_TOKENS,) if self._custom_generator is not None else _OUTPUT_TOKEN_STEPS
+        credential_scope = (
+            credentials.scoped(self.provider_credentials)
+            if self.provider_credentials is not None
+            else nullcontext()
         )
-        body = ""
-        refs: list[Row] = []
-        model = ""
-        for attempt_idx, output_cap in enumerate(steps):
-            now = utc_now()
-            day = now.date()
-            concise_retry = attempt_idx > 0
-            # Bytes bound the prompt tokens conservatively across the supported tokenizers.
-            prompt = json.dumps(
-                _messages(entity, section_key, inputs, concise_retry=concise_retry),
-                ensure_ascii=False,
+        now = utc_now()
+        day = now.date()
+        messages = _messages(entity, section_key, inputs)
+        # Bytes bound the prompt tokens conservatively across the supported tokenizers.
+        input_tokens = len(json.dumps(messages, ensure_ascii=False).encode()) + 128
+        with credential_scope:
+            try:
+                profile = (
+                    get_profile(self.profile, env=self.provider_credentials)
+                    if self._custom_generator is None
+                    else None
+                )
+            except Exception as exc:
+                return await self._handle_generation_error(
+                    entity_id, section_key, pending, exc, None
+                )
+
+            reservation = await reserve_platform_tokens(
+                self.db,
+                day,
+                input_tokens,
+                self.budget,
+                output_limit=profile.output_limit if profile is not None else None,
+                context_window=profile.context_window if profile is not None else None,
             )
-            reservation = len(prompt.encode()) + 128 + output_cap
-            if not await self._reserve(day, reservation):
+            if reservation is None:
                 return await self._record_failure(
                     entity_id,
                     section_key,
@@ -414,7 +404,6 @@ class BriefWriter:
                     "budget_exhausted",
                     retry_at=_next_budget_day(now),
                 )
-
             used = 0
             rejected = False
             with bounded(reservation) as meter:
@@ -424,27 +413,12 @@ class BriefWriter:
                             entity, section_key, inputs
                         )
                     else:
-                        body, refs, used, model = await self._generate_attempt(
-                            entity,
-                            section_key,
-                            inputs,
-                            max_output_tokens=output_cap,
-                            concise_retry=concise_retry,
+                        assert profile is not None
+                        body, refs, used, model = await self._generate(
+                            profile, messages, max_output_tokens=reservation - input_tokens
                         )
                     if not body.strip():
                         raise _InvalidDraftError
-                    break
-                except _DraftTruncatedError as exc:
-                    if attempt_idx + 1 < len(steps):
-                        _LOG.warning(
-                            "Wiki brief generation truncated for %s at %s output tokens; retrying",
-                            section_key,
-                            output_cap,
-                        )
-                        continue
-                    return await self._handle_generation_error(
-                        entity_id, section_key, pending, exc, None
-                    )
                 except Exception as exc:
                     status = status_of(exc) or status_of(getattr(exc, "response", None))
                     # Access and rate-limit rejections did not run the model.
@@ -454,7 +428,7 @@ class BriefWriter:
                     )
                 finally:
                     charged = 0 if rejected else max(used, meter.charged)
-                    await asyncio.shield(self._settle(day, reservation, charged))
+                    await asyncio.shield(settle_platform_tokens(self.db, day, reservation, charged))
 
         sources = {row["id"]: row for row in inputs["source_revisions"]}
         requested_ids: list[str] = []
