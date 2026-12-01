@@ -36,8 +36,8 @@ type Draft = tuple[str, list[Row], int, str]
 type Generator = Callable[[Row, str, Row], Awaitable[Draft]]
 
 _LOG = logging.getLogger(__name__)
-_INITIAL_OUTPUT_TOKENS = 1200
-_RETRY_OUTPUT_TOKENS = 2400
+_INITIAL_OUTPUT_TOKENS = 4000
+_RETRY_OUTPUT_TOKENS = 6000
 _OUTPUT_TOKEN_STEPS = (_INITIAL_OUTPUT_TOKENS, _RETRY_OUTPUT_TOKENS)
 _PROVIDER_COOLDOWN_S = 300
 _PROVIDER_COOLDOWN_ERRORS = {

@@ -18,12 +18,13 @@ from tests.saas_pg_helpers import provision_test_workspace, setup_test_postgres
 from trading_r1.contract.spec import ToolError
 from trading_r1.providers import ModelProfile
 from trading_r1.providers.base import AssistantTurn
+from trading_r1.providers.usage import _estimate_input_tokens, record
 from trading_r1.saas.app import create_hosted_app
 from trading_r1.saas.config import DEFAULT_WIKI_NEWS_FEEDS, HostedConfig
 from trading_r1.saas.db import create_hosted_async_engine, normalize_sqlalchemy_url, utc_now
 from trading_r1.saas.wiki import adapters, jobs, models, query
 from trading_r1.saas.wiki.briefs import BriefResult
-from trading_r1.saas.wiki.clustering import EventClusterer
+from trading_r1.saas.wiki.clustering import EventClusterer, _messages
 from trading_r1.saas.wiki.crawler import (
     FeedFetchResult,
     NewsCrawlSummary,
@@ -132,23 +133,60 @@ class WikiStage3UnitTests(unittest.IsolatedAsyncioTestCase):
         failing_db.dispose.assert_awaited_once()
 
     async def test_clustering_retries_truncation_with_a_larger_output_allowance(self):
-        provider = AsyncMock()
-        provider.generate.side_effect = [
-            AssistantTurn(content="", finish_reason="length"),
-            AssistantTurn(content='{"clusters": [], "entity_links": []}'),
-        ]
         profile = ModelProfile(name="gpt", model="test-model", context_window=128_000)
+        estimated_input = _estimate_input_tokens(_messages({}), None)
+        reported_input = estimated_input + 7_000
+
+        async def generate(_messages, *, max_tokens):
+            if max_tokens == 1200:
+                record(profile.name, reported_input, max_tokens)
+                return AssistantTurn(finish_reason="length")
+            record(profile.name, reported_input, 20)
+            return AssistantTurn(content='{"clusters": [], "entity_links": []}')
+
+        provider = Mock(generate=AsyncMock(side_effect=generate))
+        clusterer = EventClusterer(AsyncMock(), platform_daily_token_budget=100_000)
         with (
             patch("trading_r1.saas.wiki.clustering.get_profile", return_value=profile),
             patch("trading_r1.saas.wiki.clustering.provider_for", return_value=provider),
+            patch(
+                "trading_r1.saas.wiki.clustering.reserve_platform_tokens", return_value=True
+            ) as reserve,
+            patch("trading_r1.saas.wiki.clustering.settle_platform_tokens") as settle,
         ):
-            response, _ = await EventClusterer(
-                AsyncMock(), platform_daily_token_budget=100_000
-            )._classify({})
+            response, _ = await clusterer._classify({})
         self.assertEqual(response, {"clusters": [], "entity_links": []})
         self.assertEqual(
             [call.kwargs["max_tokens"] for call in provider.generate.await_args_list], [1200, 4800]
         )
+        first_reservation, retry_reservation = [call.args[2] for call in reserve.await_args_list]
+        self.assertGreater(first_reservation, estimated_input + 1200)
+        self.assertEqual(retry_reservation, reported_input + 4800)
+        self.assertEqual(
+            [call.args[2:] for call in settle.await_args_list],
+            [(first_reservation, reported_input + 1200), (retry_reservation, reported_input + 20)],
+        )
+
+    async def test_clustering_respects_the_daily_budget_at_retry(self):
+        profile = ModelProfile(name="gpt", model="test-model")
+        provider = Mock(generate=AsyncMock(return_value=AssistantTurn(finish_reason="length")))
+        candidate = {"id": "fixture", "title": "Headline", "summary": "", "event_at": None}
+        clusterer = EventClusterer(AsyncMock(), platform_daily_token_budget=100_000)
+        with (
+            patch.object(clusterer, "_load_batch", return_value=({}, [candidate], [], [])),
+            patch.object(clusterer, "_publish") as publish,
+            patch("trading_r1.saas.wiki.clustering.get_profile", return_value=profile),
+            patch("trading_r1.saas.wiki.clustering.provider_for", return_value=provider),
+            patch(
+                "trading_r1.saas.wiki.clustering.reserve_platform_tokens", side_effect=[True, False]
+            ),
+            patch("trading_r1.saas.wiki.clustering.settle_platform_tokens") as settle,
+        ):
+            result = await clusterer.cluster_recent()
+        self.assertEqual(result.status, "budget_exhausted")
+        provider.generate.assert_awaited_once()
+        settle.assert_awaited_once()
+        publish.assert_not_awaited()
 
     def test_config_defaults_and_env_overrides(self) -> None:
         cfg = HostedConfig.from_env({})

@@ -616,8 +616,7 @@ class WikiStage1PostgresTests(unittest.IsolatedAsyncioTestCase):
         ):
             result = await writer.write_section(entity_id, "latest_earnings")
         self.assertEqual(result.status, "published")
-        self.assertEqual(len(calls), 2)
-        self.assertGreater(calls[1], calls[0])
+        self.assertEqual(calls, [4000, 6000])
         async with self.worker.connect() as conn:
             usage = (
                 await conn.execute(
@@ -689,8 +688,8 @@ class WikiStage1PostgresTests(unittest.IsolatedAsyncioTestCase):
         from trading_r1.providers import ModelProfile
 
         profile = ModelProfile(name="gpt", model="gpt-4o", context_window=128_000)
-        # Enough for the 1200-token initial attempt (~4.5k-5.5k), too tight for a second attempt.
-        tight_budget = 6_500
+        # Enough for the first attempt, too tight for the 6000-token retry after settlement.
+        tight_budget = 10_000
         writer = BriefWriter(self.worker, platform_daily_token_budget=tight_budget)
         usage_day = self.now.date()
         with (

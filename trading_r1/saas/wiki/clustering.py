@@ -8,8 +8,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Awaitable, Callable, Mapping
-from contextlib import nullcontext
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -22,7 +22,14 @@ from sqlalchemy.dialects import postgresql as pg
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from trading_r1.providers import get_profile, provider_for
-from trading_r1.providers.usage import _estimate_input_tokens, bounded, reserve_request
+from trading_r1.providers.usage import (
+    TokenBudget,
+    TokenBudgetExceeded,
+    _estimate_input_tokens,
+    bounded,
+    captured,
+    reserve_request,
+)
 from trading_r1.saas.db import utc_now
 from trading_r1.saas.wiki import models as db
 from trading_r1.saas.wiki.budget import reserve_platform_tokens, settle_platform_tokens
@@ -112,7 +119,20 @@ class EventClusterer:
         self.profile = wiki_model_profile
         self.budget = platform_daily_token_budget
         self.provider_credentials = provider_credentials
-        self.classifier = classifier or self._classify
+        self.classifier = classifier
+
+    @asynccontextmanager
+    async def _reserve(self, reservation: int) -> AsyncIterator[TokenBudget]:
+        day = utc_now().date()
+        if not await reserve_platform_tokens(self.db, day, reservation, self.budget):
+            raise TokenBudgetExceeded("The platform wiki token budget is exhausted.")
+        with bounded(reservation) as meter:
+            try:
+                yield meter
+            finally:
+                await asyncio.shield(
+                    settle_platform_tokens(self.db, day, reservation, meter.charged)
+                )
 
     async def _classify(self, payload: Row) -> ClusterDecision:
         credential_scope = (
@@ -121,15 +141,25 @@ class EventClusterer:
             else nullcontext()
         )
         messages = _messages(payload)
+        # A byte bound protects the daily budget before the provider reports usage.
+        input_tokens = len(json.dumps(messages, ensure_ascii=False).encode()) + 128
         with credential_scope:
             profile = get_profile(self.profile, env=self.provider_credentials)
             if profile.provider == "openai-responses" and profile.reasoning_effort is None:
                 profile = profile.model_copy(update={"reasoning_effort": "low"})
             for output_tokens in _OUTPUT_STEPS:
-                with reserve_request(messages, None, profile.capped(output_tokens)) as allowed:
-                    turn = await provider_for(profile).generate(messages, max_tokens=allowed)
+                output_cap = profile.capped(output_tokens)
+                async with self._reserve(input_tokens + output_cap):
+                    with (
+                        captured() as usage,
+                        reserve_request(messages, None, output_cap) as allowed,
+                    ):
+                        turn = await provider_for(profile).generate(messages, max_tokens=allowed)
                 if turn.finish_reason != "length":
                     break
+                # The retry sends the same prompt. Reserve for its observed input size.
+                if usage and (reported_input := usage[-1]["prompt_tokens"]):
+                    input_tokens = max(_estimate_input_tokens(messages, None), reported_input)
         if turn.finish_reason != "stop":
             raise ValueError("The clustering model did not complete its response.")
         content = turn.content.strip()
@@ -284,33 +314,30 @@ class EventClusterer:
             return ClusterResult("noop")
         payload = self._payload(candidates, anchors, entity_rows)
         now = utc_now()
-        day = now.date()
-        input_tokens = _estimate_input_tokens(_messages(payload), None)
-        reservation = input_tokens * len(_OUTPUT_STEPS) + sum(_OUTPUT_STEPS)
-        if not await reserve_platform_tokens(self.db, day, reservation, self.budget):
+        try:
+            if self.classifier is None:
+                raw_decision, _ = await self._classify(payload)
+            else:
+                input_tokens = _estimate_input_tokens(_messages(payload), None)
+                reservation = input_tokens * len(_OUTPUT_STEPS) + sum(_OUTPUT_STEPS)
+                async with self._reserve(reservation) as meter:
+                    raw_decision, used = await self.classifier(payload)
+                    meter.charged = max(used, meter.charged)
+            decision = ClusterResponse.model_validate(raw_decision)
+        except TokenBudgetExceeded:
             return ClusterResult("budget_exhausted")
-
-        used = 0
-        with bounded(reservation) as meter:
-            try:
-                raw_decision, used = await self.classifier(payload)
-                decision = ClusterResponse.model_validate(raw_decision)
-            except Exception as exc:
-                _LOG.warning("Wiki news clustering failed (%s)", type(exc).__name__)
-                async with self.db.begin() as conn:
-                    await _upsert_cluster_coverage(
-                        conn,
-                        checked_at=now,
-                        cursor_state=cursor,
-                        status="error",
-                        error_code="wiki_cluster_failed",
-                        error_message="The wiki clustering model could not group events.",
-                    )
-                return ClusterResult("failed")
-            finally:
-                await asyncio.shield(
-                    settle_platform_tokens(self.db, day, reservation, max(used, meter.charged))
+        except Exception as exc:
+            _LOG.warning("Wiki news clustering failed (%s)", type(exc).__name__)
+            async with self.db.begin() as conn:
+                await _upsert_cluster_coverage(
+                    conn,
+                    checked_at=now,
+                    cursor_state=cursor,
+                    status="error",
+                    error_code="wiki_cluster_failed",
+                    error_message="The wiki clustering model could not group events.",
                 )
+            return ClusterResult("failed")
 
         return await self._publish(decision, candidates, anchors, entity_rows, cursor, now)
 
