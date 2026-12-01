@@ -133,6 +133,7 @@ export function App() {
 
   let streamAbort: AbortController | null = null;
   let workspaceLoadGen = 0;
+  let sessionsPollGen = 0;
   let ideaLoadGen = 0;
   let sessionLoadGen = 0;
   let sourcesLoadGen = 0;
@@ -460,6 +461,13 @@ export function App() {
             setSessionRuns((prev) =>
               prev.map((r) => (r.id === runId && r.status === "queued" ? { ...r, status: "running" } : r)),
             );
+            setSessions((prev) =>
+              prev.map((s) =>
+                s.id === sessionId && s.latest_run?.id === runId
+                  ? { ...s, latest_run: { ...s.latest_run, status: "running" } }
+                  : s,
+              ),
+            );
           }
         } else if (frame.kind === "plan" && Array.isArray(frame.data.items)) {
           setLivePlanByRun((prev) => ({
@@ -599,6 +607,42 @@ export function App() {
       sessionLoadGen += 1;
       resetSessionState();
     }
+  });
+
+  // The sidebar renders the listSessions snapshot. Runs advance on the server with
+  // no stream on this page, so poll while any listed run is still queued or running.
+  const anyRunActive = createMemo(() =>
+    sessions().some(
+      (s) => s.latest_run?.status === "queued" || s.latest_run?.status === "running",
+    ),
+  );
+
+  createEffect(() => {
+    const u = user();
+    const wid = currentWorkspaceId();
+    if (!u || !wid || !anyRunActive()) {
+      return;
+    }
+    const gen = ++sessionsPollGen;
+    const timer = window.setInterval(() => {
+      void listSessions(wid)
+        .then((list) => {
+          if (gen === sessionsPollGen && wid === currentWorkspaceId()) {
+            setSessions(list);
+          }
+        })
+        .catch((err) => {
+          if (err instanceof ApiError && err.status === 401) {
+            markUnauthorized();
+          }
+        });
+    }, 4000);
+    onCleanup(() => {
+      window.clearInterval(timer);
+      if (gen === sessionsPollGen) {
+        sessionsPollGen += 1;
+      }
+    });
   });
 
   async function onAuthenticated(auth: AuthResponse) {
