@@ -41,6 +41,7 @@ _RETRY_OUTPUT_TOKENS = 2400
 _OUTPUT_TOKEN_STEPS = (_INITIAL_OUTPUT_TOKENS, _RETRY_OUTPUT_TOKENS)
 _PROVIDER_COOLDOWN_S = 300
 _PROVIDER_COOLDOWN_ERRORS = {
+    "provider_access_denied",
     "provider_rate_limited",
     "provider_quota_exhausted",
     "provider_unavailable",
@@ -48,6 +49,7 @@ _PROVIDER_COOLDOWN_ERRORS = {
 _FAILURE_MESSAGES = {
     "budget_exhausted": "The platform wiki token budget is exhausted.",
     "provider_cooldown": "Wiki brief generation is waiting for the model provider.",
+    "provider_access_denied": "The wiki model provider denied access.",
     "provider_rate_limited": "The wiki model provider is rate limiting requests.",
     "provider_quota_exhausted": "The wiki model provider quota is exhausted.",
     "provider_unavailable": "The wiki model provider is temporarily unavailable.",
@@ -314,8 +316,11 @@ class BriefWriter:
             retry_at = _next_budget_day(now)
         elif status == 429:
             code = "provider_rate_limited"
-            delay = max(_PROVIDER_COOLDOWN_S, retry_after_s(exc, cap_s=86_400) or 0)
+            delay = max(_PROVIDER_COOLDOWN_S, retry_after_s(exc, cap_s=86_400, now=now) or 0)
             retry_at = now + timedelta(seconds=delay)
+        elif status in (401, 403):
+            code = "provider_access_denied"
+            retry_at = now + timedelta(seconds=_PROVIDER_COOLDOWN_S)
         elif is_default_retryable(exc) or isinstance(exc, TransportError | APIConnectionError):
             code = "provider_unavailable"
             retry_at = now + timedelta(seconds=_PROVIDER_COOLDOWN_S)
@@ -442,8 +447,8 @@ class BriefWriter:
                     )
                 except Exception as exc:
                     status = status_of(exc) or status_of(getattr(exc, "response", None))
-                    # A known 429 rejected the request. There is no completion to charge.
-                    rejected = status == 429
+                    # Access and rate-limit rejections did not run the model.
+                    rejected = status in (401, 403, 429)
                     return await self._handle_generation_error(
                         entity_id, section_key, pending, exc, status
                     )

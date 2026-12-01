@@ -9,13 +9,14 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from decimal import Decimal
+from email.utils import format_datetime
 from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
 
 import httpx
 import sqlalchemy as sa
 from dbos import DBOSClient
-from openai import RateLimitError
+from openai import APIStatusError, RateLimitError
 from sqlalchemy.exc import IntegrityError, ProgrammingError
 
 from tests.saas_pg_helpers import provision_test_workspace, setup_test_postgres
@@ -766,8 +767,13 @@ class WikiStage1PostgresTests(unittest.IsolatedAsyncioTestCase):
             )
 
         profile = ModelProfile(name=self.symbol, model="gpt-4o", context_window=128_000)
+        # Use an isolated budget date so this test also verifies exact settlement.
+        now = (self.now + timedelta(days=3650)).replace(microsecond=0)
+        deadline = now + timedelta(hours=1)
         response = httpx.Response(
-            429, headers={"Retry-After": "600"}, request=httpx.Request("POST", "https://model.test")
+            429,
+            headers={"Retry-After": format_datetime(deadline, usegmt=True)},
+            request=httpx.Request("POST", "https://model.test"),
         )
         provider = AsyncMock()
         provider.generate.side_effect = RateLimitError(
@@ -776,8 +782,6 @@ class WikiStage1PostgresTests(unittest.IsolatedAsyncioTestCase):
         writer = BriefWriter(
             self.worker, wiki_model_profile=profile.name, platform_daily_token_budget=1_000_000
         )
-        # Use an isolated budget date so this test also verifies exact settlement.
-        now = self.now + timedelta(days=3650)
         with (
             patch("trading_r1.saas.wiki.briefs.get_profile", return_value=profile),
             patch("trading_r1.saas.wiki.briefs.provider_for", return_value=provider),
@@ -811,7 +815,7 @@ class WikiStage1PostgresTests(unittest.IsolatedAsyncioTestCase):
                     models.brief_section_state.c.section_key == "latest_earnings",
                 )
             )
-        self.assertEqual(retry_at, now + timedelta(minutes=10))
+        self.assertEqual(retry_at, deadline)
         config = HostedConfig(database_url=self._worker_url, wiki_brief_model_profile=profile.name)
         client = AsyncMock()
         with patch(
@@ -825,6 +829,68 @@ class WikiStage1PostgresTests(unittest.IsolatedAsyncioTestCase):
             (str(entity_id), "latest_earnings", limited.pending_basis_hash),
             [call.args[1:] for call in client.enqueue_async.await_args_list],
         )
+
+    async def test_brief_retries_same_evidence_after_provider_access_is_restored(self) -> None:
+        from trading_r1.providers import ModelProfile
+
+        async with self.worker.begin() as conn:
+            await IngestionService().ingest_batch(conn, self._statement(self.symbol))
+            entity_id = await conn.scalar(
+                sa.select(models.entities.c.id).where(models.entities.c.canonical_key == self.key)
+            )
+
+        profile = ModelProfile(name=self.symbol, model="gpt-4o", context_window=128_000)
+        writer = BriefWriter(
+            self.worker, wiki_model_profile=profile.name, platform_daily_token_budget=1_000_000
+        )
+        now = self.now + timedelta(days=3600)
+        provider = AsyncMock()
+        with (
+            patch("trading_r1.saas.wiki.briefs.get_profile", return_value=profile),
+            patch("trading_r1.saas.wiki.briefs.provider_for", return_value=provider),
+            patch("trading_r1.saas.wiki.briefs.utc_now", return_value=now) as clock,
+        ):
+            basis = None
+            for status in (401, 403):
+                response = httpx.Response(
+                    status, request=httpx.Request("POST", "https://model.test")
+                )
+                provider.generate.side_effect = APIStatusError(
+                    "Denied", response=response, body=None
+                )
+                result = await writer.write_section(entity_id, "latest_earnings", basis)
+                self.assertEqual(
+                    (result.status, result.error_code), ("deferred", "provider_access_denied")
+                )
+                basis = result.pending_basis_hash
+                blocked = await writer.write_section(entity_id, "latest_earnings", basis)
+                self.assertEqual(blocked.status, "deferred")
+                clock.return_value += timedelta(minutes=5)
+            self.assertEqual(provider.generate.await_count, 2)
+            usage_table = models.platform_llm_usage
+            async with self.worker.connect() as conn:
+                usage = (
+                    await conn.execute(
+                        sa.select(usage_table).where(usage_table.c.usage_date == now.date())
+                    )
+                ).one()
+            self.assertEqual((usage.used_tokens, usage.reserved_tokens), (0, 0))
+
+            def generate(messages, **kwargs):
+                inputs = json.loads(messages[-1]["content"])
+                return AssistantTurn(
+                    content=json.dumps(
+                        {
+                            "body_markdown": "Recovered earnings brief",
+                            "source_revision_ids": [inputs["source_revisions"][0]["id"]],
+                        }
+                    )
+                )
+
+            provider.generate.side_effect = generate
+            recovered = await writer.write_section(entity_id, "latest_earnings", basis)
+            self.assertEqual(recovered.status, "published")
+            self.assertEqual(provider.generate.await_count, 3)
 
     async def test_brief_writer_rejects_invalid_or_missing_citations_without_publishing(
         self,
