@@ -6,25 +6,17 @@ from __future__ import annotations
 import asyncio
 import unittest
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import UUID
 
 import httpx
 import sqlalchemy as sa
-from dbos import DBOS, DBOSClient
 
 from tests.saas_pg_helpers import provision_test_workspace, setup_test_postgres
 from trading_r1.contract.spec import ToolError
-from trading_r1.providers import ModelProfile
-from trading_r1.providers.base import AssistantTurn
-from trading_r1.providers.usage import record
-from trading_r1.saas.app import create_hosted_app
 from trading_r1.saas.config import DEFAULT_WIKI_NEWS_FEEDS, HostedConfig
-from trading_r1.saas.db import create_hosted_async_engine, normalize_sqlalchemy_url, utc_now
-from trading_r1.saas.wiki import adapters, jobs, models, query
-from trading_r1.saas.wiki.briefs import BriefResult
-from trading_r1.saas.wiki.clustering import EventClusterer
+from trading_r1.saas.db import create_hosted_async_engine, utc_now
+from trading_r1.saas.wiki import adapters, jobs, models
 from trading_r1.saas.wiki.crawler import (
     FeedFetchResult,
     NewsCrawlSummary,
@@ -32,11 +24,9 @@ from trading_r1.saas.wiki.crawler import (
     crawl_news_feeds,
     fetch_rss_feed,
     parse_rss_feed,
-    run_periodic_bist_fetch,
 )
 from trading_r1.saas.wiki.freshness import is_coverage_fresh
 from trading_r1.saas.wiki.ingestion import EntityInput, IngestBatch, IngestionService
-from trading_r1.saas.worker import start_worker_async, stop_worker_async
 from trading_r1.tools.web.visit_fetch import FetchedPage
 
 RSS_FIXTURE = """<?xml version="1.0" encoding="UTF-8"?>
@@ -64,7 +54,7 @@ RSS_FIXTURE = """<?xml version="1.0" encoding="UTF-8"?>
 
 class WikiStage3UnitTests(unittest.IsolatedAsyncioTestCase):
     async def test_scheduled_news_crawl_uses_the_live_feed_clock(self):
-        config = HostedConfig(database_url="postgresql://test", wiki_news_tier2_enabled=False)
+        config = HostedConfig(database_url="postgresql://test")
         db = Mock(dispose=AsyncMock())
         scheduled_at = datetime(2026, 11, 30, tzinfo=UTC)
         with (
@@ -94,7 +84,7 @@ class WikiStage3UnitTests(unittest.IsolatedAsyncioTestCase):
 
             return decorate
 
-        sources = Mock(refresh_subject=AsyncMock(return_value=None), enqueue_dirty=AsyncMock())
+        sources = Mock(refresh_subject=AsyncMock(return_value=None))
         database = Mock(dispose=AsyncMock())
         with (
             patch.object(jobs.DBOS, "step", side_effect=register),
@@ -112,13 +102,9 @@ class WikiStage3UnitTests(unittest.IsolatedAsyncioTestCase):
         deadline = sources.refresh_subject.await_args.args[2]
         self.assertGreaterEqual(deadline, before + 60)
         self.assertLessEqual(deadline, after + 60)
-        sources.enqueue_dirty.assert_awaited_once_with({"XIST:TEST"})
         database.dispose.assert_awaited_once()
 
-        failing_sources = Mock(
-            refresh_subject=AsyncMock(side_effect=RuntimeError("boom")),
-            enqueue_dirty=AsyncMock(),
-        )
+        failing_sources = Mock(refresh_subject=AsyncMock(side_effect=RuntimeError("boom")))
         failing_db = Mock(dispose=AsyncMock())
         with (
             patch.object(jobs.DBOS, "step", side_effect=register),
@@ -129,40 +115,11 @@ class WikiStage3UnitTests(unittest.IsolatedAsyncioTestCase):
             jobs.register_refresh_workflow(HostedConfig(database_url="postgresql://test"))
             with self.assertRaisesRegex(RuntimeError, "boom"):
                 await registered["qua_wiki_refresh_sources"](["XIST:TEST"], "financial_statements")
-        failing_sources.enqueue_dirty.assert_not_awaited()
         failing_db.dispose.assert_awaited_once()
-
-    async def test_clustering_uses_profile_output_limit_and_settles_reported_usage(self):
-        profile = ModelProfile(name="gpt", model="test-model", output_limit=12_345)
-
-        async def generate(_messages, *, max_tokens):
-            self.assertEqual(max_tokens, profile.output_limit)
-            record(profile.name, 100, 20)
-            return AssistantTurn(content='{"clusters": [], "entity_links": []}')
-
-        clusterer = EventClusterer(AsyncMock(), platform_daily_token_budget=100_000)
-        with (
-            patch("trading_r1.saas.wiki.clustering.get_profile", return_value=profile),
-            patch(
-                "trading_r1.saas.wiki.clustering.provider_for", return_value=Mock(generate=generate)
-            ),
-            patch(
-                "trading_r1.saas.wiki.clustering.reserve_platform_tokens",
-                side_effect=lambda _db, _day, input_tokens, _budget, *, output_limit, **_: (
-                    input_tokens + output_limit
-                ),
-            ) as reserve,
-            patch("trading_r1.saas.wiki.clustering.settle_platform_tokens") as settle,
-        ):
-            response, _ = await clusterer._classify({"candidates": []})
-        self.assertEqual(response, {"clusters": [], "entity_links": []})
-        reservation = reserve.await_args.args[2] + profile.output_limit
-        self.assertEqual(settle.await_args.args[2:], (reservation, 120))
 
     def test_config_defaults_and_env_overrides(self) -> None:
         cfg = HostedConfig.from_env({})
         self.assertFalse(cfg.wiki_crawl_enabled)
-        self.assertTrue(cfg.wiki_news_tier2_enabled)
         self.assertEqual(cfg.wiki_news_feeds, DEFAULT_WIKI_NEWS_FEEDS)
         self.assertEqual(
             cfg.wiki_news_feeds,
@@ -178,14 +135,12 @@ class WikiStage3UnitTests(unittest.IsolatedAsyncioTestCase):
         custom = HostedConfig.from_env(
             {
                 "QUA_SAAS_WIKI_CRAWL_ENABLED": "true",
-                "QUA_SAAS_WIKI_NEWS_TIER2_ENABLED": "false",
                 "QUA_SAAS_WIKI_NEWS_FEEDS": "https://a.test/1.rss, https://b.test/2.rss",
                 "QUA_SAAS_WIKI_NEWS_POLL_CRON": "*/5 * * * *",
                 "QUA_SAAS_WIKI_PERIODIC_FETCH_CRON": "0 19 * * 1-5",
             }
         )
         self.assertTrue(custom.wiki_crawl_enabled)
-        self.assertFalse(custom.wiki_news_tier2_enabled)
         self.assertEqual(custom.wiki_news_feeds, ("https://a.test/1.rss", "https://b.test/2.rss"))
         self.assertEqual(custom.wiki_news_poll_cron, "*/5 * * * *")
         self.assertEqual(custom.wiki_periodic_fetch_cron, "0 19 * * 1-5")
@@ -334,12 +289,10 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
             await conn.execute(models.event_sources.delete())
             await conn.execute(models.event_entities.delete())
             await conn.execute(models.events.delete())
-            await conn.execute(models.brief_section_state.delete())
-            await conn.execute(models.brief_sections.delete())
+            await conn.execute(models.dataset_cache.delete())
             await conn.execute(models.observations.delete())
             await conn.execute(models.universe_memberships.delete())
             await conn.execute(models.source_coverage.delete())
-            await conn.execute(models.platform_llm_usage.delete())
             await conn.execute(models.source_revisions.delete())
 
     async def _seed_entities(self) -> tuple[str, str]:
@@ -903,416 +856,3 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(src_rows), 6)
         self.assertEqual(sum(1 for row in src_rows if row["is_primary"]), 1)
         self.assertEqual(sum(1 for row in src_rows if not row["is_primary"]), 5)
-
-    async def test_tier2_clustering_merges_high_confidence_and_keeps_low_confidence_separate(
-        self,
-    ) -> None:
-        await self._reset_news_tables()
-        thyao, macro = await self._seed_entities()
-        # The lowercase ticker and suffixed macro name leave both links for Tier 2.
-        xml = """<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel>
-          <item>
-            <title>Havacilik vergisi gundemde</title>
-            <link>https://tr.investing.com/news/story-a</link>
-            <pubDate>Fri, 28 Nov 2026 09:10:00 GMT</pubDate>
-            <description>Yeni duzenleme thyao hisselerini etkileyebilir.</description>
-          </item>
-          <item>
-            <title>Ulastirma sektoru vergi taslagi</title>
-            <link>https://tr.investing.com/news/story-b</link>
-            <pubDate>Fri, 28 Nov 2026 09:20:00 GMT</pubDate>
-            <description>Bakanlik vergi taslagini paylasti.</description>
-          </item>
-          <item>
-            <title>TCMB faiz karari bekleniyor</title>
-            <link>https://tr.investing.com/news/story-c</link>
-            <pubDate>Fri, 28 Nov 2026 09:30:00 GMT</pubDate>
-            <description>Turkiye Enflasyon TUFEsi ekonomistlerin gundeminde.</description>
-          </item>
-        </channel></rss>"""
-
-        await crawl_news_feeds(
-            self.worker,
-            (DEFAULT_WIKI_NEWS_FEEDS[0],),
-            fetcher=lambda url, _: AsyncMock(
-                return_value=FeedFetchResult(
-                    feed_url=url,
-                    articles=tuple(parse_rss_feed(xml, feed_url=url, fetched_at=self.now)),
-                )
-            )(),
-            now=self.now,
-        )
-
-        async with self.worker.connect() as conn:
-            evs = {
-                row["title"]: str(row["id"])
-                for row in (await conn.execute(sa.select(models.events))).mappings()
-            }
-
-        id_a = evs["Havacilik vergisi gundemde"]
-        id_b = evs["Ulastirma sektoru vergi taslagi"]
-        id_c = evs["TCMB faiz karari bekleniyor"]
-
-        classifier = AsyncMock(
-            return_value=(
-                {
-                    "clusters": [
-                        {"target_event_id": id_a, "merge_event_ids": [id_b], "confidence": 0.91},
-                        {"target_event_id": id_a, "merge_event_ids": [id_c], "confidence": 0.65},
-                    ],
-                    "entity_links": [
-                        {
-                            "event_id": id_a,
-                            "entity_key": thyao,
-                            "role": "sector",
-                            "confidence": 0.88,
-                        },
-                        {
-                            "event_id": id_c,
-                            "entity_key": macro,
-                            "role": "macro",
-                            "confidence": 0.92,
-                        },
-                        {
-                            "event_id": id_c,
-                            "entity_key": thyao,
-                            "role": "mentioned",
-                            "confidence": 0.55,
-                        },
-                    ],
-                },
-                320,
-            )
-        )
-
-        clusterer = EventClusterer(
-            self.worker, platform_daily_token_budget=50_000, classifier=classifier
-        )
-        res = await clusterer.cluster_recent()
-        self.assertEqual(res.status, "clustered")
-        self.assertEqual(res.merged_count, 1)
-        self.assertEqual(res.linked_count, 2)
-        self.assertEqual(res.affected_entities, (thyao,))
-        classifier.assert_awaited_once()
-
-        async with self.worker.connect() as conn:
-            remaining = {
-                str(row["id"]): dict(row)
-                for row in (await conn.execute(sa.select(models.events))).mappings()
-            }
-            sources_a = (
-                await conn.execute(
-                    sa.select(models.event_sources).where(
-                        models.event_sources.c.event_id == UUID(id_a)
-                    )
-                )
-            ).all()
-            pending = (
-                (
-                    await conn.execute(
-                        sa.select(models.brief_section_state).where(
-                            models.brief_section_state.c.section_key == "recent_developments"
-                        )
-                    )
-                )
-                .mappings()
-                .all()
-            )
-            usage = (await conn.execute(sa.select(models.platform_llm_usage))).mappings().one()
-            obs_count = await conn.scalar(
-                sa.select(sa.func.count()).select_from(models.observations)
-            )
-
-        self.assertNotIn(id_b, remaining)
-        self.assertIn(id_a, remaining)
-        self.assertIn(id_c, remaining)
-        self.assertEqual(remaining[id_a]["grouping_tier"], "llm_clustered")
-        self.assertEqual(remaining[id_a]["confidence"], Decimal("0.91"))
-        self.assertEqual(remaining[id_c]["grouping_tier"], "deterministic")
-        self.assertEqual(len(sources_a), 2)
-        self.assertEqual(len(pending), 1)
-        self.assertIsNotNone(pending[0]["pending_basis_hash"])
-        self.assertEqual(usage["used_tokens"], 320)
-        self.assertEqual(usage["reserved_tokens"], 0)
-        self.assertEqual(obs_count, 0)
-
-        noop = await clusterer.cluster_recent()
-        self.assertEqual(noop.status, "noop")
-        self.assertEqual(classifier.await_count, 1)
-
-        exhausted = EventClusterer(
-            self.worker, platform_daily_token_budget=10, classifier=classifier
-        )
-        # Rewind watermark on test check to force candidate eligibility against tiny budget
-        async with self.worker.begin() as conn:
-            await conn.execute(
-                sa.update(models.source_coverage)
-                .where(models.source_coverage.c.data_family == "news_clustering")
-                .values(cursor_state={"last_clustered_commit_seq": 0})
-            )
-            await conn.execute(sa.update(models.events).values(cluster_reviewed_seq=None))
-        self.assertEqual((await exhausted.cluster_recent()).status, "budget_exhausted")
-
-    async def _cluster_articles(self, count):
-        await self._reset_news_tables()
-        await self._seed_entities()
-        feed = DEFAULT_WIKI_NEWS_FEEDS[0]
-        xml = (
-            "<rss><channel>"
-            + "".join(
-                f"<item><title>Development {i}</title><link>https://news.test/{i}</link>"
-                "<description>Shares of thyao are in focus.</description></item>"
-                for i in range(count)
-            )
-            + "</channel></rss>"
-        )
-        result = FeedFetchResult(
-            feed_url=feed, articles=tuple(parse_rss_feed(xml, feed_url=feed, fetched_at=self.now))
-        )
-        await crawl_news_feeds(
-            self.worker,
-            (feed,),
-            fetcher=AsyncMock(return_value=result),
-        )
-        return result
-
-    async def test_clustering_pages_every_event_in_a_single_commit(self):
-        await self._cluster_articles(30)
-        classifier = AsyncMock(return_value=({"clusters": [], "entity_links": []}, 1))
-        clusterer = EventClusterer(
-            self.worker, platform_daily_token_budget=100_000, classifier=classifier
-        )
-        await clusterer.cluster_recent()
-        await clusterer.cluster_recent()
-        await clusterer.cluster_recent()
-        batches = [call.args[0]["candidates"] for call in classifier.await_args_list]
-        self.assertEqual([len(batch) for batch in batches], [25, 5])
-        self.assertEqual(len({row["event_id"] for batch in batches for row in batch}), 30)
-
-    async def test_merged_articles_do_not_reappear_on_feed_replay(self):
-        result = await self._cluster_articles(2)
-        async with self.worker.connect() as conn:
-            ids = list((await conn.execute(sa.select(models.events.c.id))).scalars())
-        classifier = AsyncMock(
-            return_value=(
-                {
-                    "clusters": [
-                        {
-                            "target_event_id": str(ids[0]),
-                            "merge_event_ids": [str(ids[1])],
-                            "confidence": 0.95,
-                        }
-                    ],
-                    "entity_links": [],
-                },
-                1,
-            )
-        )
-        await EventClusterer(
-            self.worker, platform_daily_token_budget=100_000, classifier=classifier
-        ).cluster_recent()
-        replay = await crawl_news_feeds(
-            self.worker,
-            (result.feed_url,),
-            fetcher=AsyncMock(return_value=result),
-        )
-        self.assertEqual(replay.changed_commits, ())
-        async with self.worker.connect() as conn:
-            self.assertEqual(
-                await conn.scalar(sa.select(sa.func.count()).select_from(models.events)), 1
-            )
-            self.assertEqual(
-                await conn.scalar(sa.select(sa.func.count()).select_from(models.event_redirects)), 1
-            )
-
-    async def test_new_company_links_are_visible_after_the_previous_change_cutoff(self):
-        await self._cluster_articles(1)
-        async with self.worker.connect() as conn:
-            event = (await conn.execute(sa.select(models.events))).mappings().one()
-        classifier = AsyncMock(
-            return_value=(
-                {
-                    "clusters": [],
-                    "entity_links": [
-                        {
-                            "event_id": str(event["id"]),
-                            "entity_key": "XIST:THYAO",
-                            "role": "subject",
-                            "confidence": 0.99,
-                        }
-                    ],
-                },
-                1,
-            )
-        )
-        clusterer = EventClusterer(
-            self.worker, platform_daily_token_budget=100_000, classifier=classifier
-        )
-        result = await clusterer.cluster_recent()
-        async with self.worker.connect() as conn:
-            changes = await query.query_changes(
-                conn, canonical_key="XIST:THYAO", since_commit_seq=event["commit_seq"]
-            )
-        self.assertEqual([row["id"] for row in changes["events"]], [str(event["id"])])
-        self.assertEqual(changes["events"][0]["commit_seq"], result.commit_seq)
-        self.assertEqual((await clusterer.cluster_recent()).status, "noop")
-        self.assertEqual(classifier.await_count, 1)
-
-    async def test_unchanged_feeds_retry_failed_clustering(self):
-        result = await self._cluster_articles(1)
-        classifier = AsyncMock(
-            side_effect=[ValueError("fixture"), ({"clusters": [], "entity_links": []}, 1)]
-        )
-        config = HostedConfig(database_url=self._worker_url, wiki_news_feeds=(result.feed_url,))
-        with patch("trading_r1.saas.wiki.clustering.EventClusterer._classify", classifier):
-            self.assertEqual(
-                (
-                    await EventClusterer(
-                        self.worker, platform_daily_token_budget=100_000
-                    ).cluster_recent()
-                ).status,
-                "failed",
-            )
-            with patch(
-                "trading_r1.saas.wiki.crawler.fetch_rss_feed",
-                return_value=FeedFetchResult(feed_url=result.feed_url, not_modified=True),
-            ):
-                await jobs._run_news_crawl(config, None)
-        self.assertEqual(classifier.await_count, 2)
-
-    async def test_brief_workflow_marks_terminal_failures_as_errors(self) -> None:
-        config = HostedConfig(database_url=self._worker_url, engine_mode="stub")
-        await start_worker_async(config, run_dbos_migrations=True)
-        client = DBOSClient(system_database_url=normalize_sqlalchemy_url(self._worker_url))
-        try:
-            schedules = {s["schedule_name"] for s in await DBOS.list_schedules_async()}
-            self.assertIn(jobs.BRIEF_RECOVERY_SCHEDULE, schedules)
-            self.assertNotIn("qua_wiki_news_poll", schedules)
-            options = {
-                "workflow_name": jobs.BRIEF_WORKFLOW_NAME,
-                "queue_name": config.wiki_briefs_queue,
-            }
-            outcomes = {
-                "deferred": BriefResult("deferred", error_code="provider_rate_limited"),
-                "failed": BriefResult("failed", error_code="invalid_citations"),
-            }
-            with patch.object(jobs, "_write_section", side_effect=lambda *args: outcomes[args[-1]]):
-                deferred = await client.enqueue_async(options, "entity", "overview", "deferred")
-                result = await asyncio.wait_for(deferred.get_result(), timeout=5)
-                self.assertEqual(result, "deferred:provider_rate_limited")
-                failure = await client.enqueue_async(options, "entity", "overview", "failed")
-                with self.assertRaisesRegex(RuntimeError, "invalid_citations"):
-                    await asyncio.wait_for(failure.get_result(), timeout=5)
-                self.assertEqual((await failure.get_status()).status, "ERROR")
-        finally:
-            try:
-                client.destroy()
-                await DBOS.delete_schedule_async(jobs.BRIEF_RECOVERY_SCHEDULE)
-            finally:
-                await stop_worker_async()
-
-    async def test_periodic_fetcher_dbos_schedules_and_feed_status_endpoint(self) -> None:
-        await self._reset_news_tables()
-        thyao, _ = await self._seed_entities()
-        fresh_member = thyao
-        stale_member = "XIST:ASELS"
-
-        async with self.worker.begin() as conn:
-            await self.ingestion.ingest_batch(
-                conn,
-                adapters.normalize_bist_index_roster(
-                    "XIST:XU100",
-                    [{"symbol": fresh_member}, {"symbol": stale_member}],
-                    as_of_date=self.now.astimezone(adapters.bist.istanbul()).date(),
-                    checked_at=self.now,
-                ),
-            )
-            await self.ingestion.ingest_batch(
-                conn,
-                adapters.normalize_bist_prices(
-                    fresh_member,
-                    [
-                        {
-                            "date": self.now.astimezone(adapters.bist.istanbul())
-                            .date()
-                            .isoformat(),
-                            "close": 310.5,
-                        }
-                    ],
-                    checked_at=self.now,
-                ),
-            )
-
-        enqueued: list[tuple[list[str], str]] = []
-
-        async def mock_enqueue(*, symbols, data_family, dedup_key):
-            del dedup_key
-            enqueued.append((list(symbols), data_family))
-
-        periodic = await run_periodic_bist_fetch(
-            self.worker,
-            enable_istfin=False,
-            enqueue_refresh=mock_enqueue,
-            now=self.now,
-        )
-        self.assertEqual(periodic.active_members, 2)
-        self.assertEqual(periodic.queued_by_family["daily_prices"], 1)
-        self.assertIn(([stale_member], "daily_prices"), enqueued)
-
-        ws_a, _, subject_a = self._provision("feeds-a")
-        ws_b, _, subject_b = self._provision("feeds-b")
-
-        config = HostedConfig(
-            database_url=self._api_url,
-            worker_database_url=self._worker_url,
-            session_secret="test-hosted-secret-32bytes-minimum!!",
-            cookie_secure=False,
-            dev_auth_enabled=True,
-            app_origin="http://testserver",
-            engine_mode="stub",
-            wiki_crawl_enabled=True,
-        )
-        await start_worker_async(config, run_dbos_migrations=True)
-        try:
-            schedules = {s["schedule_name"]: s for s in await DBOS.list_schedules_async()}
-            self.assertIn("qua_wiki_news_poll", schedules)
-            self.assertIn("qua_wiki_periodic_fetch", schedules)
-            self.assertEqual(schedules["qua_wiki_news_poll"]["schedule"], "*/15 * * * *")
-            self.assertEqual(schedules["qua_wiki_periodic_fetch"]["schedule"], "30 18 * * 1-5")
-            self.assertEqual(schedules["qua_wiki_news_poll"]["queue_name"], "qua_wiki_crawl")
-            self.assertEqual(schedules["qua_wiki_news_poll"]["cron_timezone"], "Europe/Istanbul")
-            self.assertEqual(
-                schedules[jobs.BRIEF_RECOVERY_SCHEDULE]["queue_name"], config.wiki_briefs_queue
-            )
-            self.assertEqual(schedules[jobs.BRIEF_RECOVERY_SCHEDULE]["schedule"], "*/5 * * * *")
-        finally:
-            try:
-                for name in (
-                    "qua_wiki_news_poll",
-                    "qua_wiki_periodic_fetch",
-                    jobs.BRIEF_RECOVERY_SCHEDULE,
-                ):
-                    await DBOS.delete_schedule_async(name)
-            finally:
-                await stop_worker_async()
-
-        app = create_hosted_app(config, engine=self.api)
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app),
-            base_url=config.app_origin,
-            headers={"Origin": config.app_origin},
-        ) as client:
-            await client.post(
-                "/api/v1/auth/dev-login", json={"subject": subject_a, "display_name": subject_a}
-            )
-            res = await client.get(f"/api/v1/workspaces/{ws_a}/wiki/feeds/status")
-            self.assertEqual(res.status_code, 200, res.text)
-            payload = res.json()
-            families = {
-                (f["provider"], f["data_family"], f["subject_key"]) for f in payload["feeds"]
-            }
-            self.assertIn(("borsapy", "periodic_fetch", "XIST:XU100"), families)
-            self.assertIn("pending_briefs", payload)
-
-            forbidden = await client.get(f"/api/v1/workspaces/{ws_b}/wiki/feeds/status")
-            self.assertEqual(forbidden.status_code, 404, forbidden.text)

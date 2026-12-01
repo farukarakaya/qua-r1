@@ -29,9 +29,6 @@ type Row = dict[str, Any]
 
 _SOURCE_KEY = ("provider", "source_kind", "external_id", "revision_key")
 _OBSERVATION_VALUE = ("value_numeric", "status", "inapplicable_reason", "source_revision_id")
-_METRIC_BASES = ("XI_29", "UFRS", "market_bar_split_adj", "istfin_ratio")
-_METRIC_SOURCES = ("statement", "price_series", "ratio_series")
-_METRIC_FAMILIES = ("financial_statements", "daily_prices", "daily_ratios")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -176,18 +173,14 @@ class IngestResult:
 class _Changes:
     rows: dict[sa.Table, list[Row]] = field(default_factory=lambda: defaultdict(list))
     observations: list[tuple[Row, UUID | None]] = field(default_factory=list)
-    metrics: set[UUID] = field(default_factory=set)
-    dirty: dict[tuple[UUID, str], set[str]] = field(default_factory=lambda: defaultdict(set))
     invalidations: set[tuple[str, str, str]] = field(default_factory=set)
+    dataset_invalidations: set[tuple[str, str]] = field(default_factory=set)
+    cache_invalidations: set[tuple[str, str, str]] = field(default_factory=set)
     source_ids: dict[SourceKey, UUID] = field(default_factory=dict)
 
     @property
     def changed(self) -> bool:
         return bool(self.observations or any(self.rows.values()))
-
-    def flag(self, entity_id: UUID, basis: str, *sections: str) -> None:
-        for section in sections:
-            self.dirty[entity_id, section].add(basis)
 
 
 def _columns(table: sa.Table, keys: tuple[str, ...]) -> tuple[sa.Column, ...]:
@@ -275,8 +268,6 @@ async def _plan_entities(
                     created_at=prior["created_at"] if prior is not None else at,
                 )
             )
-            if item.entity_kind == "company":
-                changes.flag(entity_id, _hash(values), "overview")
         for alias in item.aliases:
             if aliases.setdefault(alias, entity_id) != entity_id:
                 raise ValueError(f"Wiki alias has multiple entities: {alias!r}")
@@ -336,6 +327,7 @@ async def _plan_sources(
             continue
         if item.reuse_policy == "metadata_only" and item.retention_mode != "metadata_excerpt":
             raise ValueError("Metadata-only sources require metadata_excerpt retention")
+        prior = latest.get(key[:3]) if item.source_kind == "kap_disclosure" else None
         values = dict(
             zip(_SOURCE_KEY, key, strict=True),
             id=changes.source_ids[key],
@@ -351,18 +343,15 @@ async def _plan_sources(
             is_update=item.is_update,
             is_correction=item.is_correction,
             supersedes_revision_id=(
-                changes.source_ids[item.supersedes] if item.supersedes else latest.get(key[:3])
+                changes.source_ids[item.supersedes] if item.supersedes else prior
             ),
         )
         if item.source_kind == "kap_disclosure":
+            _flag_kap_disclosure_cache(changes, item, prior_exists=prior is not None)
             latest[key[:3]] = values["id"]
         changes.rows[db.source_revisions].append(values)
         known[key] = values
     return known
-
-
-def _metric_observation(row: Mapping[str, Any], source: Mapping[str, Any]) -> bool:
-    return row["reporting_basis"] in _METRIC_BASES or source["source_kind"] in _METRIC_SOURCES
 
 
 async def _plan_observations(
@@ -459,20 +448,8 @@ async def _plan_observations(
         new_id = uuid.uuid4()
         current_rows[key] = dict(values, id=new_id)
         changes.observations.append((dict(values, id=new_id), old_id))
-        entity_id = values["entity_id"]
-        family = batch.coverage.data_family
-        if family == "daily_prices":
+        if batch.coverage.data_family == "daily_prices":
             changes.invalidations.add(("istfin", "daily_ratios", batch.coverage.subject_key))
-        if _metric_observation(values, source) or family in _METRIC_FAMILIES:
-            changes.metrics.add(entity_id)
-        if values["period_type"] in ("quarter", "annual") and (
-            family == "financial_statements"
-            or source["source_kind"] == "statement"
-            or values["reporting_basis"] in ("XI_29", "UFRS")
-        ):
-            changes.flag(entity_id, str(new_id), "latest_earnings")
-            if old_id is not None or source["is_correction"]:
-                changes.flag(entity_id, str(new_id), "risks_and_uncertainties")
 
 
 async def _plan_memberships(
@@ -547,6 +524,15 @@ def _event_id(item: EventInput) -> UUID:
     return uuid.uuid5(uuid.NAMESPACE_URL, f"qua/wiki/event/{identity}")
 
 
+def _flag_kap_disclosure_cache(
+    changes: _Changes, source: SourceRevisionInput, *, prior_exists: bool
+) -> None:
+    if prior_exists or source.is_update or source.is_correction:
+        changes.cache_invalidations.add(
+            ("istfin", "istfin_disclosure", f"KAP:{source.external_id}")
+        )
+
+
 def _flag_disclosure(
     changes: _Changes,
     subjects: dict[str, UUID],
@@ -554,16 +540,18 @@ def _flag_disclosure(
     disclosure_types: set[str],
     correction: bool,
 ) -> None:
-    for key, entity_id in subjects.items():
+    del basis
+    for key, _entity_id in subjects.items():
         if "FR" in disclosure_types or correction:
             changes.invalidations.update(
                 (("borsapy", "financial_statements", key), ("istfin", "daily_ratios", key))
             )
-            changes.flag(entity_id, basis, "latest_earnings", "risks_and_uncertainties")
+            changes.dataset_invalidations.update(
+                {(key, "income_statement"), (key, "balance_sheet"), (key, "cash_flow")}
+            )
         if "CA" in disclosure_types:
             changes.invalidations.add(("borsapy", "daily_prices", key))
-        if disclosure_types.intersection(("ODA", "CA", "DG", "DUY")):
-            changes.flag(entity_id, basis, "recent_developments")
+            changes.dataset_invalidations.update({(key, "dividends"), (key, "corporate_actions")})
 
 
 async def _plan_events(
@@ -582,16 +570,6 @@ async def _plan_events(
     candidates = [
         (filings.get(item.primary_filing_key) or _event_id(item), item) for item in batch.events
     ]
-    redirects = {
-        row["source_event_id"]: row["target_event_id"]
-        for row in await _load(
-            conn,
-            db.event_redirects,
-            ("source_event_id",),
-            {(event_id,) for event_id, _ in candidates},
-        )
-    }
-    candidates = [(redirects.get(event_id, event_id), item) for event_id, item in candidates]
     event_ids = {(event_id,) for event_id, _ in candidates}
 
     known_events = {
@@ -627,8 +605,6 @@ async def _plan_events(
     }
 
     for event_id, item in candidates:
-        redirected = _event_id(item) in redirects
-        supporting_alias = redirected and known_events[event_id]["primary_filing_key"] is not None
         incoming_entities = [
             dict(
                 event_id=event_id,
@@ -642,7 +618,7 @@ async def _plan_events(
             dict(
                 event_id=event_id,
                 source_revision_id=changes.source_ids[link.source_key],
-                is_primary=link.is_primary and not supporting_alias,
+                is_primary=link.is_primary,
                 attribution=link.attribution,
             )
             for link in item.sources
@@ -674,9 +650,7 @@ async def _plan_events(
         )
         # Supporting news belongs to the event without replacing the filing's facts.
         supporting_news = item.primary_filing_key and item.event_kind == "news"
-        owns_event = not redirected and (
-            not supporting_news or (prior is not None and prior["event_kind"] == "news")
-        )
+        owns_event = not supporting_news or (prior is not None and prior["event_kind"] == "news")
         if prior is None or (
             owns_event and (not item.sources or new_sources) and _differs(prior, values)
         ):
@@ -719,13 +693,6 @@ async def _plan_events(
                 for key in kap_keys
             )
             _flag_disclosure(changes, subjects, basis, disclosure_types, correction)
-        for entity_id in entity_ids:
-            if item.event_kind == "news":
-                changes.flag(entity_id, basis, "recent_developments")
-            if item.major_corporate_event or item.event_kind == "corporate_action":
-                changes.flag(entity_id, basis, "overview")
-            if item.material_risk:
-                changes.flag(entity_id, basis, "risks_and_uncertainties")
 
     changes.rows[db.events] = list(event_rows.values())
     changes.rows[db.event_entities] = list(entity_rows.values())
@@ -882,177 +849,6 @@ async def _invalidate_coverage(
     )
 
 
-async def _publish_key_metrics(
-    conn: AsyncConnection, entity_id: UUID, seq: int, at: datetime
-) -> None:
-    obs, source, sections = db.observations, db.source_revisions, db.brief_sections
-    metric_keys = (obs.c.metric_key, obs.c.period_type, obs.c.reporting_basis)
-    rows = (
-        await conn.execute(
-            sa.select(
-                obs,
-                source.c.url,
-                source.c.title,
-                source.c.revision_key,
-                source.c.published_at.label("source_published_at"),
-            )
-            .join(source, obs.c.source_revision_id == source.c.id)
-            .where(
-                obs.c.entity_id == entity_id,
-                obs.c.superseded_by.is_(None),
-            )
-            .distinct(*metric_keys)
-            .order_by(*metric_keys, obs.c.period_end.desc())
-        )
-    ).mappings()
-    metrics = []
-    citations: dict[str, Row] = {}
-    obs_ids = []
-    for row in rows:
-        obs_ids.append(str(row["id"]))
-        source_id = str(row["source_revision_id"])
-        published_at = row["source_published_at"]
-        citations.setdefault(
-            source_id,
-            {
-                "source_revision_id": source_id,
-                "url": row["url"],
-                "title": row["title"],
-                "revision_tag": row["revision_key"],
-                "published_at": published_at.isoformat() if published_at is not None else None,
-            },
-        )
-        value = row["value_numeric"]
-        metrics.append(
-            {
-                "metric_key": row["metric_key"],
-                "period_type": row["period_type"],
-                "period_end": row["period_end"].isoformat(),
-                "reporting_basis": row["reporting_basis"],
-                "status": row["status"],
-                "inapplicable_reason": row["inapplicable_reason"],
-                "value_numeric": str(value) if value is not None else None,
-                "unit": row["unit"],
-                "currency": row["currency"],
-                "source_revision_id": source_id,
-            }
-        )
-
-    basis = _hash(obs_ids)
-    prior = (
-        await conn.execute(
-            sa.select(sections.c.version, sections.c.basis_hash, sections.c.status)
-            .where(sections.c.entity_id == entity_id, sections.c.section_key == "key_metrics")
-            .order_by(sections.c.version.desc())
-            .limit(1)
-        )
-    ).first()
-    if prior and prior.status == "current" and prior.basis_hash == basis:
-        return
-    if prior:
-        await conn.execute(
-            sa.update(sections)
-            .where(
-                sections.c.entity_id == entity_id,
-                sections.c.section_key == "key_metrics",
-                sections.c.status == "current",
-            )
-            .values(status="superseded")
-        )
-    lines = [
-        "| Metric | Period end | Basis | Value | Unit |",
-        "| --- | --- | --- | --- | --- |",
-    ]
-    for row in metrics:
-        fields = (
-            row["metric_key"],
-            row["period_end"],
-            row["reporting_basis"],
-            row["value_numeric"] if row["value_numeric"] is not None else row["status"],
-            row["unit"],
-        )
-        cells = [" ".join(cell.split()).replace("|", r"\|") for cell in fields]
-        lines.append("| " + " | ".join(cells) + " |")
-
-    section_id = uuid.uuid4()
-    await conn.execute(
-        sa.insert(sections).values(
-            id=section_id,
-            entity_id=entity_id,
-            section_key="key_metrics",
-            version=prior.version + 1 if prior else 1,
-            status="current",
-            body_markdown="\n".join(lines),
-            structured_data={"metrics": metrics},
-            citations=list(citations.values()),
-            input_versions={"observation_ids": obs_ids},
-            basis_hash=basis,
-            model="deterministic",
-            generated_at=at,
-            commit_seq=seq,
-        )
-    )
-    await _upsert(
-        conn,
-        db.brief_section_state,
-        [
-            dict(
-                entity_id=entity_id,
-                section_key="key_metrics",
-                current_section_id=section_id,
-                pending_basis_hash=None,
-                pending_since=None,
-                last_error=None,
-            )
-        ],
-    )
-
-
-async def _mark_dirty(
-    conn: AsyncConnection, dirty: dict[tuple[UUID, str], set[str]], at: datetime
-) -> None:
-    if not dirty:
-        return
-    state = db.brief_section_state
-    sections = db.brief_sections
-    rows = await conn.execute(
-        sa.select(
-            state.c.entity_id,
-            state.c.section_key,
-            state.c.pending_basis_hash,
-            sections.c.basis_hash,
-        )
-        .outerjoin(sections, sections.c.id == state.c.current_section_id)
-        .where(sa.tuple_(state.c.entity_id, state.c.section_key).in_(list(dirty)))
-    )
-    previous = {
-        (row.entity_id, row.section_key): row.pending_basis_hash or row.basis_hash for row in rows
-    }
-    insert = pg.insert(state).values(
-        [
-            dict(
-                entity_id=key[0],
-                section_key=key[1],
-                pending_since=at,
-                pending_basis_hash=_hash([previous.get(key), sorted(inputs)]),
-            )
-            for key, inputs in dirty.items()
-        ]
-    )
-    await conn.execute(
-        insert.on_conflict_do_update(
-            index_elements=list(state.primary_key.columns),
-            set_={
-                "pending_basis_hash": insert.excluded.pending_basis_hash,
-                "pending_since": sa.func.coalesce(state.c.pending_since, at),
-                "last_error": None,
-                "last_error_code": None,
-                "retry_at": None,
-            },
-        )
-    )
-
-
 class IngestionService:
     """Persist normalized inputs and their coverage in the caller's transaction."""
 
@@ -1077,9 +873,14 @@ class IngestionService:
                 )
                 await _write_changes(conn, changes, seq)
                 await _invalidate_coverage(conn, changes.invalidations, checked_at)
-                for entity_id in sorted(changes.metrics):
-                    await _publish_key_metrics(conn, entity_id, seq, changed_at)
-                await _mark_dirty(conn, changes.dirty, changed_at)
+                if changes.dataset_invalidations or changes.cache_invalidations:
+                    from trading_r1.saas.wiki import query
+
+                    await query.invalidate_dataset_cache(
+                        conn,
+                        changes.dataset_invalidations | changes.cache_invalidations,
+                        checked_at,
+                    )
 
         if update_coverage:
             await _update_coverage(

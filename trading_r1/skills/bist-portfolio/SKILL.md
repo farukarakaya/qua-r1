@@ -75,6 +75,8 @@ requires_tools:
    - Explain sector overweights and avoids using both the macro/rotation evidence and verified
      company fundamentals. Do not exclude a sector just because it lagged historically.
 4. **Verify the shortlist (keep research lean).** Narrow the shortlist before pulling filings.
+   If `data_market_bist_dossier` is available in the session, start with it before calling
+   individual `data_market_bist` datasets.
    If `search_docs` is available, search for candidates and metrics, then `read_doc` and cite the
    relevant pages. Verify dates and
    primary figures with `data_market_bist` financial statements (`income_statement` and

@@ -36,10 +36,7 @@ DEFAULT_PILOT_TOOLS: tuple[str, ...] = (
     "data.market.istfin_news",
     "data.market.istfin_disclosure",
     "data.market.istfin_ratios",
-    "data.market.wiki_brief",
-    "data.market.wiki_changes",
-    "data.market.wiki_note",
-    "data.market.wiki_scan",
+    "data.market.bist_dossier",
     "data.macro.turkey",
     "compute.valuation.wacc",
     "compute.valuation.dcf",
@@ -187,20 +184,14 @@ class HostedConfig(BaseModel):
     queue_concurrency: int = Field(8, ge=1)
     workspace_concurrency: int = Field(2, ge=1)
     wiki_refresh_queue: str = "qua_wiki_refresh"
-    wiki_briefs_queue: str = "qua_wiki_briefs"
     wiki_crawl_queue: str = "qua_wiki_crawl"
-    wiki_briefs_concurrency: int = Field(2, ge=1)
     wiki_refresh_concurrency: int = Field(4, ge=1)
     wiki_crawl_concurrency: int = Field(1, ge=1)
     wiki_crawl_enabled: bool = False
     wiki_news_feeds: tuple[str, ...] = DEFAULT_WIKI_NEWS_FEEDS
-    wiki_news_tier2_enabled: bool = True
     wiki_news_poll_cron: str = "*/15 * * * *"
     wiki_periodic_fetch_cron: str = "30 18 * * 1-5"
     wiki_model_profile: str = "gpt"
-    wiki_cluster_model_profile: str | None = None
-    wiki_brief_model_profile: str | None = None
-    wiki_platform_daily_token_budget: int = Field(100_000, ge=0)
     executor_id: str = "qua-worker-1"
     cancel_poll_s: float = Field(0.5, gt=0.05)
 
@@ -242,9 +233,18 @@ class HostedConfig(BaseModel):
         if src.get(CONFIG_ENV):
             load_runtime_config(env=src)
         values = dict(document.get("saas", {}))
-        # Accept existing YAML files after removing full-article fetching.
-        values.pop("wiki_news_fetch_bodies", None)
-        values.pop("wiki_article_model_profile", None)
+        # Accept existing YAML files after removing full-article fetching and LLM briefs.
+        for retired in (
+            "wiki_news_fetch_bodies",
+            "wiki_article_model_profile",
+            "wiki_briefs_queue",
+            "wiki_briefs_concurrency",
+            "wiki_brief_model_profile",
+            "wiki_cluster_model_profile",
+            "wiki_news_tier2_enabled",
+            "wiki_platform_daily_token_budget",
+        ):
+            values.pop(retired, None)
         aliases = {
             "dev_auth_enabled": "QUA_SAAS_DEV_AUTH",
             "default_workspace_budget": "QUA_SAAS_DEFAULT_BUDGET",

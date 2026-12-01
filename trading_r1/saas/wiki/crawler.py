@@ -28,7 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from trading_r1.contract.spec import ToolError
 from trading_r1.saas.db import utc_now
 from trading_r1.saas.wiki import models as db
-from trading_r1.saas.wiki import scans
+from trading_r1.saas.wiki import query
 from trading_r1.saas.wiki.freshness import is_refresh_due
 from trading_r1.saas.wiki.ingestion import (
     CoverageWindow,
@@ -42,7 +42,6 @@ from trading_r1.saas.wiki.ingestion import (
 from trading_r1.saas.wiki.service import (
     BACKGROUND_REFRESH_TIMEOUT_S,
     SOURCE_PROVIDERS,
-    EnqueueBrief,
     EnqueueRefresh,
     SourceRefresher,
 )
@@ -625,7 +624,6 @@ async def crawl_news_feeds(
     *,
     fetcher: Callable[[str, Mapping[str, Any] | None], Awaitable[FeedFetchResult]] | None = None,
     body_fetcher: BodyFetcher | None = None,
-    enqueue_brief: EnqueueBrief | None = None,
     now: datetime | None = None,
 ) -> NewsCrawlSummary:
     """Fetch and idempotently ingest headlines, excerpts and Foreks bodies from each RSS feed."""
@@ -759,8 +757,6 @@ async def crawl_news_feeds(
 
     if bodies_failed:
         _LOG.warning("wiki news body fetch failed for %d article(s)", bodies_failed)
-    if dirty_entities and enqueue_brief is not None:
-        await SourceRefresher(worker_db, enqueue_brief=enqueue_brief).enqueue_dirty(dirty_entities)
 
     return NewsCrawlSummary(
         feeds_checked=len(feeds),
@@ -776,16 +772,13 @@ async def run_periodic_bist_fetch(
     worker_db: AsyncEngine,
     *,
     enable_istfin: bool,
-    enqueue_brief: EnqueueBrief | None = None,
     enqueue_refresh: EnqueueRefresh | None = None,
     refresher: SourceRefresher | None = None,
     now: datetime | None = None,
 ) -> PeriodicFetchSummary:
     """Refresh XU100 membership if due and schedule or run stale member fetches."""
     current = now or utc_now()
-    coord = refresher or SourceRefresher(
-        worker_db, enqueue_brief=enqueue_brief, enable_istfin=enable_istfin
-    )
+    coord = refresher or SourceRefresher(worker_db, enable_istfin=enable_istfin)
     roster_error = await coord.refresh_subject(
         "XIST:XU100",
         "index_roster",
@@ -800,7 +793,7 @@ async def run_periodic_bist_fetch(
         if enable_istfin or SOURCE_PROVIDERS[family] != "istfin"
     ]
     async with worker_db.connect() as conn:
-        members = await scans.resolve_active_members(conn, "XIST:XU100", today)
+        members = await query.resolve_active_members(conn, "XIST:XU100", today)
         member_keys = sorted(members)
         cov_rows: dict[tuple[str, str], dict[str, Any]] = {}
         if member_keys:

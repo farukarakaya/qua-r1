@@ -1,0 +1,613 @@
+# SPDX-License-Identifier: Apache-2.0
+
+from __future__ import annotations
+
+import asyncio
+import unittest
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock, Mock, patch
+from uuid import uuid4
+
+from trading_r1.assembly import catalog_tool_registry
+from trading_r1.contract.spec import ToolError
+from trading_r1.runtime.prompts import build_system_prompt
+from trading_r1.runtime.sources import source_scope
+from trading_r1.saas.config import HostedConfig
+from trading_r1.saas.wiki import adapters, ingestion, jobs, query, service
+from trading_r1.saas.wiki.freshness import is_coverage_fresh
+from trading_r1.saas.wiki.service import WikiService
+from trading_r1.tools.data.market import bist_data, istfin, wiki
+from trading_r1.tools.data.wiki_port import WikiPort, wiki_scope
+
+
+class _Bibliography:
+    def __init__(self) -> None:
+        self.items: list[dict] = []
+
+    def add_citation(self, url, title=None, **pin):
+        self.items.append({"url": url, "title": title, **pin})
+        return len(self.items)
+
+    def link(self, index, record):
+        pass
+
+
+class _ConnectionContext:
+    async def __aenter__(self):
+        return object()
+
+    async def __aexit__(self, *_):
+        return False
+
+
+class _ToolCachePort:
+    def __init__(self) -> None:
+        self.rows: dict[tuple[tuple[str, str, str], str], dict] = {}
+
+    async def read_cached_fetch(self, tool_name, args):
+        target = service._cache_target(tool_name, args, {})
+        if target is None:
+            return None
+        return self.rows.get((target, query.params_hash(args)))
+
+    async def record_tool_fetch(self, tool_name, args, result_payload, *, as_of=None):
+        target = service._cache_target(tool_name, args, result_payload)
+        if target is not None:
+            self.rows[(target, query.params_hash(args))] = result_payload
+
+
+class BistCacheToolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cache_hit_returns_payload_without_a_provider_call(self) -> None:
+        request = bist_data.BistDataRequest(symbol="THYAO.IS", dataset="profile")
+        payload = {
+            "dataset": "profile",
+            "symbol": "XIST:THYAO",
+            "rows": [{"longName": "Turkish Airlines"}],
+            "notes": [],
+        }
+        port = AsyncMock(spec=WikiPort)
+        port.read_cached_fetch.return_value = payload
+        with (
+            patch.object(bist_data.bist, "run", side_effect=AssertionError("provider called")),
+            wiki_scope(port),
+        ):
+            result = await bist_data._handler(request)
+
+        self.assertEqual(result.payload, payload)
+        self.assertEqual(result.provenance.source, "borsapy BIST profile")
+        port.read_cached_fetch.assert_awaited_once_with(
+            "data.market.bist", request.model_dump(mode="json")
+        )
+        port.record_tool_fetch.assert_not_awaited()
+
+    async def test_cache_miss_fetches_live_and_writes_through(self) -> None:
+        request = bist_data.BistDataRequest(symbol="THYAO.IS", dataset="income_statement")
+        rows = [{"Item": "Hasılat", "2026Q2": 100}]
+        port = AsyncMock(spec=WikiPort)
+        port.read_cached_fetch.return_value = None
+        with (
+            patch.object(bist_data.bist, "run", return_value=(rows, "Provider")),
+            wiki_scope(port),
+        ):
+            result = await bist_data._handler(request)
+
+        self.assertEqual(result.payload["rows"], rows)
+        port.record_tool_fetch.assert_awaited_once_with(
+            "data.market.bist", request.model_dump(mode="json"), result.payload
+        )
+
+    async def test_equivalent_symbol_spellings_share_a_cache_row(self) -> None:
+        rows = [{"longName": "Lila Kağıt"}]
+        port = _ToolCachePort()
+        with (
+            patch.object(bist_data.bist, "run", return_value=(rows, "Provider")),
+            wiki_scope(port),
+        ):
+            live = await bist_data._handler(
+                bist_data.BistDataRequest(symbol="LILAK.IS", dataset="profile")
+            )
+
+        requests = {
+            symbol: bist_data.BistDataRequest(symbol=symbol, dataset="profile").model_dump(
+                mode="json"
+            )
+            for symbol in ("LILAK", "LILAK.IS", "XIST:LILAK")
+        }
+        self.assertEqual(
+            {query.params_hash(args) for args in requests.values()},
+            {query.params_hash(requests["LILAK.IS"])},
+        )
+        for symbol, args in requests.items():
+            with self.subTest(symbol=symbol):
+                self.assertEqual(
+                    service._cache_target("data.market.bist", args, {}),
+                    ("borsapy", "profile", "XIST:LILAK"),
+                )
+                self.assertEqual(
+                    await port.read_cached_fetch("data.market.bist", args), live.payload
+                )
+
+        with (
+            patch.object(bist_data.bist, "run", side_effect=AssertionError("provider called")),
+            wiki_scope(port),
+        ):
+            for symbol in ("LILAK.IS", "XIST:LILAK"):
+                result = await bist_data._handler(
+                    bist_data.BistDataRequest(symbol=symbol, dataset="profile")
+                )
+                self.assertEqual(result.payload, live.payload)
+
+    async def test_live_error_does_not_return_a_stale_cache_entry(self) -> None:
+        request = bist_data.BistDataRequest(symbol="THYAO.IS", dataset="profile")
+        port = AsyncMock(spec=WikiPort)
+        port.read_cached_fetch.return_value = None
+        with (
+            patch.object(bist_data.bist, "run", side_effect=ToolError("provider down")),
+            wiki_scope(port),
+            self.assertRaisesRegex(ToolError, "provider down"),
+        ):
+            await bist_data._handler(request)
+
+        port.record_tool_fetch.assert_not_awaited()
+
+
+class IstfinCacheToolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_live_disclosure_write_through_does_not_double_prefix_cached_symbols(
+        self,
+    ) -> None:
+        request = istfin.DisclosureRequest(disclosure_id=42)
+        detail = istfin.DisclosureDetail(
+            id=42,
+            title="Quarterly report",
+            type="FR",
+            symbols=["THYAO"],
+            published_at="2026-11-01T10:00:00+03:00",
+            is_update=False,
+            is_correction=False,
+            content=[],
+            attachments=[],
+        )
+        stored: dict = {}
+        port = AsyncMock(spec=WikiPort)
+
+        async def read_cached(_tool_name, _args):
+            return stored.get("payload")
+
+        async def record(_tool_name, _args, result_payload, *, as_of=None):
+            del as_of
+            stored["payload"] = result_payload
+
+        port.read_cached_fetch.side_effect = read_cached
+        port.record_tool_fetch.side_effect = record
+        fetch = AsyncMock(return_value=detail)
+        with (
+            patch.object(istfin, "fetch_disclosure", fetch),
+            wiki_scope(port),
+            source_scope(_Bibliography()),
+        ):
+            live = await istfin._disclosure(request)
+            cached = await istfin._disclosure(request)
+
+        self.assertEqual(stored["payload"]["disclosure"]["symbols"], ["XIST:THYAO"])
+        self.assertEqual(live.payload["disclosure"]["symbols"], ["XIST:THYAO"])
+        self.assertEqual(cached.payload["disclosure"]["symbols"], ["XIST:THYAO"])
+        self.assertEqual(fetch.await_count, 1)
+
+    def test_disclosure_cache_freshness_is_immutable_until_invalidated(self) -> None:
+        now = datetime(2026, 12, 2, tzinfo=UTC)
+        old = now - timedelta(days=30)
+        self.assertTrue(is_coverage_fresh("istfin_disclosure", old, now=now).fresh)
+        self.assertFalse(
+            is_coverage_fresh(
+                "istfin_disclosure", old, now=now, invalidated_at=now - timedelta(minutes=1)
+            ).fresh
+        )
+
+    def test_kap_corrections_and_updates_invalidate_the_cached_disclosure(self) -> None:
+        filing = {
+            "id": 912345,
+            "title": "Quarterly report",
+            "type": "FR",
+            "symbols": ["THYAO"],
+            "published_at": "2026-10-15T14:00:00+03:00",
+        }
+        corrected = adapters.normalize_istfin_disclosures(
+            "THYAO", [{**filing, "is_correction": True}]
+        )
+        changes = ingestion._Changes()
+        ingestion._flag_kap_disclosure_cache(
+            changes, corrected.source_revisions[0], prior_exists=False
+        )
+        self.assertIn(("istfin", "istfin_disclosure", "KAP:912345"), changes.cache_invalidations)
+
+        revised = adapters.normalize_istfin_disclosures("THYAO", [filing])
+        prior_changes = ingestion._Changes()
+        ingestion._flag_kap_disclosure_cache(
+            prior_changes, revised.source_revisions[0], prior_exists=True
+        )
+        self.assertIn(
+            ("istfin", "istfin_disclosure", "KAP:912345"), prior_changes.cache_invalidations
+        )
+
+        fresh_changes = ingestion._Changes()
+        ingestion._flag_kap_disclosure_cache(
+            fresh_changes, revised.source_revisions[0], prior_exists=False
+        )
+        self.assertEqual(fresh_changes.cache_invalidations, set())
+
+    def test_empty_material_disclosure_stores_an_empty_body(self) -> None:
+        batch = adapters.normalize_istfin_disclosures(
+            "THYAO",
+            [
+                {
+                    "id": 912345,
+                    "title": "Quarterly report",
+                    "type": "FR",
+                    "symbols": ["THYAO"],
+                    "published_at": "2026-10-15T14:00:00+03:00",
+                    "content": [],
+                }
+            ],
+        )
+        source = batch.source_revisions[0]
+        self.assertTrue(adapters.is_material_kap_disclosure(source.raw_payload))
+        self.assertEqual(source.raw_payload["body"], "")
+
+
+class DatasetFreshnessTests(unittest.TestCase):
+    def test_core_datasets_expire_after_seven_days(self) -> None:
+        now = datetime(2026, 12, 2, tzinfo=UTC)
+        for dataset in (
+            "profile",
+            "isin",
+            "holders",
+            "analyst_targets",
+            "dividends",
+            "capital_changes",
+            "corporate_actions",
+            "income_statement",
+            "balance_sheet",
+            "cash_flow",
+        ):
+            with self.subTest(dataset=dataset):
+                self.assertTrue(is_coverage_fresh(dataset, now - timedelta(days=6), now=now).fresh)
+                self.assertFalse(is_coverage_fresh(dataset, now - timedelta(days=8), now=now).fresh)
+
+    def test_invalidated_dataset_is_stale_even_inside_its_ttl(self) -> None:
+        now = datetime(2026, 12, 2, tzinfo=UTC)
+        checked = now - timedelta(hours=1)
+        decision = is_coverage_fresh(
+            "balance_sheet", checked, now=now, invalidated_at=now - timedelta(minutes=5)
+        )
+        self.assertFalse(decision.fresh)
+        self.assertEqual(decision.reason, "invalidated")
+
+    def test_istfin_ratios_cached_before_the_close_expire_after_it(self) -> None:
+        row = {
+            "fetched_at": datetime(2026, 12, 2, 15, 0, tzinfo=UTC),
+            "invalidated_at": None,
+            "as_of": "2026-12-02",
+        }
+        before_close = service._cache_fresh(
+            row, "istfin_ratios", datetime(2026, 12, 2, 15, 0, tzinfo=UTC)
+        )
+        after_close = service._cache_fresh(
+            row, "istfin_ratios", datetime(2026, 12, 2, 15, 30, tzinfo=UTC)
+        )
+        self.assertTrue(before_close.fresh)
+        self.assertFalse(after_close.fresh)
+
+
+class DisclosureInvalidationTests(unittest.TestCase):
+    def test_fr_and_ca_disclosures_invalidate_the_matching_datasets(self) -> None:
+        now_changes = ingestion._Changes()
+        ingestion._flag_disclosure(now_changes, {"XIST:THYAO": uuid4()}, "basis", {"FR"}, False)
+        self.assertEqual(
+            now_changes.dataset_invalidations,
+            {
+                ("XIST:THYAO", "income_statement"),
+                ("XIST:THYAO", "balance_sheet"),
+                ("XIST:THYAO", "cash_flow"),
+            },
+        )
+
+        cash_changes = ingestion._Changes()
+        ingestion._flag_disclosure(cash_changes, {"XIST:THYAO": uuid4()}, "basis", {"CA"}, False)
+        self.assertEqual(
+            cash_changes.dataset_invalidations,
+            {("XIST:THYAO", "dividends"), ("XIST:THYAO", "corporate_actions")},
+        )
+
+
+class BistDossierTests(unittest.IsolatedAsyncioTestCase):
+    async def test_dossier_tool_pins_citations_and_resolves_bare_tickers(self) -> None:
+        self.assertEqual(adapters.bist_key("LILAK"), "XIST:LILAK")
+        self.assertEqual(adapters.bist_key("LILAK.IS"), "XIST:LILAK")
+        view = {
+            "entity": {"canonical_key": "XIST:LILAK", "name": "Lila Kağıt"},
+            "profile": {"longName": "Lila Kağıt"},
+            "key_metrics": [],
+            "income_statement": [],
+            "balance_sheet": [],
+            "cash_flow": [],
+            "corporate_actions": [],
+            "holders": [],
+            "events": [],
+            "source_revisions": [
+                {
+                    "id": str(uuid4()),
+                    "url": "https://www.kap.org.tr/tr/Bildirim/1",
+                    "title": "Financial report",
+                    "revision_key": "2026-11-01",
+                }
+            ],
+            "freshness": {},
+            "refresh_errors": {},
+        }
+        port = AsyncMock(spec=WikiPort)
+        port.read_bist_dossier.return_value = view
+        handler = wiki.WIKI_SPECS[0].handler
+        with wiki_scope(port), source_scope(_Bibliography()):
+            result = await handler(wiki.DossierRequest(symbol="LILAK"))
+
+        port.read_bist_dossier.assert_awaited_once_with("LILAK", force_refresh=False)
+        self.assertEqual(result.provenance.subject, "XIST:LILAK")
+        self.assertIsNotNone(result.payload["source_revisions"][0]["citation"])
+
+    def test_missing_datasets_include_core_and_enabled_istfin_families(self) -> None:
+        now = datetime(2026, 12, 2, tzinfo=UTC)
+        fresh = {"fetched_at": now, "invalidated_at": None}
+        bundle = {dataset: fresh for dataset in ("income_statement", "balance_sheet")}
+        service = WikiService(Mock(), workspace_id=uuid4(), user_id=uuid4(), enable_istfin=True)
+        missing = service._missing_datasets(bundle, {}, now, False)
+        self.assertIn("profile", missing)
+        self.assertIn("cash_flow", missing)
+        self.assertNotIn("income_statement", missing)
+        self.assertIn("daily_ratios", missing)
+        self.assertIn("kap_disclosures", missing)
+
+    async def test_dossier_refreshes_missing_datasets_in_parallel_and_reports_errors(self) -> None:
+        key = "XIST:LILAK"
+        entity = {"id": uuid4(), "canonical_key": key}
+        refreshed: list[str] = []
+        parallel = 0
+        max_parallel = 0
+
+        async def refresh(_key: str, dataset: str, _deadline: float) -> None:
+            nonlocal parallel, max_parallel
+            refreshed.append(dataset)
+            parallel += 1
+            max_parallel = max(max_parallel, parallel)
+            await asyncio.sleep(0)
+            parallel -= 1
+            if dataset == "profile":
+                raise ToolError("profile unavailable", code="wiki_provider_error")
+
+        @asynccontextmanager
+        async def lock(_key: str, _deadline: float):
+            yield object()
+
+        view = {
+            "entity": {"canonical_key": key},
+            "profile": None,
+            "key_metrics": [],
+            "income_statement": [],
+            "balance_sheet": [],
+            "cash_flow": [],
+            "corporate_actions": [],
+            "holders": [],
+            "events": [],
+            "source_revisions": [],
+            "freshness": {},
+            "refresh_errors": {},
+        }
+        worker_db = Mock()
+        worker_db.connect = lambda: _ConnectionContext()
+        service = WikiService(worker_db, workspace_id=uuid4(), user_id=uuid4(), enable_istfin=False)
+        with (
+            patch.object(query, "resolve_entity_key", AsyncMock(return_value=(key, entity))),
+            patch.object(query, "read_entity_cache_bundle", AsyncMock(return_value={})),
+            patch.object(query, "fetch_coverage", AsyncMock(return_value=[])),
+            patch.object(query, "fetch_dossier_view", AsyncMock(return_value=view)),
+            patch.object(service.sources, "refresh_lock", lock),
+            patch.object(service, "_refresh_dataset", side_effect=refresh),
+        ):
+            result = await service.read_bist_dossier("LILAK")
+
+        self.assertCountEqual(
+            refreshed,
+            (
+                "profile",
+                "income_statement",
+                "balance_sheet",
+                "cash_flow",
+                "corporate_actions",
+                "holders",
+            ),
+        )
+        self.assertGreater(max_parallel, 1)
+        self.assertEqual(result["refresh_errors"]["profile"], "profile unavailable")
+
+    async def test_ufrs_bank_statements_use_the_entity_reporting_group(self) -> None:
+        key = "XIST:GARAN"
+        entity = {"financial_group": "UFRS", "sector": "Banking"}
+        requests = []
+
+        def fetch(_bp, req, _ticker):
+            requests.append(req)
+            return ([{"Item": "Krediler", "2026Q3": 100}], "Provider")
+
+        async def run(_subject, _dataset, load):
+            return load(object())
+
+        worker_db = Mock()
+        worker_db.connect = lambda: _ConnectionContext()
+        wiki = WikiService(worker_db, workspace_id=uuid4(), user_id=uuid4())
+        persist = AsyncMock()
+        with (
+            patch.object(query, "resolve_entity_key", AsyncMock(return_value=(key, entity))),
+            patch.object(wiki, "_persist_tool_fetch", persist),
+            patch.object(bist_data, "_fetch", side_effect=fetch),
+            patch.object(service.bist, "run", side_effect=run),
+        ):
+            await wiki._refresh_bist_dataset(key, "income_statement")
+            await wiki._refresh_bist_dataset(key, "cash_flow")
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0].financial_group, "UFRS")
+        self.assertEqual(persist.await_args_list[0].args[1]["financial_group"], "UFRS")
+
+    async def test_dossier_refresh_preserves_bist_notes_for_cache_hits(self) -> None:
+        key = "XIST:LILAK"
+        entity = {"financial_group": "XI_29", "sector": "Paper"}
+        rows = [{"Item": "Hasılat", "2026Q3": 100}]
+
+        def fetch(_bp, _req, _ticker):
+            return rows, "Provider"
+
+        async def run(_subject, _dataset, load):
+            return load(object())
+
+        worker_db = Mock()
+        worker_db.connect = lambda: _ConnectionContext()
+        wiki = WikiService(worker_db, workspace_id=uuid4(), user_id=uuid4())
+        persist = AsyncMock()
+        with (
+            patch.object(query, "resolve_entity_key", AsyncMock(return_value=(key, entity))),
+            patch.object(wiki, "_persist_tool_fetch", persist),
+            patch.object(bist_data, "_fetch", side_effect=fetch),
+            patch.object(service.bist, "run", side_effect=run),
+        ):
+            await wiki._refresh_bist_dataset(key, "income_statement")
+        payload = persist.await_args.args[2]
+
+        with patch.object(bist_data.bist, "run", return_value=(rows, "Provider")):
+            live = await bist_data._handler(
+                bist_data.BistDataRequest(symbol="LILAK.IS", dataset="income_statement")
+            )
+        self.assertEqual(payload["notes"], live.payload["notes"])
+
+        port = AsyncMock(spec=WikiPort)
+        port.read_cached_fetch.return_value = payload
+        with wiki_scope(port):
+            cached = await bist_data._handler(
+                bist_data.BistDataRequest(symbol="LILAK.IS", dataset="income_statement")
+            )
+        self.assertEqual(cached.payload["notes"], live.payload["notes"])
+
+
+class IstfinPacingTests(unittest.IsolatedAsyncioTestCase):
+    def test_material_disclosure_filter_and_body_condensing(self) -> None:
+        self.assertTrue(adapters.is_material_kap_disclosure({"type": "FR"}))
+        self.assertTrue(adapters.is_material_kap_disclosure({"type": "CA"}))
+        self.assertTrue(
+            adapters.is_material_kap_disclosure(
+                {"type": "ODA", "title": "Yeni İş İlişkisi Hakkında"}
+            )
+        )
+        self.assertFalse(
+            adapters.is_material_kap_disclosure(
+                {"type": "ODA", "title": "Genel Kurul Bilgilendirme"}
+            )
+        )
+        text = adapters.condense_disclosure_content(
+            [
+                {"label": "Başlık", "value": "Sözleşme"},
+                {"label": "Detay", "value": "x" * 3000},
+            ],
+            limit=20,
+        )
+        self.assertLessEqual(len(text), 20)
+        self.assertTrue(text.startswith("Başlık Sözleşme"))
+
+    def test_retry_after_above_the_retry_window_is_not_retried_early(self) -> None:
+        self.assertIsNone(
+            jobs._retry_after_seconds(
+                ToolError("IstFin rate limit reached. Retry after 9 seconds.")
+            )
+        )
+        self.assertEqual(
+            jobs._retry_after_seconds(
+                ToolError("IstFin rate limit reached. Retry after 4 seconds.")
+            ),
+            4.0,
+        )
+        self.assertEqual(jobs._retry_after_seconds(ToolError("rate limited")), 1.1)
+
+    async def test_istfin_refresh_does_not_retry_before_a_long_retry_after(self) -> None:
+        registered = {}
+
+        def register(**options):
+            def decorate(function):
+                registered[options["name"]] = function
+                return function
+
+            return decorate
+
+        refresh = AsyncMock(
+            side_effect=ToolError("IstFin rate limit reached. Retry after 9 seconds.")
+        )
+        sources = Mock(refresh_subject=refresh)
+        database = Mock(dispose=AsyncMock())
+        with (
+            patch.object(jobs.DBOS, "step", side_effect=register),
+            patch.object(jobs.DBOS, "workflow", side_effect=register),
+            patch.object(jobs, "create_hosted_async_engine", return_value=database),
+            patch.object(jobs, "SourceRefresher", return_value=sources),
+            patch.object(jobs, "_refresh_material_bodies", AsyncMock(return_value=0)),
+            patch.object(jobs.asyncio, "sleep", AsyncMock()) as sleep,
+        ):
+            jobs.register_refresh_workflow(HostedConfig(database_url="postgresql://test"))
+            with self.assertRaisesRegex(ToolError, "Retry after 9 seconds"):
+                await registered["qua_wiki_refresh_sources"](["XIST:TEST"], "kap_disclosures")
+
+        self.assertEqual(refresh.await_count, 1)
+        sleep.assert_not_awaited()
+        database.dispose.assert_awaited_once()
+
+    async def test_istfin_refresh_paces_calls_and_retries_once_on_rate_limit(self) -> None:
+        registered = {}
+
+        def register(**options):
+            def decorate(function):
+                registered[options["name"]] = function
+                return function
+
+            return decorate
+
+        refresh = AsyncMock(side_effect=[ToolError("rate", code="istfin_rate_limit"), None])
+        sources = Mock(refresh_subject=refresh)
+        database = Mock(dispose=AsyncMock())
+        with (
+            patch.object(jobs.DBOS, "step", side_effect=register),
+            patch.object(jobs.DBOS, "workflow", side_effect=register),
+            patch.object(jobs, "create_hosted_async_engine", return_value=database),
+            patch.object(jobs, "SourceRefresher", return_value=sources),
+            patch.object(jobs, "_refresh_material_bodies", AsyncMock(return_value=0)),
+            patch.object(jobs.asyncio, "sleep", AsyncMock()) as sleep,
+        ):
+            jobs.register_refresh_workflow(HostedConfig(database_url="postgresql://test"))
+            count = await registered["qua_wiki_refresh_sources"](["XIST:TEST"], "kap_disclosures")
+
+        self.assertEqual(count, 1)
+        self.assertEqual(refresh.await_count, 2)
+        sleep.assert_any_await(1.1)
+        database.dispose.assert_awaited_once()
+
+    def test_hosted_config_accepts_retired_wiki_keys(self) -> None:
+        cfg = HostedConfig.from_env(
+            {
+                "QUA_SAAS_WIKI_BRIEFS_QUEUE": "old",
+                "QUA_SAAS_WIKI_NEWS_TIER2_ENABLED": "true",
+            }
+        )
+        self.assertNotIn("wiki_briefs_queue", cfg.model_dump())
+        self.assertNotIn("wiki_news_tier2_enabled", cfg.model_dump())
+
+
+class PromptTests(unittest.TestCase):
+    def test_dossier_prompt_appears_only_when_the_tool_is_registered(self) -> None:
+        without = build_system_prompt(catalog_tool_registry())
+        with_wiki = build_system_prompt(catalog_tool_registry(use_wiki=True))
+        self.assertNotIn("BIST company dossier", without)
+        self.assertIn("data_market_bist_dossier", with_wiki)

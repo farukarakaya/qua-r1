@@ -45,12 +45,10 @@ saas:
   database_url: postgresql://database.example/qua
   api_port: 8181
   model_profile: analyst
-  wiki_cluster_model_profile: reader
   wiki_news_feeds: [https://news.example/feed.rss]
-  allowed_tools: [web.search, data.market.wiki_brief]
+  allowed_tools: [web.search, data.market.bist_dossier]
   wiki_crawl_enabled: true
   enable_istfin: true
-  wiki_platform_daily_token_budget: 250000
   static_dir: ./public
 """
 
@@ -65,41 +63,56 @@ class YamlConfigurationTests(unittest.IsolatedAsyncioTestCase):
         cfg = HostedConfig.from_env(
             {"CUSTOM_KEY": "fixture-key", "OTHER_SECRET": "excluded"}, config_file=self.file
         )
-        self.assertEqual(cfg.allowed_tools, ("web.search", "data.market.wiki_brief"))
+        self.assertEqual(cfg.allowed_tools, ("web.search", "data.market.bist_dossier"))
         self.assertEqual(cfg.wiki_news_feeds, ("https://news.example/feed.rss",))
         self.assertTrue(cfg.enable_istfin)
         self.assertTrue(cfg.wiki_crawl_enabled)
-        self.assertEqual(cfg.wiki_platform_daily_token_budget, 250000)
         self.assertNotIn("OTHER_SECRET", cfg.provider_credentials)
         with credentials.scoped(cfg.provider_credentials):
             analyst = get_profile(cfg.model_profile)
-            reader = get_profile(cfg.wiki_cluster_model_profile)
+            reader = get_profile("reader")
         self.assertEqual(analyst.resolve_api_key(cfg.provider_credentials), "fixture-key")
         self.assertEqual(analyst.base_url, "https://gateway.example/v1")
         self.assertEqual(reader.model, "vendor/reader")
         self.assertEqual(reader.role, "reader")
 
-    def test_legacy_wiki_article_settings_are_ignored(self):
+    def test_legacy_wiki_settings_are_ignored(self):
         self.file.write_text(
-            YAML + "  wiki_news_fetch_bodies: true\n  wiki_article_model_profile: old-model\n"
+            YAML
+            + "  wiki_news_fetch_bodies: true\n"
+            + "  wiki_article_model_profile: old-model\n"
+            + "  wiki_briefs_queue: old-briefs\n"
+            + "  wiki_briefs_concurrency: 3\n"
+            + "  wiki_brief_model_profile: old-brief\n"
+            + "  wiki_cluster_model_profile: old-cluster\n"
+            + "  wiki_news_tier2_enabled: true\n"
+            + "  wiki_platform_daily_token_budget: 250000\n"
         )
         cfg = HostedConfig.from_env(
             {"QUA_SAAS_WIKI_NEWS_FETCH_BODIES": "true"}, config_file=self.file
         )
         self.assertTrue(cfg.wiki_crawl_enabled)
         self.assertEqual(cfg.wiki_news_feeds, ("https://news.example/feed.rss",))
-        self.assertNotIn("wiki_news_fetch_bodies", cfg.model_dump())
-        self.assertNotIn("wiki_article_model_profile", cfg.model_dump())
+        for name in (
+            "wiki_news_fetch_bodies",
+            "wiki_article_model_profile",
+            "wiki_briefs_queue",
+            "wiki_briefs_concurrency",
+            "wiki_brief_model_profile",
+            "wiki_cluster_model_profile",
+            "wiki_news_tier2_enabled",
+            "wiki_platform_daily_token_budget",
+        ):
+            with self.subTest(name=name):
+                self.assertNotIn(name, cfg.model_dump())
 
     def test_dotenv_and_shell_override_yaml_without_modifying_process_environment(self):
         dotenv = self.directory / "secrets.env"
-        dotenv.write_text(
-            "CUSTOM_KEY=dotenv-key\nQUA_SAAS_WIKI_PLATFORM_DAILY_TOKEN_BUDGET=350000\n"
-        )
+        dotenv.write_text("CUSTOM_KEY=dotenv-key\nQUA_SAAS_PER_RUN_TOOL_LIMIT=18\n")
         with patch.dict(os.environ, {"QUA_SAAS_ENABLE_ISTFIN": "false"}, clear=True):
             cfg = HostedConfig.from_env(env_file=dotenv, config_file=self.file)
             self.assertFalse(cfg.enable_istfin)
-            self.assertEqual(cfg.wiki_platform_daily_token_budget, 350000)
+            self.assertEqual(cfg.per_run_tool_limit, 18)
             self.assertEqual(cfg.provider_credentials["CUSTOM_KEY"], "dotenv-key")
             self.assertNotIn("TR1_CONFIG", os.environ)
             self.assertNotIn("CUSTOM_KEY", os.environ)
@@ -253,7 +266,6 @@ class YamlConfigurationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(args.port, 9191)
         self.assertEqual(cfg.app_origin, "http://127.0.0.1:9191")
         self.assertEqual(cfg.model_profile, "analyst")
-        self.assertEqual(cfg.wiki_platform_daily_token_budget, 250000)
 
     def test_yaml_api_origin_is_respected_and_yaml_port_is_used(self):
         self.file.write_text(YAML + "  app_origin: https://research.example\n")

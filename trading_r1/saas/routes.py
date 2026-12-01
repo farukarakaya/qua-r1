@@ -26,7 +26,6 @@ from sqlalchemy.dialects import postgresql as pg
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from trading_r1.contract.spec import ToolError
 from trading_r1.runtime.modes import resolve_mode
 from trading_r1.saas.attachments import (
     MAX_ATTACHMENT_BYTES,
@@ -75,15 +74,6 @@ from trading_r1.saas.models import (
 )
 from trading_r1.saas.public_sources import market_publications, reader_markdown
 from trading_r1.saas.sse import prepare_sse_cursor, stream_run_events
-from trading_r1.saas.wiki.adapters import bist_key
-from trading_r1.saas.wiki.query import (
-    fetch_company_brief_view,
-    fetch_feed_status,
-    fetch_notes,
-    fetch_scan_run,
-    list_saved_scans,
-    query_changes,
-)
 from trading_r1.saas.worker import enqueue_run_in_transaction, workflow_id_for
 
 router = APIRouter()
@@ -2551,71 +2541,3 @@ async def get_audit(
             for r in rows
         ]
     }
-
-
-@router.get("/api/v1/workspaces/{workspace_id}/wiki/entities/{canonical_key}/brief")
-async def wiki_company_brief(
-    canonical_key: str,
-    request: Request,
-    member: MemberDep,
-    include_notes: bool = True,
-) -> dict[str, Any]:
-    engine: AsyncEngine = request.app.state.engine
-    async with workspace_tx(engine, member.workspace_id, member.user_id) as conn:
-        try:
-            view = await fetch_company_brief_view(conn, canonical_key)
-        except ToolError as exc:
-            raise _api_error(422, "invalid_wiki_symbol", str(exc)) from None
-        if view is None:
-            raise _api_error(404, "wiki_entity_not_found", "Company is unavailable in the wiki.")
-        view["notes"] = (
-            await fetch_notes(conn, member.workspace_id, UUID(view["entity"]["id"]))
-            if include_notes
-            else []
-        )
-        return view
-
-
-@router.get("/api/v1/workspaces/{workspace_id}/wiki/changes")
-async def wiki_changes(
-    request: Request,
-    member: MemberDep,
-    symbol: str | None = None,
-    since_commit_seq: Annotated[int, Query(ge=0)] = 0,
-    limit: Annotated[int, Query(ge=1, le=250)] = 50,
-) -> dict[str, Any]:
-    try:
-        key = bist_key(symbol) if symbol is not None else None
-    except ToolError as exc:
-        raise _api_error(422, "invalid_wiki_symbol", str(exc)) from None
-    engine: AsyncEngine = request.app.state.engine
-    async with workspace_tx(engine, member.workspace_id, member.user_id) as conn:
-        return await query_changes(
-            conn, canonical_key=key, since_commit_seq=since_commit_seq, limit=limit
-        )
-
-
-@router.get("/api/v1/workspaces/{workspace_id}/wiki/scans")
-async def wiki_scans(request: Request, member: MemberDep) -> dict[str, Any]:
-    engine: AsyncEngine = request.app.state.engine
-    async with workspace_tx(engine, member.workspace_id, member.user_id) as conn:
-        return {"scans": await list_saved_scans(conn, member.workspace_id)}
-
-
-@router.get("/api/v1/workspaces/{workspace_id}/wiki/scans/{scan_id}/runs/{run_id}")
-async def wiki_scan_run(
-    scan_id: UUID, run_id: UUID, request: Request, member: MemberDep
-) -> dict[str, Any]:
-    engine: AsyncEngine = request.app.state.engine
-    async with workspace_tx(engine, member.workspace_id, member.user_id) as conn:
-        run = await fetch_scan_run(conn, member.workspace_id, scan_id, run_id)
-    if run is None:
-        raise _api_error(404, "wiki_scan_run_not_found", "Saved scan run was not found.")
-    return run
-
-
-@router.get("/api/v1/workspaces/{workspace_id}/wiki/feeds/status")
-async def wiki_feeds_status(request: Request, member: MemberDep) -> dict[str, Any]:
-    engine: AsyncEngine = request.app.state.engine
-    async with workspace_tx(engine, member.workspace_id, member.user_id) as conn:
-        return await fetch_feed_status(conn)

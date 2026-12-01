@@ -418,6 +418,14 @@ def build_system_prompt(
             "external tool requests. Do not copy private report contents into those tools "
             "or shared memory."
         )
+    if registry.get("data_market_bist_dossier") is not None:
+        parts.append(
+            "## BIST company dossier\n\n"
+            "For any BIST stock lookup, load and call `data_market_bist_dossier` first before "
+            "separate `data_market_bist` or IstFin calls. It resolves BIST tickers and returns "
+            "cached profile, financial statements, cash flow, corporate actions, holders, "
+            "valuation ratios, and recent KAP/news in one call."
+        )
     if memory:
         parts.append(memory)
     return "\n\n".join(parts)

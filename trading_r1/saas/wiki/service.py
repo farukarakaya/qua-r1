@@ -1,7 +1,7 @@
 # Copyright 2026 Tauric Research
 # SPDX-License-Identifier: Apache-2.0
 
-"""Hosted per-run wiki service and workspace overlays."""
+"""Hosted per-run wiki service and lazy dataset cache."""
 
 from __future__ import annotations
 
@@ -10,33 +10,26 @@ import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
-from datetime import date, datetime
-from hashlib import sha256
+from datetime import date, datetime, time
 from typing import Any, Protocol
-from uuid import UUID, uuid4
+from uuid import UUID
 
 import sqlalchemy as sa
-from sqlalchemy.dialects import postgresql as pg
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from trading_r1.contract.spec import ToolError
-from trading_r1.saas.db import utc_now, workspace_tx
-from trading_r1.saas.models import (
-    wiki_review_checkpoints,
-    wiki_saved_scans,
-    wiki_scan_runs,
-    wiki_workspace_notes,
-)
-from trading_r1.saas.wiki import adapters, query, scans
+from trading_r1.saas.db import utc_now
+from trading_r1.saas.wiki import adapters, query
 from trading_r1.saas.wiki.freshness import (
     FreshnessDecision,
     is_coverage_fresh,
+    is_coverage_usable,
     is_refresh_due,
 )
 from trading_r1.saas.wiki.ingestion import CoverageWindow, IngestBatch, IngestionService
-from trading_r1.saas.wiki.models import brief_section_state, entities
 from trading_r1.tools.data import bist
-from trading_r1.tools.data.wiki_port import ScanDefinition, WikiPort
+from trading_r1.tools.data.market import bist_data
+from trading_r1.tools.data.wiki_port import WikiPort
 
 _LOG = logging.getLogger(__name__)
 BACKGROUND_REFRESH_TIMEOUT_S = 60.0
@@ -46,11 +39,20 @@ SOURCE_PROVIDERS = {
     "financial_statements": "borsapy",
     "daily_ratios": "istfin",
     "index_roster": "borsapy",
+    "profile": "borsapy",
 }
-_REFRESH_WAVES = (("kap_disclosures",), ("daily_prices", "financial_statements"), ("daily_ratios",))
-_BRIEF_FAMILIES = tuple(family for wave in _REFRESH_WAVES for family in wave)
+_CACHEABLE_DATASETS = frozenset(
+    bist_data._CACHEABLE_DATASETS | {"istfin_disclosure", "istfin_ratios"}
+)
+_DOSSIER_DATASETS = (
+    "profile",
+    "income_statement",
+    "balance_sheet",
+    "cash_flow",
+    "corporate_actions",
+    "holders",
+)
 type Row = dict[str, Any]
-type EnqueueBrief = Callable[[UUID, str, str], Awaitable[None]]
 
 
 class EnqueueRefresh(Protocol):
@@ -59,55 +61,77 @@ class EnqueueRefresh(Protocol):
     ) -> None: ...
 
 
-def should_refresh_family(
-    family: str,
-    coverage_row: Mapping[str, Any],
-    *,
-    enabled: bool,
-    now: datetime,
-    started_at: datetime,
-    force: bool = False,
-) -> bool:
-    """Decide whether a source family needs a refresh within the current wave."""
-    if not enabled:
-        return False
-    fresh = is_coverage_fresh(
-        family,
-        coverage_row.get("last_checked_at"),
+def _cache_target(tool_name: str, args: Row, payload: Row) -> tuple[str, str, str] | None:
+    if tool_name == "data.market.bist":
+        dataset = payload.get("dataset") or args.get("dataset")
+        if not dataset:
+            return None
+        if dataset == "disclosure":
+            disclosure_id = args.get("disclosure_id")
+            return ("borsapy", dataset, f"KAP:{disclosure_id}") if disclosure_id else None
+        symbol = payload.get("symbol") or args.get("symbol")
+        return ("borsapy", dataset, adapters.bist_key(symbol)) if symbol else None
+    if tool_name == "data.market.istfin_disclosure":
+        return "istfin", "istfin_disclosure", f"KAP:{args['disclosure_id']}"
+    if tool_name == "data.market.istfin_ratios":
+        return "istfin", "istfin_ratios", adapters.bist_key(args["symbol"])
+    if tool_name == "data.market.istfin_news":
+        symbols = args.get("symbols") or []
+        key = adapters.bist_key(symbols[0]) if len(symbols) == 1 else "global:kap"
+        return "istfin", "istfin_news", key
+    return None
+
+
+def _cache_fresh(
+    row: Row | None, dataset: str, now: datetime, *, force: bool = False
+) -> FreshnessDecision:
+    if row is None:
+        return FreshnessDecision(False, "unchecked")
+    if dataset == "istfin_ratios":
+        as_of = row.get("as_of")
+        try:
+            day = date.fromisoformat(str(as_of)[:10])
+        except ValueError:
+            day = None
+        covered_through = (
+            datetime.combine(day, time.max, tzinfo=bist.istanbul()) if day is not None else None
+        )
+        return is_coverage_usable(
+            "daily_ratios",
+            {
+                **row,
+                "last_checked_at": row["fetched_at"],
+                "covered_through": covered_through,
+            },
+            now=now,
+            force_refresh=force,
+        )
+    return is_coverage_fresh(
+        dataset,
+        row["fetched_at"],
         now=now,
-        covered_through=coverage_row.get("covered_through"),
-        invalidated_at=coverage_row.get("invalidated_at"),
-        status=coverage_row.get("status", "ok"),
+        invalidated_at=row["invalidated_at"],
         force_refresh=force,
-    ).fresh
-    if fresh:
-        return False
-    checked = coverage_row.get("last_checked_at")
-    if checked is None or checked < started_at:
-        return True
-    invalidated = coverage_row.get("invalidated_at")
-    return invalidated is not None and invalidated >= checked and not coverage_row.get("error_code")
+    )
 
 
 class SourceRefresher:
-    """Coordinate single-flight provider reads for briefs, scans, and batch jobs."""
+    """Coordinate single-flight provider reads for batch refreshes."""
 
     def __init__(
         self,
         worker_db: AsyncEngine,
         *,
-        enqueue_brief: EnqueueBrief | None = None,
         fetchers: Mapping[str, Callable[[str], Awaitable[IngestBatch]]] | None = None,
         enable_istfin: bool = True,
     ) -> None:
         self.worker_db = worker_db
-        self.enqueue_brief = enqueue_brief
         self.fetchers = fetchers or {}
         self.enable_istfin = enable_istfin
         self.ingestion = IngestionService()
 
     @asynccontextmanager
-    async def _refresh_lock(
+    async def refresh_lock(
         self, key: str, deadline: float
     ) -> AsyncIterator[AsyncConnection | None]:
         # A session lock holds the flight across provider calls without holding a transaction.
@@ -239,7 +263,7 @@ class SourceRefresher:
     ) -> str | None:
         if not self.enabled(family):
             return "The source provider is disabled."
-        async with self._refresh_lock(key, deadline) as conn:
+        async with self.refresh_lock(key, deadline) as conn:
             if conn is None:
                 return "Timed out waiting for the source refresh."
             now = utc_now()
@@ -251,7 +275,7 @@ class SourceRefresher:
                         return None
                     return coverage.get("error_message") or coverage.get("status")
                 if family == "index_roster":
-                    existing = await scans.resolve_active_members(
+                    existing = await query.resolve_active_members(
                         conn, key, now.astimezone(bist.istanbul()).date()
                     )
                     entity = None
@@ -265,70 +289,6 @@ class SourceRefresher:
                 batch = replace(batch, actor_kind=actor_kind)
             return await self._ingest_refresh(conn, key, family, batch, now)
 
-    async def refresh_brief(
-        self, key: str, entity: Row, started_at: datetime, deadline: float, *, force: bool
-    ) -> tuple[set[str], dict[str, str]]:
-        affected = {key}
-        errors: dict[str, str] = {}
-        async with self._refresh_lock(key, deadline) as conn:
-            if conn is None:
-                return affected, {"refresh": "Timed out waiting for the company source refresh."}
-            # A filing or close can invalidate another family in the next wave.
-            for wave in _REFRESH_WAVES:
-                async with conn.begin():
-                    coverage = await self.coverage(conn, key)
-                now = utc_now()
-                stale = [
-                    family
-                    for family in wave
-                    if should_refresh_family(
-                        family,
-                        coverage.get(family, {}),
-                        enabled=self.enabled(family),
-                        now=now,
-                        started_at=started_at,
-                        force=force,
-                    )
-                ]
-                results = await asyncio.gather(
-                    *(
-                        self._fetch_batch(key, family, entity, coverage.get(family, {}), deadline)
-                        for family in stale
-                    )
-                )
-                for family, batch in zip(stale, results, strict=True):
-                    if error := await self._ingest_refresh(conn, key, family, batch, now):
-                        errors[family] = error
-                    if isinstance(batch, IngestBatch):
-                        affected.update(entity.canonical_key for entity in batch.entities)
-        return affected, errors
-
-    async def enqueue_dirty(self, keys: set[str]) -> None:
-        if self.enqueue_brief is None or not keys:
-            return
-        table = brief_section_state
-        try:
-            async with self.worker_db.connect() as conn:
-                jobs = (
-                    await conn.execute(
-                        sa.select(
-                            table.c.entity_id, table.c.section_key, table.c.pending_basis_hash
-                        )
-                        .join(entities, entities.c.id == table.c.entity_id)
-                        .where(
-                            entities.c.canonical_key.in_(keys),
-                            table.c.pending_basis_hash.is_not(None),
-                            sa.or_(
-                                table.c.last_error_code.is_(None), table.c.retry_at <= utc_now()
-                            ),
-                        )
-                    )
-                ).all()
-            for job in jobs:
-                await self.enqueue_brief(*job)
-        except Exception as exc:
-            _LOG.warning("Wiki brief enqueue failed (%s)", type(exc).__name__)
-
 
 class WikiService(WikiPort):
     def __init__(
@@ -337,398 +297,87 @@ class WikiService(WikiPort):
         *,
         workspace_id: UUID | str,
         user_id: UUID | str,
-        app_db: AsyncEngine | None = None,
-        enqueue_brief: EnqueueBrief | None = None,
-        enqueue_refresh: EnqueueRefresh | None = None,
         fetchers: Mapping[str, Callable[[str], Awaitable[IngestBatch]]] | None = None,
         refresh_timeout_s: float = 8,
         enable_istfin: bool = True,
     ) -> None:
         self.worker_db = worker_db
-        self.app_db = app_db if app_db is not None else worker_db
         self.workspace_id, self.user_id = UUID(str(workspace_id)), UUID(str(user_id))
-        self.enqueue_refresh = enqueue_refresh
         self.refresh_timeout_s = refresh_timeout_s
+        self.enable_istfin = enable_istfin
         self.sources = SourceRefresher(
             worker_db,
-            enqueue_brief=enqueue_brief,
             fetchers=fetchers,
             enable_istfin=enable_istfin,
         )
 
-    async def read_brief(
-        self, symbol: str, *, force_refresh: bool = False, include_notes: bool = True
-    ) -> Row:
-        started_at = utc_now()
-        deadline = asyncio.get_running_loop().time() + self.refresh_timeout_s
+    async def read_cached_fetch(self, tool_name: str, args: Row) -> Row | None:
+        target = _cache_target(tool_name, args, {})
+        if target is None:
+            return None
+        provider, dataset, key = target
         async with self.worker_db.connect() as conn:
-            key, entity = await query.resolve_entity_key(conn, symbol)
-            coverage = await self.sources.coverage(conn, key)
-        affected = {key}
-        errors: dict[str, str] = {}
-        if any(
-            self.sources.enabled(family)
-            and not self.sources.fresh(
-                family, coverage.get(family, {}), started_at, force=force_refresh
-            ).fresh
-            for family in _BRIEF_FAMILIES
-        ):
-            affected, errors = await self.sources.refresh_brief(
-                key, entity or {}, started_at, deadline, force=force_refresh
-            )
-
-        await self.sources.enqueue_dirty(affected)
-        async with self.worker_db.connect() as conn:
-            view = await query.fetch_company_brief_view(conn, key)
-            coverage = await self.sources.coverage(conn, key)
-        for family, row in coverage.items():
-            if row.get("error_message") and self.sources.enabled(family):
-                errors.setdefault(family, row["error_message"])
-        if view is None:
-            detail = " ".join(errors.values())
-            message = f"No company data available for {key}."
-            raise ToolError(f"{message} {detail}".strip(), code="wiki_entity_unavailable")
-
-        now = utc_now()
-        view["freshness"] = {
-            family: asdict(self.sources.fresh(family, coverage.get(family, {}), now))
-            if self.sources.enabled(family)
-            else {"fresh": False, "reason": "disabled"}
-            for family in _BRIEF_FAMILIES
-        }
-        view["refresh_errors"] = errors
-        view["notes"] = await self._notes(UUID(view["entity"]["id"])) if include_notes else []
-        return view
-
-    async def _refresh_scan_members(
-        self, stale: list[str], family: str
-    ) -> tuple[set[str], dict[str, str]]:
-        if not stale:
-            return set(), {}
-        if not self.sources.enabled(family):
-            return set(), dict.fromkeys(stale, "The source provider is disabled.")
-        if len(stale) > scans.INLINE_SCAN_REFRESH_LIMIT:
-            if self.enqueue_refresh is not None:
-                digest = sha256(",".join(sorted(stale)).encode()).hexdigest()
-                try:
-                    await self.enqueue_refresh(
-                        symbols=stale, data_family=family, dedup_key=f"{family}:{digest}"
-                    )
-                    return set(stale), {}
-                except Exception as exc:
-                    _LOG.warning("Wiki batch enqueue failed (%s)", type(exc).__name__)
-            return set(), dict.fromkeys(stale, "Could not queue the source refresh.")
-
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + 12
-        semaphore = asyncio.Semaphore(4)
-        errors: dict[str, str] = dict.fromkeys(stale, "Source refresh timed out.")
-
-        async def refresh(key: str) -> None:
-            async with semaphore:
-                error = await self.sources.refresh_subject(
-                    key, family, min(deadline, loop.time() + self.refresh_timeout_s)
-                )
-                if error:
-                    errors[key] = error
-                else:
-                    errors.pop(key)
-
-        try:
-            async with asyncio.timeout_at(deadline):
-                await asyncio.gather(*(refresh(key) for key in stale))
-        except TimeoutError:
-            pass
-        await self.sources.enqueue_dirty(set(stale))
-        return set(), errors
-
-    async def run_scan(
-        self,
-        definition: ScanDefinition | None = None,
-        *,
-        save_as: str | None = None,
-        scan_id: str | None = None,
-    ) -> Row:
-        scan_uuid = _scan_uuid(scan_id) if scan_id is not None else None
-        if save_as is not None and not (save_as := save_as.strip()):
-            raise ToolError("Provide a nonempty saved scan name.")
-        if scan_uuid is not None:
-            table = wiki_saved_scans
-            async with workspace_tx(self.app_db, self.workspace_id, self.user_id) as conn:
-                saved = await conn.scalar(
-                    sa.select(table.c.definition).where(
-                        table.c.workspace_id == self.workspace_id, table.c.id == scan_uuid
-                    )
-                )
-            if saved is None and save_as is None:
-                raise ToolError("Saved scan was not found.", code="wiki_scan_not_found")
-            if saved is not None:
-                overrides = definition.model_dump(exclude_unset=True) if definition else {}
-                definition = ScanDefinition.model_validate({**saved, **overrides})
-
-        definition = definition or ScanDefinition()
-        key = adapters.bist_key(definition.universe_key)
-        definition = definition.model_copy(update={"universe_key": key})
-        family = scans.METRIC_DATA_FAMILY.get(definition.metric_key)
-        if family is None:
-            raise ToolError("Use a supported stock wiki metric.")
-        provider = SOURCE_PROVIDERS[family]
-        now = utc_now()
-        as_of = definition.membership_as_of or now.astimezone(bist.istanbul()).date()
-        async with self.worker_db.connect() as conn:
-            roster = (await self.sources.coverage(conn, key)).get("index_roster", {})
-        roster_error = None
-        if not self.sources.fresh("index_roster", roster, now).fresh:
-            deadline = asyncio.get_running_loop().time() + self.refresh_timeout_s
-            roster_error = await self.sources.refresh_subject(key, "index_roster", deadline)
-
-        async with self.worker_db.connect() as conn:
-            members = await scans.resolve_active_members(conn, key, as_of)
-            coverage = await scans.fetch_scan_coverage(conn, members.keys(), family, provider)
-        now = utc_now()
-        stale = [
-            member
-            for member in members
-            if is_refresh_due(family, coverage.get(member, {}), now=now).due
-        ]
-        queued, refresh_errors = await self._refresh_scan_members(stale, family)
-
-        async with self.worker_db.connect() as conn:
-            await conn.execution_options(isolation_level="REPEATABLE READ")
-            members = await scans.resolve_active_members(conn, key, as_of)
-            if not members and roster_error:
-                raise ToolError(roster_error, code="wiki_roster_unavailable")
-            result = await scans.read_scan(
+            row = await query.read_dataset_cache(
                 conn,
-                definition,
-                members=members,
-                membership_as_of=as_of,
                 provider=provider,
-                now=now,
-                queued=queued,
-                refresh_errors=refresh_errors,
-                roster_error=roster_error,
-            )
-        if save_as is not None or scan_uuid is not None:
-            if not result["wiki_commit_seq"]:
-                raise ToolError("No stock wiki commit is available to save.")
-            result["scan_id"], result["run_id"] = await self._save_scan(
-                result, members.keys(), scan_uuid, save_as
-            )
-        return result
-
-    async def _save_scan(
-        self, result: Row, members: Collection[str], scan_id: UUID | None, name: str | None
-    ) -> tuple[str, str]:
-        table = wiki_saved_scans
-        run_id = uuid4()
-        now = utc_now()
-        workspace = table.c.workspace_id == self.workspace_id
-        definition = result["definition"]
-        async with workspace_tx(self.app_db, self.workspace_id, self.user_id) as conn:
-            if name is not None:
-                # A name-only upsert must coalesce across concurrent runs in this workspace.
-                lock = sa.func.hashtextextended(f"qua:wiki:scan:{self.workspace_id}:{name}", 0)
-                await conn.execute(sa.select(sa.func.pg_advisory_xact_lock(lock)))
-                matching = await conn.scalar(
-                    sa.select(table.c.id).where(workspace, table.c.name == name)
-                )
-                if matching is not None and scan_id is not None and matching != scan_id:
-                    raise ToolError("A saved scan already uses this name.")
-                scan_id = scan_id or matching or uuid4()
-            else:
-                name = await conn.scalar(
-                    sa.select(table.c.name)
-                    .where(workspace, table.c.id == scan_id)
-                    .with_for_update()
-                )
-                if name is None:
-                    raise ToolError("Saved scan was not found.", code="wiki_scan_not_found")
-            insert = pg.insert(table).values(
-                workspace_id=self.workspace_id,
-                id=scan_id,
-                name=name,
-                universe_key=definition["universe_key"],
-                definition=definition,
-                created_by=self.user_id,
-                created_at=now,
-                updated_at=now,
-            )
-            await conn.execute(
-                insert.on_conflict_do_update(
-                    index_elements=list(table.primary_key),
-                    set_={
-                        key: insert.excluded[key]
-                        for key in ("name", "universe_key", "definition", "updated_at")
-                    },
-                )
-            )
-            await conn.execute(
-                sa.insert(wiki_scan_runs).values(
-                    workspace_id=self.workspace_id,
-                    id=run_id,
-                    scan_id=scan_id,
-                    membership_as_of=date.fromisoformat(result["membership_as_of"]),
-                    wiki_commit_seq=result["wiki_commit_seq"],
-                    coverage_summary=result["coverage_summary"],
-                    results={**result, "member_keys": list(members)},
-                    created_by=self.user_id,
-                    created_at=now,
-                )
-            )
-        return str(scan_id), str(run_id)
-
-    async def list_changes(
-        self,
-        *,
-        symbol: str | None = None,
-        scan_id: str | None = None,
-        since_commit_seq: int | None = None,
-        use_checkpoint: bool = True,
-        advance_checkpoint: bool = False,
-        limit: int = 50,
-    ) -> Row:
-        key = adapters.bist_key(symbol) if symbol is not None else None
-        table = wiki_review_checkpoints
-        scope = {
-            "workspace_id": self.workspace_id,
-            "user_id": self.user_id,
-            "scope_kind": "scan" if scan_id is not None else "global" if key is None else "entity",
-            "scope_key": scan_id or key or "global",
-        }
-        member_keys = None
-        if scan_id is not None:
-            scan_uuid = _scan_uuid(scan_id)
-            scope["scope_key"] = f"{scan_uuid}:{key}" if key else str(scan_uuid)
-            async with workspace_tx(self.app_db, self.workspace_id, self.user_id) as conn:
-                run = await query.fetch_latest_scan_run(conn, self.workspace_id, scan_uuid)
-                if run is None:
-                    raise ToolError("Saved scan has no runs.", code="wiki_scan_not_found")
-                member_keys = run["results"].get("member_keys")
-                if member_keys is None:
-                    saved = wiki_saved_scans.c
-                    universe = await conn.scalar(
-                        sa.select(saved.universe_key).where(
-                            saved.workspace_id == self.workspace_id, saved.id == scan_uuid
-                        )
-                    )
-                    member_keys = (
-                        await scans.resolve_active_members(
-                            conn, universe, date.fromisoformat(run["membership_as_of"])
-                        )
-                    ).keys()
-                checkpoint_seq = (
-                    await conn.scalar(sa.select(table.c.last_commit_seq).filter_by(**scope))
-                    if since_commit_seq is None and use_checkpoint
-                    else None
-                )
-            if since_commit_seq is None:
-                since_commit_seq = max(checkpoint_seq or 0, run["wiki_commit_seq"])
-        elif since_commit_seq is None and use_checkpoint:
-            async with workspace_tx(self.app_db, self.workspace_id, self.user_id) as conn:
-                since_commit_seq = await conn.scalar(
-                    sa.select(table.c.last_commit_seq).filter_by(**scope)
-                )
-        async with self.worker_db.connect() as conn:
-            result = await query.query_changes(
-                conn,
+                dataset=dataset,
                 canonical_key=key,
-                canonical_keys=member_keys,
-                since_commit_seq=since_commit_seq or 0,
-                limit=limit,
+                params_hash=query.params_hash(args),
             )
-        next_seq = result["next_since_commit_seq"]
-        if advance_checkpoint and 0 < next_seq <= result["latest_commit_seq"]:
-            async with workspace_tx(self.app_db, self.workspace_id, self.user_id) as conn:
-                insert = pg.insert(table).values(
-                    **scope, last_commit_seq=next_seq, reviewed_at=utc_now()
-                )
-                await conn.execute(
-                    insert.on_conflict_do_update(
-                        index_elements=list(table.primary_key),
-                        set_={
-                            "last_commit_seq": insert.excluded.last_commit_seq,
-                            "reviewed_at": insert.excluded.reviewed_at,
-                        },
-                        where=table.c.last_commit_seq < insert.excluded.last_commit_seq,
-                    )
-                )
-        return result
-
-    async def _entity_id(self, symbol: str) -> UUID:
-        async with self.worker_db.connect() as conn:
-            key, entity = await query.resolve_entity_key(conn, symbol)
-        if entity is None:
-            raise ToolError(f"No wiki entity exists for {key}.", code="wiki_entity_not_found")
-        return entity["id"]
-
-    async def _notes(self, entity_id: UUID) -> list[Row]:
-        async with workspace_tx(self.app_db, self.workspace_id, self.user_id) as conn:
-            return await query.fetch_notes(conn, self.workspace_id, entity_id)
-
-    async def read_notes(self, symbol: str) -> list[Row]:
-        return await self._notes(await self._entity_id(symbol))
-
-    async def write_note(
-        self,
-        symbol: str,
-        body_markdown: str,
-        *,
-        section_key: str | None = None,
-        source_refs: tuple[str, ...] = (),
-    ) -> Row:
-        if not body_markdown.strip():
-            raise ToolError("Provide a nonempty wiki note.")
-        if section_key is not None and section_key not in ("key_metrics", *query.BRIEF_SECTIONS):
-            raise ToolError("Use an existing wiki brief section key.")
-        entity_id = await self._entity_id(symbol)
-        table = wiki_workspace_notes
-        now = utc_now()
-        async with workspace_tx(self.app_db, self.workspace_id, self.user_id) as conn:
-            row = (
-                (
-                    await conn.execute(
-                        sa.insert(table)
-                        .values(
-                            workspace_id=self.workspace_id,
-                            id=uuid4(),
-                            entity_id=entity_id,
-                            section_key=section_key,
-                            body_markdown=body_markdown,
-                            source_refs=list(source_refs),
-                            created_by=self.user_id,
-                            created_at=now,
-                            updated_at=now,
-                        )
-                        .returning(table)
-                    )
-                )
-                .mappings()
-                .one()
-            )
-        return query.json_row(row)
+        if row is None:
+            return None
+        return row["payload"] if _cache_fresh(row, dataset, utc_now()).fresh else None
 
     async def record_tool_fetch(
         self, tool_name: str, args: Row, result_payload: Row, *, as_of: str | None = None
     ) -> None:
+        await self._persist_tool_fetch(
+            tool_name, args, result_payload, as_of=as_of, raise_on_error=False
+        )
+
+    async def _persist_tool_fetch(
+        self,
+        tool_name: str,
+        args: Row,
+        result_payload: Row,
+        *,
+        as_of: str | None = None,
+        raise_on_error: bool = True,
+    ) -> None:
         try:
-            sector = financial_group = None
-            if tool_name == "data.market.bist":
-                dataset = result_payload["dataset"]
-                if dataset not in ("profile", "income_statement", "balance_sheet"):
-                    return
-                if dataset != "profile":
-                    async with self.worker_db.connect() as conn:
-                        _, entity = await query.resolve_entity_key(conn, result_payload["symbol"])
-                    sector = entity["sector"] if entity else None
-                    financial_group = entity.get("financial_group") if entity else None
-            batch = self._tool_batch(tool_name, args, result_payload, sector, financial_group)
-            if batch is None:
+            target = _cache_target(tool_name, args, result_payload)
+            if target is None:
                 return
+            provider, dataset, key = target
+            sector = financial_group = None
+            if tool_name == "data.market.bist" and dataset in (
+                "income_statement",
+                "balance_sheet",
+                "cash_flow",
+            ):
+                async with self.worker_db.connect() as conn:
+                    _, entity = await query.resolve_entity_key(conn, key)
+                sector = entity["sector"] if entity else None
+                financial_group = entity.get("financial_group") if entity else None
+            batch = self._tool_batch(tool_name, args, result_payload, sector, financial_group)
+            now = utc_now()
             async with self.worker_db.begin() as conn:
-                await self.sources.ingestion.ingest_batch(conn, batch, update_coverage=False)
-            await self.sources.enqueue_dirty({entity.canonical_key for entity in batch.entities})
+                if batch is not None:
+                    await self.sources.ingestion.ingest_batch(conn, batch, update_coverage=False)
+                if dataset in _CACHEABLE_DATASETS:
+                    await query.upsert_dataset_cache(
+                        conn,
+                        provider=provider,
+                        dataset=dataset,
+                        canonical_key=key,
+                        params=args,
+                        payload=result_payload,
+                        as_of=as_of,
+                        fetched_at=now,
+                    )
         except Exception as exc:
+            if raise_on_error:
+                raise
             _LOG.warning("Wiki write-through failed for %s (%s)", tool_name, type(exc).__name__)
 
     @staticmethod
@@ -749,7 +398,11 @@ class WikiService(WikiPort):
                 batch = adapters.normalize_istfin_disclosures(None, [payload["disclosure"]])
             case "data.market.istfin_ratios":
                 batch = adapters.normalize_istfin_ratios(payload["symbol"], payload["rows"])
-            case "data.market.bist" if payload["dataset"] in ("income_statement", "balance_sheet"):
+            case "data.market.bist" if payload["dataset"] in (
+                "income_statement",
+                "balance_sheet",
+                "cash_flow",
+            ):
                 batch = adapters.normalize_bist_statements(
                     payload["symbol"],
                     financial_group=args.get("financial_group") or financial_group,
@@ -757,6 +410,7 @@ class WikiService(WikiPort):
                     cadence=args.get("cadence", "annual"),
                     income_rows=payload["rows"] if payload["dataset"] == "income_statement" else [],
                     balance_rows=payload["rows"] if payload["dataset"] == "balance_sheet" else [],
+                    cash_flow_rows=payload["rows"] if payload["dataset"] == "cash_flow" else [],
                 )
             case "data.market.bist" if payload["dataset"] == "profile" and payload.get("symbol"):
                 key = adapters.bist_key(payload["symbol"])
@@ -781,9 +435,150 @@ class WikiService(WikiPort):
                 return None
         return replace(batch, actor_kind="write_through")
 
+    async def read_bist_dossier(self, symbol: str, *, force_refresh: bool = False) -> Row:
+        key = adapters.bist_key(symbol)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 12
+        errors: dict[str, str] = {}
+        async with self.worker_db.connect() as conn:
+            key, entity = await query.resolve_entity_key(conn, key)
+            bundle = await query.read_entity_cache_bundle(conn, key)
+            coverage = await self.sources.coverage(conn, key)
+        if entity is None:
+            try:
+                await self._refresh_bist_dataset(key, "profile")
+            except Exception:
+                raise ToolError(
+                    f"No company profile available for {key}.", code="wiki_entity_unavailable"
+                ) from None
+            async with self.worker_db.connect() as conn:
+                key, entity = await query.resolve_entity_key(conn, key)
+                bundle = await query.read_entity_cache_bundle(conn, key)
+                coverage = await self.sources.coverage(conn, key)
+            if entity is None:
+                raise ToolError(
+                    f"No company data available for {key}.", code="wiki_entity_unavailable"
+                )
 
-def _scan_uuid(scan_id: str) -> UUID:
-    try:
-        return UUID(str(scan_id))
-    except ValueError:
-        raise ToolError("Use a valid saved scan ID.") from None
+        now = utc_now()
+        missing = self._missing_datasets(bundle, coverage, now, force_refresh)
+        if missing:
+            async with self.sources.refresh_lock(key, deadline) as conn:
+                if conn is None:
+                    errors["refresh"] = "Timed out waiting for the company source refresh."
+                else:
+                    async with self.worker_db.connect() as read_conn:
+                        bundle = await query.read_entity_cache_bundle(read_conn, key)
+                        coverage = await self.sources.coverage(read_conn, key)
+                    now = utc_now()
+                    pending = self._missing_datasets(bundle, coverage, now, force_refresh)
+                    results = await asyncio.gather(
+                        *(self._refresh_dataset(key, dataset, deadline) for dataset in pending),
+                        return_exceptions=True,
+                    )
+                    for dataset, result in zip(pending, results, strict=True):
+                        if isinstance(result, asyncio.CancelledError):
+                            raise result
+                        if isinstance(result, BaseException):
+                            errors[dataset] = (
+                                str(result)
+                                if isinstance(result, ToolError)
+                                else f"{type(result).__name__}: refresh failed"
+                            )
+
+        now = utc_now()
+        async with self.worker_db.connect() as conn:
+            view = await query.fetch_dossier_view(conn, key)
+            bundle = await query.read_entity_cache_bundle(conn, key)
+            coverage = await self.sources.coverage(conn, key)
+        if view is None:
+            raise ToolError(f"No company data available for {key}.", code="wiki_entity_unavailable")
+        view["freshness"] = {
+            dataset: asdict(_cache_fresh(bundle.get(dataset), dataset, now))
+            for dataset in _DOSSIER_DATASETS
+        }
+        if self.enable_istfin:
+            view["freshness"]["daily_ratios"] = asdict(
+                self.sources.fresh("daily_ratios", coverage.get("daily_ratios", {}), now)
+            )
+            view["freshness"]["kap_disclosures"] = asdict(
+                self.sources.fresh("kap_disclosures", coverage.get("kap_disclosures", {}), now)
+            )
+        view["refresh_errors"] = errors
+        return view
+
+    def _missing_datasets(
+        self,
+        bundle: Mapping[str, Row],
+        coverage: Mapping[str, Row],
+        now: datetime,
+        force_refresh: bool,
+    ) -> list[str]:
+        missing = [
+            dataset
+            for dataset in _DOSSIER_DATASETS
+            if not _cache_fresh(bundle.get(dataset), dataset, now, force=force_refresh).fresh
+        ]
+        if self.enable_istfin:
+            for family in ("daily_ratios", "kap_disclosures"):
+                if not self.sources.fresh(
+                    family, coverage.get(family, {}), now, force=force_refresh
+                ).fresh:
+                    missing.append(family)
+        return missing
+
+    async def _refresh_dataset(self, key: str, dataset: str, deadline: float) -> None:
+        async with asyncio.timeout_at(deadline):
+            if dataset == "daily_ratios":
+                batch = await adapters.fetch_istfin_ratios_batch(key)
+                async with self.worker_db.begin() as conn:
+                    await self.sources.ingestion.ingest_batch(conn, batch)
+                return
+            if dataset == "kap_disclosures":
+                remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+                batch = await adapters.fetch_istfin_kap_batch(key, timeout_s=remaining)
+                async with self.worker_db.begin() as conn:
+                    await self.sources.ingestion.ingest_batch(conn, batch)
+                return
+            await self._refresh_bist_dataset(key, dataset)
+
+    async def _refresh_bist_dataset(self, key: str, dataset: str) -> None:
+        async with self.worker_db.connect() as conn:
+            _, entity = await query.resolve_entity_key(conn, key)
+        entity = entity or {}
+        ticker = key.removeprefix("XIST:")
+        statements = dataset in ("income_statement", "balance_sheet", "cash_flow")
+        financial_group = entity.get("financial_group") if statements else None
+        if statements and financial_group is None:
+            financial_group, _ = adapters.resolve_bist_reporting_group(
+                ticker, sector=entity.get("sector")
+            )
+        if dataset == "cash_flow" and financial_group == "UFRS":
+            return
+        req = bist_data.BistDataRequest(
+            symbol=key, dataset=dataset, financial_group=financial_group
+        )
+        notes: list[str] = []
+        if dataset == "corporate_actions":
+            rows, notes = await bist.run(key, dataset, lambda _: bist_data._fetch_actions(ticker))
+            rows = rows[: req.limit]
+        else:
+            rows, _ = await bist.run(key, dataset, lambda bp: bist_data._fetch(bp, req, ticker))
+        if not rows:
+            raise ToolError(f"No {dataset} available for {key}.", code="wiki_provider_error")
+        payload = {
+            "dataset": dataset,
+            "symbol": key,
+            "rows": rows,
+            "notes": bist_data._dataset_notes(dataset, notes),
+        }
+        as_of = None
+        if dataset == "corporate_actions":
+            as_of = rows[0].get("Date")
+        await self._persist_tool_fetch(
+            "data.market.bist",
+            req.model_dump(mode="json"),
+            payload,
+            as_of=as_of,
+            raise_on_error=True,
+        )
