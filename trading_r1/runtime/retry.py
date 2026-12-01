@@ -14,6 +14,8 @@ from __future__ import annotations
 import asyncio
 import random
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 RETRYABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
@@ -45,13 +47,25 @@ def is_quota(err: BaseException | Any) -> bool:
     return error_code(err) in QUOTA_CODES
 
 
-def retry_after_s(err: BaseException) -> float | None:
-    """The server's `Retry-After` in seconds (capped at `RETRY_AFTER_CAP_S`), when it sent one."""
+def retry_after_s(
+    err: BaseException, *, cap_s: float = RETRY_AFTER_CAP_S, now: datetime | None = None
+) -> float | None:
+    """The server's `Retry-After` as delay seconds or an HTTP date, capped for the caller."""
     headers = getattr(getattr(err, "response", None), "headers", None)
-    try:
-        return min(max(float(headers["retry-after"]), 0.0), RETRY_AFTER_CAP_S)
-    except (KeyError, TypeError, ValueError):
+    value = headers.get("retry-after") if headers is not None else None
+    if value is None:
         return None
+    try:
+        delay = float(value)
+    except (TypeError, ValueError):
+        try:
+            retry_at = parsedate_to_datetime(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=UTC)
+        delay = (retry_at - (now or datetime.now(UTC))).total_seconds()
+    return min(max(0.0, delay), cap_s)
 
 
 def status_of(err: BaseException) -> int | None:
