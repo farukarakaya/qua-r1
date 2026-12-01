@@ -34,6 +34,7 @@ import {
   listWorkspaces,
   logout,
   makeRequestKey,
+  renameSession,
   retryRun,
   streamRunEvents,
   uploadAttachment,
@@ -789,6 +790,31 @@ export function App() {
     }
   }
 
+  async function onRenameSession(sessionId: string, title: string): Promise<boolean> {
+    const w = currentWorkspace();
+    if (!w) {
+      return false;
+    }
+    setBannerError(null);
+    try {
+      const updated = await renameSession(w.id, sessionId, title);
+      setActiveSession((prev) =>
+        prev && prev.id === sessionId ? { ...prev, ...updated } : prev,
+      );
+      setSessions((prev) =>
+        prev.map((s) => (s.id === sessionId ? { ...s, title: updated.title } : s)),
+      );
+      return true;
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 404)) {
+        await handleUnauthorizedOrAccessLost(err);
+      } else {
+        setBannerError("session.renameFailed");
+      }
+      return false;
+    }
+  }
+
   function reportSubmissionError(err: unknown, fallback: MessageKey, wid: string, sid?: string) {
     if (err instanceof ApiError && err.code === "idea_unavailable") {
       if (wid === currentWorkspaceId() && activeSession()?.id === sid) {
@@ -1332,6 +1358,7 @@ export function App() {
                                 onRetry={(rid) => void onRetryRun(rid)}
                                 onDownloadMarkdown={(rid) => void onDownloadMarkdown(rid)}
                                 onSelectCitation={handleSelectCitation}
+                                onRename={(title) => onRenameSession(sess().id, title)}
                               />
                             )}
                           </Show>

@@ -209,6 +209,18 @@ export async function getSession(
   );
 }
 
+export async function renameSession(
+  workspaceId: string,
+  sessionId: string,
+  title: string,
+): Promise<SessionMeta> {
+  const data = await apiJson<{ session: SessionMeta }>(
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/sessions/${encodeURIComponent(sessionId)}`,
+    { method: "PATCH", body: JSON.stringify({ title }) },
+  );
+  return data.session;
+}
+
 export async function deleteSession(workspaceId: string, sessionId: string): Promise<void> {
   await apiJson(
     `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/sessions/${encodeURIComponent(sessionId)}`,

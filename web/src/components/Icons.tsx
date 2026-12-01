@@ -130,3 +130,17 @@ export function ShareIcon() {
     </svg>
   );
 }
+
+export function EditIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path
+        d="M10.5 2.5l3 3-8 8H2.5v-3l8-8zM9 4l3 3"
+        stroke="currentColor"
+        stroke-width="1.4"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      />
+    </svg>
+  );
+}

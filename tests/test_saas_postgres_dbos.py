@@ -270,6 +270,33 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
                 sid_a = res_a.json()["session"]["id"]
                 rid_a = res_a.json()["run"]["id"]
 
+                renamed = await client_a.patch(
+                    f"/api/v1/workspaces/{ws_a}/sessions/{sid_a}",
+                    json={"title": "THYAO Thesis v2"},
+                    headers={"X-CSRF-Token": csrf_a},
+                )
+                self.assertEqual(renamed.status_code, 200, renamed.text)
+                self.assertEqual(renamed.json()["session"]["title"], "THYAO Thesis v2")
+                self.assertEqual(
+                    (
+                        await client_a.patch(
+                            f"/api/v1/workspaces/{ws_a}/sessions/{sid_a}",
+                            json={"title": "   "},
+                            headers={"X-CSRF-Token": csrf_a},
+                        )
+                    ).status_code,
+                    422,
+                )
+                self.assertEqual(
+                    (
+                        await client_a.patch(
+                            f"/api/v1/workspaces/{ws_a}/sessions/{sid_a}",
+                            json={"title": "No CSRF"},
+                        )
+                    ).status_code,
+                    403,
+                )
+
                 # Fail-closed direct RLS check on qua_api without or with wrong workspace_id.
                 async with api_engine.begin() as conn:
                     unset_cnt = await conn.scalar(sa.select(sa.func.count()).select_from(sessions))
@@ -317,6 +344,16 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(
                         (
                             await shared_client.get(f"/api/v1/workspaces/{ws_a}/sessions/{sid_a}")
+                        ).status_code,
+                        404,
+                    )
+                    self.assertEqual(
+                        (
+                            await shared_client.patch(
+                                f"/api/v1/workspaces/{ws_a}/sessions/{sid_a}",
+                                json={"title": "Stolen title"},
+                                headers={"X-CSRF-Token": csrf_bob},
+                            )
                         ).status_code,
                         404,
                     )
@@ -911,6 +948,22 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
                 (await ben_client.get(f"/api/v1/workspaces/{ws}/sessions")).status_code, 200
             )
 
+            # Any active member may rename a session, including another member's.
+            owner_sess = (
+                await alice_client.post(
+                    f"/api/v1/workspaces/{ws}/sessions",
+                    json={"title": "Owner session"},
+                    headers={"X-CSRF-Token": alice_csrf},
+                )
+            ).json()["session"]
+            member_rename = await ben_client.patch(
+                f"/api/v1/workspaces/{ws}/sessions/{owner_sess['id']}",
+                json={"title": "Renamed by member"},
+                headers={"X-CSRF-Token": ben_csrf},
+            )
+            self.assertEqual(member_rename.status_code, 200, member_rename.text)
+            self.assertEqual(member_rename.json()["session"]["title"], "Renamed by member")
+
             audit_actions = [
                 ev["action"]
                 for ev in (await alice_client.get(f"/api/v1/workspaces/{ws}/audit")).json()[
@@ -920,11 +973,11 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 audit_actions[:5],
                 [
+                    "session_renamed",
                     "invite_accepted",
                     "invite_created",
                     "member_revoked",
                     "invite_accepted",
-                    "invite_created",
                 ],
             )
 

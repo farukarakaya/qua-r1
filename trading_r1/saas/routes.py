@@ -346,6 +346,17 @@ class CreateSessionRequest(BaseModel):
     _check_nonempty = field_validator("question", "request_key")(_strip_nonempty)
 
 
+class RenameSessionRequest(BaseModel):
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
+
+    @field_validator("title")
+    @classmethod
+    def reject_null_character(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("Null characters are not allowed.")
+        return value
+
+
 class CreateRunRequest(BaseModel):
     question: str = Field(..., min_length=1, max_length=4000)
     request_key: str = Field(..., min_length=1, max_length=128)
@@ -1229,6 +1240,64 @@ async def get_session(
             for r in (reversed(run_rows) if recent else run_rows)
         ],
     }
+
+
+@router.patch("/api/v1/workspaces/{workspace_id}/sessions/{session_id}")
+async def rename_session(
+    session_id: UUID,
+    req: RenameSessionRequest,
+    request: Request,
+    member: MemberDep,
+    _csrf: CsrfDep,
+) -> dict[str, Any]:
+    """Change a session's title. Any active workspace member may rename it; the
+    workspace's RLS decides which sessions they can reach."""
+    engine: AsyncEngine = request.app.state.engine
+    async with workspace_tx(engine, member.workspace_id, member.user_id) as conn:
+        sess_row = (
+            (
+                await conn.execute(
+                    sa.select(sessions)
+                    .where(
+                        sessions.c.workspace_id == member.workspace_id,
+                        sessions.c.id == session_id,
+                    )
+                    .with_for_update()
+                )
+            )
+            .mappings()
+            .first()
+        )
+        if sess_row is None:
+            raise HTTPException(status_code=404, detail="Resource not found.")
+        updated = (
+            (
+                await conn.execute(
+                    sa.update(sessions)
+                    .where(
+                        sessions.c.workspace_id == member.workspace_id,
+                        sessions.c.id == session_id,
+                    )
+                    .values(title=req.title)
+                    .returning(sessions)
+                )
+            )
+            .mappings()
+            .one()
+        )
+        await conn.execute(
+            pg.insert(audit_events).values(
+                workspace_id=member.workspace_id,
+                id=uuid.uuid4(),
+                actor_user_id=member.user_id,
+                action="session_renamed",
+                target_type="session",
+                target_id=str(session_id),
+                metadata={"from_title": str(sess_row["title"]), "to_title": req.title},
+                created_at=utc_now(),
+            )
+        )
+    return {"session": _session_payload(updated)}
 
 
 @router.delete("/api/v1/workspaces/{workspace_id}/sessions/{session_id}")

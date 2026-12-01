@@ -189,6 +189,7 @@ Paths below are relative to `/api/v1`. Workspace resources are always rooted at 
 | `POST /workspaces/{workspace_id}/sessions` | Create a session and return its ID; optionally accept `{question, request_key, mode}` to create the session and admit its first run atomically (preventing orphan empty sessions on quota denial). |
 | `GET /workspaces/{workspace_id}/sessions` | Paginated recent workspace sessions. |
 | `GET /workspaces/{workspace_id}/sessions/{session_id}` | Session metadata, `context_version`, and paginated run history. |
+| `PATCH /workspaces/{workspace_id}/sessions/{session_id}` | Rename a session as any active workspace member; accept a trimmed 1-80 character `{title}` and record a `session_renamed` audit event. |
 | `POST /workspaces/{workspace_id}/sessions/{session_id}/runs` | Accept question and request idempotency key. Return `202` with run ID, status URL, and event URL (`409` on `session_busy` or `idempotency_conflict`; `429` on `quota_exceeded`). |
 | `GET /workspaces/{workspace_id}/runs/{run_id}` | Current status, cursor, safe error code/message, and authorized report/sources URLs. |
 | `GET /workspaces/{workspace_id}/runs/{run_id}/events` | Ordered SSE with event IDs, keepalive, `Last-Event-ID` resume (`410 cursor_expired` if pruned), and slim terminal `done`. |

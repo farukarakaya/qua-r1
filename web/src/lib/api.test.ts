@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ApiError, answerRun, parseErrorResponse, parseSseFrames, setCsrfToken, streamRunEvents } from "./api.ts";
+import { ApiError, answerRun, parseErrorResponse, parseSseFrames, renameSession, setCsrfToken, streamRunEvents } from "./api.ts";
 
 test("answerRun sends a scoped reply with CSRF and preserves stale-question errors", async () => {
   const original = globalThis.fetch;
@@ -24,6 +24,29 @@ test("answerRun sends a scoped reply with CSRF and preserves stale-question erro
       status: 409,
       code: "clarification_closed",
     });
+  } finally {
+    globalThis.fetch = original;
+    setCsrfToken("");
+  }
+});
+
+test("renameSession patches the session title with CSRF", async () => {
+  const original = globalThis.fetch;
+  setCsrfToken("rename-token");
+  globalThis.fetch = async (input, init) => {
+    assert.equal(input, "/api/v1/workspaces/ws-1/sessions/s-1");
+    assert.equal(init?.method, "PATCH");
+    const headers = new Headers(init?.headers);
+    assert.equal(headers.get("X-CSRF-Token"), "rename-token");
+    assert.equal(headers.get("Content-Type"), "application/json");
+    assert.deepEqual(JSON.parse(String(init?.body)), { title: "THYAO thesis" });
+    return Response.json({
+      session: { id: "s-1", workspace_id: "ws-1", title: "THYAO thesis" },
+    });
+  };
+  try {
+    const session = await renameSession("ws-1", "s-1", "THYAO thesis");
+    assert.equal(session.title, "THYAO thesis");
   } finally {
     globalThis.fetch = original;
     setCsrfToken("");

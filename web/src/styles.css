@@ -342,6 +342,43 @@ textarea {
   letter-spacing: -0.03em;
 }
 
+.qua-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.qua-title-edit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: none;
+  color: var(--qua-muted);
+  cursor: pointer;
+}
+
+.qua-title-edit:hover {
+  border-color: var(--qua-border);
+  background: var(--qua-surface);
+  color: var(--qua-accent);
+}
+
+.qua-title-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.qua-title-input {
+  flex: 1 1 18rem;
+  max-inline-size: 32rem;
+}
+
 .qua-context {
   color: var(--qua-accent);
   font: 600 11px/1.4 ui-monospace, monospace;

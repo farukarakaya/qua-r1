@@ -15,7 +15,7 @@ import type {
   Workspace,
 } from "../lib/types.ts";
 import { ClarificationForm } from "./ClarificationForm.tsx";
-import { AlertIcon, CloseIcon, PaperclipIcon, SendIcon, SpinnerIcon } from "./Icons.tsx";
+import { AlertIcon, CloseIcon, EditIcon, PaperclipIcon, SendIcon, SpinnerIcon } from "./Icons.tsx";
 import { IdeaPicker } from "./IdeaPicker.tsx";
 import { ReportReader } from "./ReportReader.tsx";
 import { LoadingSkeleton, PlanStepper, StatusChip } from "./RunProgress.tsx";
@@ -447,8 +447,33 @@ export function SessionView(props: ComposerIdeas & {
   onRetry: (runId: string) => void;
   onDownloadMarkdown: (runId: string) => void;
   onSelectCitation: (index: number) => void;
+  onRename: (title: string) => Promise<boolean>;
 }) {
   let chatHistory: HTMLDivElement | undefined;
+  const [editingTitle, setEditingTitle] = createSignal(false);
+  const [titleDraft, setTitleDraft] = createSignal("");
+  const [savingTitle, setSavingTitle] = createSignal(false);
+
+  function startTitleEdit() {
+    setTitleDraft(props.session.title);
+    setEditingTitle(true);
+  }
+
+  async function submitTitle() {
+    const title = titleDraft().trim();
+    if (!title || title === props.session.title || savingTitle()) {
+      setEditingTitle(false);
+      return;
+    }
+    setSavingTitle(true);
+    try {
+      if (await props.onRename(title)) {
+        setEditingTitle(false);
+      }
+    } finally {
+      setSavingTitle(false);
+    }
+  }
   const sourcesByIndex = createMemo(() => {
     const map: Record<number, RunSource> = {};
     for (const src of props.sources) {
@@ -486,7 +511,67 @@ export function SessionView(props: ComposerIdeas & {
           <p class="qua-context">
             {t("session.context", { version: formatNumber(props.session.context_version) })}
           </p>
-          <h1>{props.session.title}</h1>
+          <Show
+            when={editingTitle()}
+            fallback={
+              <div class="qua-title-row">
+                <h1>{props.session.title}</h1>
+                <button
+                  type="button"
+                  class="qua-title-edit"
+                  aria-label={t("session.rename")}
+                  title={t("session.rename")}
+                  onClick={startTitleEdit}
+                >
+                  <EditIcon />
+                </button>
+              </div>
+            }
+          >
+            <form
+              class="qua-title-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void submitTitle();
+              }}
+            >
+              <input
+                class="qua-input qua-title-input"
+                aria-label={t("session.renameTitleInput")}
+                maxlength={80}
+                value={titleDraft()}
+                disabled={savingTitle()}
+                ref={(el) =>
+                  queueMicrotask(() => {
+                    el.focus();
+                    el.select();
+                  })
+                }
+                onInput={(e) => setTitleDraft(e.currentTarget.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    setEditingTitle(false);
+                  }
+                }}
+              />
+              <button
+                type="submit"
+                class="qua-action qua-primary"
+                disabled={savingTitle() || !titleDraft().trim()}
+              >
+                {t(savingTitle() ? "session.renameSaving" : "session.renameSave")}
+              </button>
+              <button
+                type="button"
+                class="qua-action"
+                disabled={savingTitle()}
+                onClick={() => setEditingTitle(false)}
+              >
+                {t("feedback.cancel")}
+              </button>
+            </form>
+          </Show>
         </div>
         <Show when={hasActiveRun()}>
           <span class="qua-status" role="status">
