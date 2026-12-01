@@ -21,7 +21,7 @@ from sqlalchemy.pool import NullPool
 from trading_r1.saas.config import HostedConfig
 from trading_r1.saas.db import create_hosted_async_engine, utc_now
 from trading_r1.saas.wiki import models as wiki_models
-from trading_r1.saas.wiki.briefs import BriefResult, BriefWriter
+from trading_r1.saas.wiki.briefs import BriefResult, BriefWriter, provider_retry_at
 from trading_r1.saas.wiki.clustering import EventClusterer
 from trading_r1.saas.wiki.crawler import (
     NewsCrawlSummary,
@@ -40,6 +40,7 @@ BRIEF_WORKFLOW_NAME = "qua_wiki_brief_section"
 REFRESH_WORKFLOW_NAME = "qua_wiki_refresh_batch"
 NEWS_CRAWL_WORKFLOW_NAME = "qua_wiki_news_crawl"
 PERIODIC_FETCH_WORKFLOW_NAME = "qua_wiki_periodic_fetch"
+BRIEF_RECOVERY_SCHEDULE = "qua_wiki_brief_recovery"
 
 
 def _options(queue: str, entity_id: str, section: str, basis: str) -> EnqueueOptions:
@@ -128,7 +129,48 @@ async def _write_section(
         await db.dispose()
 
 
-def register_brief_workflow(config: HostedConfig, client: DBOSClient) -> None:
+async def _recover_pending_briefs(config: HostedConfig, client: DBOSClient) -> int:
+    if config.wiki_platform_daily_token_budget == 0:
+        return 0
+    db = create_hosted_async_engine(config.effective_worker_url(), poolclass=NullPool)
+    state = wiki_models.brief_section_state
+    now = utc_now()
+    try:
+        async with db.connect() as conn:
+            profile = config.wiki_brief_model_profile or config.wiki_model_profile
+            cooldown = await provider_retry_at(conn, profile)
+            if cooldown is not None and cooldown > now:
+                return 0
+            ready = (
+                await conn.execute(
+                    sa.select(state.c.entity_id, state.c.section_key, state.c.pending_basis_hash)
+                    .where(
+                        state.c.pending_basis_hash.is_not(None),
+                        sa.or_(
+                            state.c.retry_at <= now,
+                            sa.and_(
+                                state.c.last_error_code.is_(None),
+                                state.c.retry_at.is_(None),
+                                state.c.pending_since <= now - timedelta(minutes=15),
+                            ),
+                        ),
+                    )
+                    .order_by(
+                        sa.func.coalesce(state.c.retry_at, state.c.pending_since),
+                        state.c.entity_id,
+                        state.c.section_key,
+                    )
+                    .limit(50)
+                )
+            ).all()
+        for row in ready:
+            await enqueue_brief(client, config.wiki_briefs_queue, *row)
+        return len(ready)
+    finally:
+        await db.dispose()
+
+
+def register_brief_workflow(config: HostedConfig, client: DBOSClient) -> Any:
     @DBOS.step(name="qua_wiki_write_brief_section")
     def write_section(entity: str, section: str, basis: str) -> BriefResult:
         return asyncio.run(_write_section(config, entity, section, basis))
@@ -144,7 +186,22 @@ def register_brief_workflow(config: HostedConfig, client: DBOSClient) -> None:
                     section,
                     pending,
                 )
+        if result.status == "failed":
+            raise RuntimeError(f"Wiki brief failed ({result.error_code or 'generation_failed'}).")
+        if result.status == "deferred":
+            return f"deferred:{result.error_code}"
         return result.status
+
+    @DBOS.step(name="qua_wiki_recover_pending_briefs")
+    def recover_pending() -> int:
+        return asyncio.run(_recover_pending_briefs(config, client))
+
+    @DBOS.workflow(name=BRIEF_RECOVERY_SCHEDULE)
+    def recover_workflow(scheduled_time: datetime | None = None, context: Any = None) -> int:
+        del scheduled_time, context
+        return recover_pending()
+
+    return recover_workflow
 
 
 async def _run_news_crawl(config: HostedConfig, client: DBOSClient | None) -> NewsCrawlSummary:
@@ -182,37 +239,13 @@ async def _run_periodic_fetch(
     )
     try:
         with credentials.scoped(config.provider_credentials):
-            summary = await run_periodic_bist_fetch(
+            return await run_periodic_bist_fetch(
                 db,
                 enable_istfin=config.enable_istfin,
                 enqueue_brief=brief_hook,
                 enqueue_refresh=refresh_hook,
                 now=as_of,
             )
-        if brief_hook is not None:
-            cutoff = (as_of or utc_now()) - timedelta(minutes=15)
-            state = wiki_models.brief_section_state
-            async with db.connect() as conn:
-                stuck_rows = (
-                    await conn.execute(
-                        sa.select(
-                            state.c.entity_id,
-                            state.c.section_key,
-                            state.c.pending_basis_hash,
-                        )
-                        .where(
-                            state.c.pending_basis_hash.is_not(None),
-                            sa.or_(
-                                state.c.last_error.is_not(None),
-                                state.c.pending_since <= cutoff,
-                            ),
-                        )
-                        .limit(50)
-                    )
-                ).all()
-            for row in stuck_rows:
-                await brief_hook(row.entity_id, row.section_key, row.pending_basis_hash)
-        return summary
     finally:
         await db.dispose()
 

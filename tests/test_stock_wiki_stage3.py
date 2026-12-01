@@ -12,7 +12,7 @@ from uuid import UUID
 
 import httpx
 import sqlalchemy as sa
-from dbos import DBOS
+from dbos import DBOS, DBOSClient
 
 from tests.saas_pg_helpers import provision_test_workspace, setup_test_postgres
 from trading_r1.contract.spec import ToolError
@@ -20,8 +20,9 @@ from trading_r1.providers import ModelProfile
 from trading_r1.providers.base import AssistantTurn
 from trading_r1.saas.app import create_hosted_app
 from trading_r1.saas.config import DEFAULT_WIKI_NEWS_FEEDS, HostedConfig
-from trading_r1.saas.db import create_hosted_async_engine, utc_now
+from trading_r1.saas.db import create_hosted_async_engine, normalize_sqlalchemy_url, utc_now
 from trading_r1.saas.wiki import adapters, jobs, models, query
+from trading_r1.saas.wiki.briefs import BriefResult
 from trading_r1.saas.wiki.clustering import EventClusterer
 from trading_r1.saas.wiki.crawler import (
     FeedFetchResult,
@@ -1170,6 +1171,37 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
                 await jobs._run_news_crawl(config, None)
         self.assertEqual(classifier.await_count, 2)
 
+    async def test_brief_workflow_marks_terminal_failures_as_errors(self) -> None:
+        config = HostedConfig(database_url=self._worker_url, engine_mode="stub")
+        await start_worker_async(config, run_dbos_migrations=True)
+        client = DBOSClient(system_database_url=normalize_sqlalchemy_url(self._worker_url))
+        try:
+            schedules = {s["schedule_name"] for s in await DBOS.list_schedules_async()}
+            self.assertIn(jobs.BRIEF_RECOVERY_SCHEDULE, schedules)
+            self.assertNotIn("qua_wiki_news_poll", schedules)
+            options = {
+                "workflow_name": jobs.BRIEF_WORKFLOW_NAME,
+                "queue_name": config.wiki_briefs_queue,
+            }
+            outcomes = {
+                "deferred": BriefResult("deferred", error_code="provider_rate_limited"),
+                "failed": BriefResult("failed", error_code="invalid_citations"),
+            }
+            with patch.object(jobs, "_write_section", side_effect=lambda *args: outcomes[args[-1]]):
+                deferred = await client.enqueue_async(options, "entity", "overview", "deferred")
+                result = await asyncio.wait_for(deferred.get_result(), timeout=5)
+                self.assertEqual(result, "deferred:provider_rate_limited")
+                failure = await client.enqueue_async(options, "entity", "overview", "failed")
+                with self.assertRaisesRegex(RuntimeError, "invalid_citations"):
+                    await asyncio.wait_for(failure.get_result(), timeout=5)
+                self.assertEqual((await failure.get_status()).status, "ERROR")
+        finally:
+            try:
+                client.destroy()
+                await DBOS.delete_schedule_async(jobs.BRIEF_RECOVERY_SCHEDULE)
+            finally:
+                await stop_worker_async()
+
     async def test_periodic_fetcher_dbos_schedules_and_feed_status_endpoint(self) -> None:
         await self._reset_news_tables()
         thyao, _ = await self._seed_entities()
@@ -1240,9 +1272,17 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(schedules["qua_wiki_periodic_fetch"]["schedule"], "30 18 * * 1-5")
             self.assertEqual(schedules["qua_wiki_news_poll"]["queue_name"], "qua_wiki_crawl")
             self.assertEqual(schedules["qua_wiki_news_poll"]["cron_timezone"], "Europe/Istanbul")
+            self.assertEqual(
+                schedules[jobs.BRIEF_RECOVERY_SCHEDULE]["queue_name"], config.wiki_briefs_queue
+            )
+            self.assertEqual(schedules[jobs.BRIEF_RECOVERY_SCHEDULE]["schedule"], "*/5 * * * *")
         finally:
             try:
-                for name in ("qua_wiki_news_poll", "qua_wiki_periodic_fetch"):
+                for name in (
+                    "qua_wiki_news_poll",
+                    "qua_wiki_periodic_fetch",
+                    jobs.BRIEF_RECOVERY_SCHEDULE,
+                ):
                     await DBOS.delete_schedule_async(name)
             finally:
                 await stop_worker_async()

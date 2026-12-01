@@ -1045,6 +1045,9 @@ async def _mark_dirty(
             set_={
                 "pending_basis_hash": insert.excluded.pending_basis_hash,
                 "pending_since": sa.func.coalesce(state.c.pending_since, at),
+                "last_error": None,
+                "last_error_code": None,
+                "retry_at": None,
             },
         )
     )

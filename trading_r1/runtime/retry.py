@@ -45,11 +45,11 @@ def is_quota(err: BaseException | Any) -> bool:
     return error_code(err) in QUOTA_CODES
 
 
-def retry_after_s(err: BaseException) -> float | None:
-    """The server's `Retry-After` in seconds (capped at `RETRY_AFTER_CAP_S`), when it sent one."""
+def retry_after_s(err: BaseException, *, cap_s: float = RETRY_AFTER_CAP_S) -> float | None:
+    """The server's numeric `Retry-After`, capped for the caller's retry policy."""
     headers = getattr(getattr(err, "response", None), "headers", None)
     try:
-        return min(max(float(headers["retry-after"]), 0.0), RETRY_AFTER_CAP_S)
+        return min(max(0.0, float(headers["retry-after"])), cap_s)
     except (KeyError, TypeError, ValueError):
         return None
 

@@ -324,7 +324,10 @@ async def fetch_feed_status(conn: AsyncConnection, *, now: datetime | None = Non
                 sa.func.min(state.c.pending_since)
                 .filter(state.c.pending_basis_hash.is_not(None))
                 .label("oldest_pending_since"),
-                sa.func.count().filter(state.c.last_error.is_not(None)).label("failed"),
+                sa.func.count()
+                .filter(state.c.last_error.is_not(None), state.c.retry_at.is_(None))
+                .label("failed"),
+                sa.func.count().filter(state.c.retry_at.is_not(None)).label("deferred"),
             )
         )
     ).one()
@@ -350,6 +353,7 @@ async def fetch_feed_status(conn: AsyncConnection, *, now: datetime | None = Non
                 else None
             ),
             "failed_count": int(brief_row.failed or 0),
+            "deferred_count": int(brief_row.deferred or 0),
         },
         "platform_llm_usage": json_row(usage_row) if usage_row is not None else None,
     }

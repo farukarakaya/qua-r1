@@ -57,6 +57,7 @@ from trading_r1.saas.models import (
     workspace_quota_periods,
 )
 from trading_r1.saas.wiki.jobs import (
+    BRIEF_RECOVERY_SCHEDULE,
     enqueue_brief,
     enqueue_refresh_batch,
     register_brief_workflow,
@@ -102,6 +103,7 @@ class WorkerRuntime:
     engine_factory: Any
     wiki_client: DBOSClient | None = None
     crawl_workflows: tuple[Any, Any] | None = None
+    brief_recovery_workflow: Any = None
 
 
 _ACTIVE_RUNTIME: WorkerRuntime | None = None
@@ -1234,7 +1236,7 @@ def _init_dbos(
     def research_workflow(workspace_id: str, run_id: str) -> str:
         return research_step(workspace_id, run_id)
 
-    register_brief_workflow(config, wiki_client)
+    _ACTIVE_RUNTIME.brief_recovery_workflow = register_brief_workflow(config, wiki_client)
     register_refresh_workflow(config, wiki_client)
     _ACTIVE_RUNTIME.crawl_workflows = register_crawl_workflows(config, wiki_client)
     return instance
@@ -1270,11 +1272,20 @@ def start_worker(
             DBOS.register_queue(
                 queue, global_concurrency=concurrency, polling_interval_sec=queue_poll_interval_s
             )
-        if (
-            config.wiki_crawl_enabled
-            and _ACTIVE_RUNTIME is not None
-            and _ACTIVE_RUNTIME.crawl_workflows is not None
-        ):
+        assert _ACTIVE_RUNTIME is not None
+        DBOS.apply_schedules(
+            [
+                {
+                    "schedule_name": BRIEF_RECOVERY_SCHEDULE,
+                    "workflow_fn": _ACTIVE_RUNTIME.brief_recovery_workflow,
+                    "schedule": "*/5 * * * *",
+                    "cron_timezone": "UTC",
+                    "automatic_backfill": False,
+                    "queue_name": config.wiki_briefs_queue,
+                },
+            ]
+        )
+        if config.wiki_crawl_enabled and _ACTIVE_RUNTIME.crawl_workflows is not None:
             news_wf, fetch_wf = _ACTIVE_RUNTIME.crawl_workflows
             DBOS.apply_schedules(
                 [

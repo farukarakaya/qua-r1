@@ -318,6 +318,9 @@ class SourceRefresher:
                         .where(
                             entities.c.canonical_key.in_(keys),
                             table.c.pending_basis_hash.is_not(None),
+                            sa.or_(
+                                table.c.last_error_code.is_(None), table.c.retry_at <= utc_now()
+                            ),
                         )
                     )
                 ).all()

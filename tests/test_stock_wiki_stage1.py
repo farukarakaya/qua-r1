@@ -15,6 +15,7 @@ from uuid import UUID, uuid4
 import httpx
 import sqlalchemy as sa
 from dbos import DBOSClient
+from openai import RateLimitError
 from sqlalchemy.exc import IntegrityError, ProgrammingError
 
 from tests.saas_pg_helpers import provision_test_workspace, setup_test_postgres
@@ -36,7 +37,7 @@ from trading_r1.saas.models import (
     wiki_workspace_notes,
     workspace_quota_periods,
 )
-from trading_r1.saas.wiki import adapters, models
+from trading_r1.saas.wiki import adapters, jobs, models
 from trading_r1.saas.wiki.briefs import BriefWriter
 from trading_r1.saas.wiki.freshness import _latest_close
 from trading_r1.saas.wiki.ingestion import IngestBatch, IngestionService
@@ -716,6 +717,114 @@ class WikiStage1PostgresTests(unittest.IsolatedAsyncioTestCase):
             ).one()
             self.assertGreater(usage.used_tokens, 0)
             self.assertEqual(usage.reserved_tokens, 0)
+            row = (
+                await conn.execute(
+                    sa.select(models.brief_section_state).where(
+                        models.brief_section_state.c.entity_id == entity_id,
+                        models.brief_section_state.c.section_key == "latest_earnings",
+                    )
+                )
+            ).one()
+        reset = (self.now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        self.assertEqual(row.retry_at, reset)
+        generate = AsyncMock(
+            side_effect=lambda _entity, _section, inputs: (
+                "Recovered earnings brief",
+                [{"source_revision_id": inputs["source_revisions"][0]["id"]}],
+                20,
+                "stub-wiki",
+            )
+        )
+        writer = BriefWriter(
+            self.worker, platform_daily_token_budget=tight_budget, generator=generate
+        )
+        with patch(
+            "trading_r1.saas.wiki.briefs.utc_now", return_value=reset - timedelta(seconds=1)
+        ):
+            self.assertEqual(
+                (await writer.write_section(entity_id, "latest_earnings")).status, "deferred"
+            )
+        generate.assert_not_awaited()
+        with patch("trading_r1.saas.wiki.briefs.utc_now", return_value=reset):
+            self.assertEqual(
+                (await writer.write_section(entity_id, "latest_earnings")).status, "published"
+            )
+        generate.assert_awaited_once()
+
+    async def test_brief_rate_limit_defers_other_jobs_and_recovers_when_due(self) -> None:
+        from trading_r1.providers import ModelProfile
+
+        other_symbol = f"W{uuid4().hex[:7].upper()}"
+        async with self.worker.begin() as conn:
+            await IngestionService().ingest_batch(conn, self._statement(self.symbol))
+            await IngestionService().ingest_batch(conn, self._statement(other_symbol))
+            entity_id = await conn.scalar(
+                sa.select(models.entities.c.id).where(models.entities.c.canonical_key == self.key)
+            )
+            other_entity_id = await conn.scalar(
+                sa.select(models.entities.c.id).where(models.entities.c.ticker == other_symbol)
+            )
+
+        profile = ModelProfile(name=self.symbol, model="gpt-4o", context_window=128_000)
+        response = httpx.Response(
+            429, headers={"Retry-After": "600"}, request=httpx.Request("POST", "https://model.test")
+        )
+        provider = AsyncMock()
+        provider.generate.side_effect = RateLimitError(
+            "Sensitive provider error", response=response, body={"code": "rate_limit_exceeded"}
+        )
+        writer = BriefWriter(
+            self.worker, wiki_model_profile=profile.name, platform_daily_token_budget=1_000_000
+        )
+        # Use an isolated budget date so this test also verifies exact settlement.
+        now = self.now + timedelta(days=3650)
+        with (
+            patch("trading_r1.saas.wiki.briefs.get_profile", return_value=profile),
+            patch("trading_r1.saas.wiki.briefs.provider_for", return_value=provider),
+            patch("trading_r1.saas.wiki.briefs.utc_now", return_value=now),
+        ):
+            limited = await writer.write_section(entity_id, "latest_earnings")
+            self.assertEqual(
+                (limited.status, limited.error_code), ("deferred", "provider_rate_limited")
+            )
+            other_writer = BriefWriter(
+                self.worker, wiki_model_profile=profile.name, platform_daily_token_budget=1_000_000
+            )
+            blocked = await other_writer.write_section(other_entity_id, "latest_earnings")
+            self.assertEqual(
+                (blocked.status, blocked.error_code), ("deferred", "provider_cooldown")
+            )
+        provider.generate.assert_awaited_once()
+
+        async with self.worker.connect() as conn:
+            usage = (
+                await conn.execute(
+                    sa.select(models.platform_llm_usage).where(
+                        models.platform_llm_usage.c.usage_date == now.date()
+                    )
+                )
+            ).one()
+            self.assertEqual((usage.used_tokens, usage.reserved_tokens), (0, 0))
+            retry_at = await conn.scalar(
+                sa.select(models.brief_section_state.c.retry_at).where(
+                    models.brief_section_state.c.entity_id == entity_id,
+                    models.brief_section_state.c.section_key == "latest_earnings",
+                )
+            )
+        self.assertEqual(retry_at, now + timedelta(minutes=10))
+        config = HostedConfig(database_url=self._worker_url, wiki_brief_model_profile=profile.name)
+        client = AsyncMock()
+        with patch(
+            "trading_r1.saas.wiki.jobs.utc_now", return_value=retry_at - timedelta(seconds=1)
+        ):
+            self.assertEqual(await jobs._recover_pending_briefs(config, client), 0)
+        client.enqueue_async.assert_not_awaited()
+        with patch("trading_r1.saas.wiki.jobs.utc_now", return_value=retry_at):
+            await jobs._recover_pending_briefs(config, client)
+        self.assertIn(
+            (str(entity_id), "latest_earnings", limited.pending_basis_hash),
+            [call.args[1:] for call in client.enqueue_async.await_args_list],
+        )
 
     async def test_brief_writer_rejects_invalid_or_missing_citations_without_publishing(
         self,
@@ -735,21 +844,27 @@ class WikiStage1PostgresTests(unittest.IsolatedAsyncioTestCase):
         ).write_section(entity_id, "latest_earnings")
         self.assertEqual(initial.status, "published")
 
-        async with self.worker.begin() as conn:
-            await IngestionService().ingest_batch(conn, self._statement(self.symbol, revenue=115))
-
-        for label, bad_refs in (
-            ("unknown_revision", [{"source_revision_id": str(uuid4())}]),
-            ("empty_citations", []),
+        for revenue, bad_refs in (
+            (115, [{"source_revision_id": str(uuid4())}]),
+            (130, []),
         ):
-            with self.subTest(case=label):
+            with self.subTest(revenue=revenue):
+                async with self.worker.begin() as conn:
+                    await IngestionService().ingest_batch(
+                        conn, self._statement(self.symbol, revenue=revenue)
+                    )
+                generate = AsyncMock(return_value=("Bad draft", bad_refs, 10, "stub-wiki"))
                 bad_writer = BriefWriter(
                     self.worker,
                     platform_daily_token_budget=1_000_000,
-                    generator=AsyncMock(return_value=("Bad draft", bad_refs, 10, "stub-wiki")),
+                    generator=generate,
                 )
                 failed = await bad_writer.write_section(entity_id, "latest_earnings")
                 self.assertEqual(failed.status, "failed")
+                self.assertEqual(failed.error_code, "invalid_citations")
+                skipped = await bad_writer.write_section(entity_id, "latest_earnings")
+                self.assertEqual(skipped.status, "noop")
+                generate.assert_awaited_once()
                 async with self.worker.connect() as conn:
                     sections = (
                         await conn.execute(

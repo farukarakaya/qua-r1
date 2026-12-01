@@ -297,6 +297,15 @@ brief_section_state = sa.Table(
     sa.Column("pending_basis_hash", sa.Text),
     sa.Column("pending_since", sa.DateTime(timezone=True)),
     sa.Column("last_error", sa.Text),
+    sa.Column("last_error_code", sa.Text),
+    sa.Column("retry_at", sa.DateTime(timezone=True)),
+)
+
+brief_provider_cooldowns = sa.Table(
+    "brief_provider_cooldowns",
+    wiki_metadata,
+    sa.Column("profile", sa.Text, primary_key=True),
+    sa.Column("retry_at", sa.DateTime(timezone=True), nullable=False),
 )
 
 platform_llm_usage = sa.Table(
