@@ -51,6 +51,8 @@ requires_tools:
      Test hard-currency or offshore earners (e.g. ENKAI, CCOLA, or refiners in XKMYA) and exporters
      with FX revenues and predominantly TRY costs. Check margins, FX debt, and pricing power
      before applying these hypotheses.
+   - When `data_market_news_radar` is available, check stored sector and policy catalysts before
+     running open web searches. Use it for dated leads, then verify the underlying source.
    - Compare expected annualized USD equity returns at current valuations with the closest
      Turkish USD Eurobond yield and US Treasury yield. Check the real TRY deposit rate separately
      as a local ex-post hurdle, not as a USD return. Explain what would change the sector weights.

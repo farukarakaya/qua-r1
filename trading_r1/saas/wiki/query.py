@@ -8,15 +8,17 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Collection, Mapping
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
+from urllib.parse import urlparse
 from uuid import UUID
 
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql as pg
 from sqlalchemy.ext.asyncio import AsyncConnection
 
+from trading_r1.saas.db import utc_now
 from trading_r1.saas.wiki import models as db
 from trading_r1.saas.wiki.adapters import bist_key, resolve_bist_reporting_group
 from trading_r1.tools.data.market.bist_data import BistDataRequest
@@ -375,3 +377,130 @@ async def fetch_dossier_view(
         "freshness": {},
         "refresh_errors": {},
     }
+
+
+def fold_tr(text: str) -> str:
+    return " ".join(text.replace("İ", "i").replace("I", "ı").lower().split())
+
+
+async def read_catalyst_radar(conn: AsyncConnection) -> Row | None:
+    row = (
+        (await conn.execute(sa.select(db.catalyst_radar).where(db.catalyst_radar.c.id == 1)))
+        .mappings()
+        .one_or_none()
+    )
+    return dict(row) if row is not None else None
+
+
+def recent_news_query(
+    *,
+    since: datetime,
+    limit: int,
+    entity_id: UUID | None = None,
+) -> sa.Select:
+    """Select the latest primary revision for each news event in the window."""
+    events, links, revisions = db.events, db.event_sources, db.source_revisions
+    latest = (
+        sa.select(
+            links.c.event_id,
+            revisions.c.id,
+            revisions.c.commit_seq,
+            revisions.c.title,
+            revisions.c.excerpt,
+            revisions.c.url,
+            revisions.c.revision_key,
+            revisions.c.published_at,
+        )
+        .select_from(links.join(revisions, revisions.c.id == links.c.source_revision_id))
+        .where(links.c.is_primary.is_(True))
+        .ext(pg.distinct_on(links.c.event_id))
+        .order_by(links.c.event_id, revisions.c.commit_seq.desc(), revisions.c.id.desc())
+        .subquery("latest_news")
+    )
+    published = sa.func.coalesce(latest.c.published_at, events.c.event_at)
+    stmt = (
+        sa.select(
+            events.c.id.label("event_id"),
+            latest.c.id,
+            latest.c.commit_seq,
+            latest.c.title,
+            latest.c.excerpt,
+            latest.c.url,
+            latest.c.revision_key,
+            events.c.summary,
+            events.c.event_at,
+            published.label("published_at"),
+        )
+        .select_from(latest.join(events, events.c.id == latest.c.event_id))
+        .where(events.c.event_kind == "news", published >= since)
+        .order_by(published.desc(), latest.c.id.desc())
+        .limit(limit)
+    )
+    if entity_id is not None:
+        entity_links = db.event_entities
+        stmt = stmt.where(
+            sa.exists().where(
+                entity_links.c.event_id == events.c.id,
+                entity_links.c.entity_id == entity_id,
+            )
+        )
+    return stmt
+
+
+def _rank_news(rows: list[Row], query: str | None, limit: int) -> list[Row]:
+    tokens = fold_tr(query).split() if query else []
+    ranked: list[tuple[int, str, Row]] = []
+    seen: set[str] = set()
+    for row in rows:
+        key = str(row.get("event_id") or row.get("id") or "")
+        if not key or key in seen:
+            continue
+        score = 0
+        if tokens:
+            title = fold_tr(str(row.get("title") or ""))
+            text = fold_tr(
+                " ".join(str(row.get(key) or "") for key in ("title", "summary", "excerpt"))
+            )
+            hits = sum(1 for token in tokens if token in text)
+            if hits == 0:
+                continue
+            score = hits + sum(1 for token in tokens if token in title)
+        seen.add(key)
+        ranked.append((score, str(row.get("published_at") or ""), row))
+    ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [item[2] for item in ranked[:limit]]
+
+
+async def search_stored_news(
+    conn: AsyncConnection,
+    *,
+    query: str | None,
+    canonical_key: str | None,
+    days: int,
+    limit: int,
+) -> list[Row]:
+    entity_id = None
+    if canonical_key is not None:
+        _, entity = await resolve_entity_key(conn, canonical_key)
+        if entity is None:
+            return []
+        entity_id = entity["id"]
+    stmt = recent_news_query(
+        since=utc_now() - timedelta(days=days), limit=2000, entity_id=entity_id
+    )
+    rows = [dict(row) for row in (await conn.execute(stmt)).mappings()]
+    articles = []
+    for row in _rank_news(rows, query, limit):
+        published = row.get("published_at")
+        articles.append(
+            {
+                "id": str(row["id"]),
+                "title": row["title"],
+                "published_at": published.isoformat() if isinstance(published, datetime) else None,
+                "source": urlparse(str(row.get("url") or "")).netloc.removeprefix("www."),
+                "excerpt": row.get("excerpt"),
+                "url": row.get("url"),
+                "revision_key": row["revision_key"],
+            }
+        )
+    return articles

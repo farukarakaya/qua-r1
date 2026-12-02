@@ -236,6 +236,7 @@ saas:
   - data.market.istfin_disclosure
   - data.market.istfin_ratios
   - data.market.bist_dossier
+  - data.market.news_radar
   - data.macro.turkey
   - compute.valuation.wacc
   - compute.valuation.dcf
@@ -316,11 +317,19 @@ saas:
   wiki_news_feeds:
   - https://www.foreks.com/rss
   - https://www.foreks.com/sitemap-news.xml
+  - https://www.bloomberght.com/rss
+  - https://www.aa.com.tr/tr/rss/default?cat=ekonomi
+  - https://oilprice.com/rss/main
+  - https://www.cnbce.com/rss
   wiki_news_poll_cron: '*/15 * * * *'
   wiki_periodic_fetch_cron: 30 18 * * 1-5
+  # Curate the catalyst radar after the morning and evening news cycles.
+  wiki_radar_cron: 30 9,18 * * 1-5
 
   # Wiki analyst model profile for shared ingestion and summaries.
   wiki_model_profile: gpt
+  # Optional separate profile for catalyst radar curation. null uses wiki_model_profile.
+  wiki_radar_model_profile: null
 
   # Worker identity and cancellation polling.
   executor_id: qua-worker-1

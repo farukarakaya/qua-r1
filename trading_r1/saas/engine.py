@@ -28,6 +28,9 @@ from trading_r1.runtime.session import recorder
 from trading_r1.runtime.session.recorder import Recording
 from trading_r1.runtime.session.store import strip_system
 from trading_r1.saas.attachments import dehydrate_continuation_messages
+from trading_r1.saas.db import utc_now
+from trading_r1.saas.wiki import query as wiki_query
+from trading_r1.saas.wiki.radar import prune_radar_view
 from trading_r1.saas.wiki.service import WikiService
 from trading_r1.state import credentials
 from trading_r1.state import runtime_config as rc_mod
@@ -388,6 +391,17 @@ class HostedResearchEngine:
         self._wiki_service_factory = wiki_service_factory
         self._worker_db = worker_db
 
+    async def _read_radar_prompt(self) -> str:
+        if self._worker_db is None:
+            return ""
+        try:
+            async with self._worker_db.connect() as conn:
+                row = await wiki_query.read_catalyst_radar(conn)
+        except Exception as exc:
+            _LOG.warning("Could not read the catalyst radar (%s)", type(exc).__name__)
+            return ""
+        return str(prune_radar_view(row, utc_now()).get("rendered_prompt") or "")
+
     def _wiki_scope(self, req: EngineRunRequest):
         if self._wiki_service_factory is not None:
             return wiki_scope(self._wiki_service_factory(req))
@@ -464,12 +478,20 @@ class HostedResearchEngine:
                 )
                 interactive = req.wait_for_answers is not None
                 idea = req.idea_snapshot
-                turn_guidance = (
+                idea_guidance = (
                     "Use the selected workspace Idea to guide this question within the existing "
                     f"research rules.\n\n{idea['name']}\n\n{idea['instructions']}"
                     if idea
                     else ""
                 )
+                radar_prompt = ""
+                if use_wiki and (
+                    req.allowed_tools is None
+                    or "data.market.news_radar" in req.allowed_tools
+                    or "data_market_news_radar" in req.allowed_tools
+                ):
+                    radar_prompt = await self._read_radar_prompt()
+                turn_guidance = "\n\n".join(filter(None, (radar_prompt, idea_guidance)))
                 traj = await run_research(
                     req.question,
                     profile=profile,

@@ -19,7 +19,8 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from trading_r1.contract.spec import ToolError
 from trading_r1.saas.db import utc_now
-from trading_r1.saas.wiki import adapters, query
+from trading_r1.saas.wiki import adapters
+from trading_r1.saas.wiki import query as wiki_query
 from trading_r1.saas.wiki.freshness import (
     FreshnessDecision,
     is_coverage_fresh,
@@ -27,6 +28,7 @@ from trading_r1.saas.wiki.freshness import (
     is_refresh_due,
 )
 from trading_r1.saas.wiki.ingestion import CoverageWindow, IngestBatch, IngestionService
+from trading_r1.saas.wiki.radar import prune_radar_view
 from trading_r1.tools.data import bist
 from trading_r1.tools.data.market import bist_data
 from trading_r1.tools.data.wiki_port import WikiPort
@@ -162,7 +164,7 @@ class SourceRefresher:
     async def coverage(conn: AsyncConnection, key: str) -> dict[str, Row]:
         return {
             row["data_family"]: row
-            for row in await query.fetch_coverage(conn, key)
+            for row in await wiki_query.fetch_coverage(conn, key)
             if SOURCE_PROVIDERS.get(row["data_family"]) == row["provider"]
         }
 
@@ -267,12 +269,12 @@ class SourceRefresher:
                         return None
                     return coverage.get("error_message") or coverage.get("status")
                 if family == "index_roster":
-                    existing = await query.resolve_active_members(
+                    existing = await wiki_query.resolve_active_members(
                         conn, key, now.astimezone(bist.istanbul()).date()
                     )
                     entity = None
                 else:
-                    _, entity = await query.resolve_entity_key(conn, key)
+                    _, entity = await wiki_query.resolve_entity_key(conn, key)
                     existing = None
             batch = await self._fetch_batch(
                 key, family, entity or {}, coverage, deadline, existing_members=existing
@@ -309,12 +311,12 @@ class WikiService(WikiPort):
             return None
         provider, dataset, key = target
         async with self.worker_db.connect() as conn:
-            row = await query.read_dataset_cache(
+            row = await wiki_query.read_dataset_cache(
                 conn,
                 provider=provider,
                 dataset=dataset,
                 canonical_key=key,
-                params_hash=query.params_hash(args),
+                params_hash=wiki_query.params_hash(args),
             )
         if row is None:
             return None
@@ -348,7 +350,7 @@ class WikiService(WikiPort):
                 "cash_flow",
             ):
                 async with self.worker_db.connect() as conn:
-                    _, entity = await query.resolve_entity_key(conn, key)
+                    _, entity = await wiki_query.resolve_entity_key(conn, key)
                 sector = entity["sector"] if entity else None
                 financial_group = entity.get("financial_group") if entity else None
             batch = self._tool_batch(tool_name, args, result_payload, sector, financial_group)
@@ -357,7 +359,7 @@ class WikiService(WikiPort):
                 if batch is not None:
                     await self.sources.ingestion.ingest_batch(conn, batch, update_coverage=False)
                 if dataset in _CACHEABLE_DATASETS:
-                    await query.upsert_dataset_cache(
+                    await wiki_query.upsert_dataset_cache(
                         conn,
                         provider=provider,
                         dataset=dataset,
@@ -433,11 +435,11 @@ class WikiService(WikiPort):
         deadline = loop.time() + 12
         errors: dict[str, str] = {}
         async with self.worker_db.connect() as conn:
-            key, entity = await query.resolve_entity_key(conn, key)
+            key, entity = await wiki_query.resolve_entity_key(conn, key)
             needs_refresh = entity is None
             if entity is not None:
-                expected_hashes = query.dossier_params_hashes(key, entity)
-                bundle = await query.read_entity_cache_bundle(
+                expected_hashes = wiki_query.dossier_params_hashes(key, entity)
+                bundle = await wiki_query.read_entity_cache_bundle(
                     conn, key, expected_hashes=expected_hashes
                 )
                 coverage = await self.sources.coverage(conn, key)
@@ -454,11 +456,11 @@ class WikiService(WikiPort):
                 try:
                     async with asyncio.timeout_at(deadline):
                         async with conn.begin():
-                            key, entity = await query.resolve_entity_key(conn, key)
+                            key, entity = await wiki_query.resolve_entity_key(conn, key)
                         if entity is None:
                             await self._refresh_bist_dataset(key, "profile")
                             async with conn.begin():
-                                key, entity = await query.resolve_entity_key(conn, key)
+                                key, entity = await wiki_query.resolve_entity_key(conn, key)
                 except TimeoutError:
                     raise ToolError(timeout_message, code="wiki_timeout") from None
                 except Exception:
@@ -476,9 +478,11 @@ class WikiService(WikiPort):
                     errors["refresh"] = "Timed out waiting for the company source refresh."
                 else:
                     async with conn.begin():
-                        key, latest_entity = await query.resolve_entity_key(conn, key)
-                        expected_hashes = query.dossier_params_hashes(key, latest_entity or entity)
-                        bundle = await query.read_entity_cache_bundle(
+                        key, latest_entity = await wiki_query.resolve_entity_key(conn, key)
+                        expected_hashes = wiki_query.dossier_params_hashes(
+                            key, latest_entity or entity
+                        )
+                        bundle = await wiki_query.read_entity_cache_bundle(
                             conn, key, expected_hashes=expected_hashes
                         )
                         coverage = await self.sources.coverage(conn, key)
@@ -502,14 +506,14 @@ class WikiService(WikiPort):
 
         now = utc_now()
         async with self.worker_db.connect() as conn:
-            view = await query.fetch_dossier_view(conn, key)
+            view = await wiki_query.fetch_dossier_view(conn, key)
             if view is None:
                 raise ToolError(
                     f"No company data available for {key}.", code="wiki_entity_unavailable"
                 )
             key = view["entity"]["canonical_key"]
-            expected_hashes = query.dossier_params_hashes(key, view["entity"])
-            bundle = await query.read_entity_cache_bundle(
+            expected_hashes = wiki_query.dossier_params_hashes(key, view["entity"])
+            bundle = await wiki_query.read_entity_cache_bundle(
                 conn, key, expected_hashes=expected_hashes
             )
             coverage = await self.sources.coverage(conn, key)
@@ -526,6 +530,30 @@ class WikiService(WikiPort):
             )
         view["refresh_errors"] = errors
         return view
+
+    async def search_news_radar(
+        self,
+        *,
+        query: str | None = None,
+        symbol: str | None = None,
+        days: int = 14,
+        limit: int = 12,
+    ) -> Row:
+        async with self.worker_db.connect() as conn:
+            row = await wiki_query.read_catalyst_radar(conn)
+            articles = await wiki_query.search_stored_news(
+                conn, query=query, canonical_key=symbol, days=days, limit=limit
+            )
+        radar = prune_radar_view(row, utc_now())
+        curated_at = radar.get("curated_at")
+        return {
+            "active_themes": radar["active_themes"],
+            "fresh_catalysts": radar["fresh_catalysts"],
+            "curated_at": (
+                curated_at.isoformat() if isinstance(curated_at, date | datetime) else curated_at
+            ),
+            "articles": articles,
+        }
 
     def _missing_datasets(
         self,
@@ -565,8 +593,8 @@ class WikiService(WikiPort):
 
     async def _refresh_bist_dataset(self, key: str, dataset: str) -> None:
         async with self.worker_db.connect() as conn:
-            _, entity = await query.resolve_entity_key(conn, key)
-        req = query.dossier_dataset_request(key, dataset, entity or {})
+            _, entity = await wiki_query.resolve_entity_key(conn, key)
+        req = wiki_query.dossier_dataset_request(key, dataset, entity or {})
         if req is None:
             return
         ticker = key.removeprefix("XIST:")

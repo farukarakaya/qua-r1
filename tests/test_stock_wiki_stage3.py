@@ -69,7 +69,7 @@ class WikiStage3UnitTests(unittest.IsolatedAsyncioTestCase):
                 ),
             ) as crawl,
         ):
-            news_workflow, _ = jobs.register_crawl_workflows(config)
+            news_workflow, _, _ = jobs.register_crawl_workflows(config)
             self.assertEqual(await asyncio.to_thread(news_workflow, scheduled_at, None), 1)
 
         self.assertIsNone(crawl.await_args.kwargs.get("now"))
@@ -124,13 +124,16 @@ class WikiStage3UnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             cfg.wiki_news_feeds,
             (
-                "https://tr.investing.com/rss/news_1067.rss",
-                "https://tr.investing.com/rss/news_14.rss",
-                "https://tr.investing.com/rss/news_289.rss",
-                "https://tr.investing.com/rss/news_12.rss",
-                "https://tr.investing.com/rss/news_11.rss",
+                "https://www.foreks.com/rss",
+                "https://www.foreks.com/sitemap-news.xml",
+                "https://www.bloomberght.com/rss",
+                "https://www.aa.com.tr/tr/rss/default?cat=ekonomi",
+                "https://oilprice.com/rss/main",
+                "https://www.cnbce.com/rss",
             ),
         )
+        self.assertEqual(cfg.wiki_radar_cron, "30 9,18 * * 1-5")
+        self.assertIsNone(cfg.wiki_radar_model_profile)
 
         custom = HostedConfig.from_env(
             {

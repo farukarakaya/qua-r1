@@ -27,6 +27,15 @@ class WikiPort(Protocol):
         self, symbol: str, *, force_refresh: bool = False
     ) -> dict[str, Any]: ...
 
+    async def search_news_radar(
+        self,
+        *,
+        query: str | None = None,
+        symbol: str | None = None,
+        days: int = 14,
+        limit: int = 12,
+    ) -> dict[str, Any]: ...
+
 
 _active: ContextVar[WikiPort | None] = ContextVar("tr1_wiki_port", default=None)
 

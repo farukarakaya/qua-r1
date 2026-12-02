@@ -97,7 +97,7 @@ class WorkerRuntime:
     config: HostedConfig
     engine_factory: Any
     wiki_client: DBOSClient | None = None
-    crawl_workflows: tuple[Any, Any] | None = None
+    crawl_workflows: tuple[Any, ...] | None = None
 
 
 _ACTIVE_RUNTIME: WorkerRuntime | None = None
@@ -1235,7 +1235,7 @@ def start_worker(
         with contextlib.suppress(Exception):
             DBOS.delete_schedule("qua_wiki_brief_recovery")
         if config.wiki_crawl_enabled and _ACTIVE_RUNTIME.crawl_workflows is not None:
-            news_wf, fetch_wf = _ACTIVE_RUNTIME.crawl_workflows
+            news_wf, fetch_wf, radar_wf = _ACTIVE_RUNTIME.crawl_workflows
             DBOS.apply_schedules(
                 [
                     {
@@ -1254,10 +1254,22 @@ def start_worker(
                         "cron_timezone": "Europe/Istanbul",
                         "queue_name": config.wiki_crawl_queue,
                     },
+                    {
+                        "schedule_name": "qua_wiki_catalyst_radar",
+                        "workflow_fn": radar_wf,
+                        "schedule": config.wiki_radar_cron,
+                        "automatic_backfill": False,
+                        "cron_timezone": "Europe/Istanbul",
+                        "queue_name": config.wiki_crawl_queue,
+                    },
                 ]
             )
         else:
-            for schedule_name in ("qua_wiki_news_poll", "qua_wiki_periodic_fetch"):
+            for schedule_name in (
+                "qua_wiki_news_poll",
+                "qua_wiki_periodic_fetch",
+                "qua_wiki_catalyst_radar",
+            ):
                 with contextlib.suppress(Exception):
                     DBOS.delete_schedule(schedule_name)
         stop = threading.Event()

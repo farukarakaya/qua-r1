@@ -426,6 +426,12 @@ def build_system_prompt(
             "cached profile, financial statements, cash flow, corporate actions, holders, "
             "valuation ratios, and recent KAP/news in one call."
         )
+    if registry.get("data_market_news_radar") is not None:
+        parts.append(
+            "## Catalyst radar\n\n"
+            "Use `data_market_news_radar` to search stored Turkish and global macro, policy and "
+            "sector wire coverage for pre-balance-sheet catalysts and citations."
+        )
     if memory:
         parts.append(memory)
     return "\n\n".join(parts)
