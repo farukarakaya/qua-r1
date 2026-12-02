@@ -44,14 +44,6 @@ SOURCE_PROVIDERS = {
 _CACHEABLE_DATASETS = frozenset(
     bist_data._CACHEABLE_DATASETS | {"istfin_disclosure", "istfin_ratios"}
 )
-_DOSSIER_DATASETS = (
-    "profile",
-    "income_statement",
-    "balance_sheet",
-    "cash_flow",
-    "corporate_actions",
-    "holders",
-)
 type Row = dict[str, Any]
 
 
@@ -442,36 +434,58 @@ class WikiService(WikiPort):
         errors: dict[str, str] = {}
         async with self.worker_db.connect() as conn:
             key, entity = await query.resolve_entity_key(conn, key)
-            bundle = await query.read_entity_cache_bundle(conn, key)
-            coverage = await self.sources.coverage(conn, key)
-        if entity is None:
-            try:
-                await self._refresh_bist_dataset(key, "profile")
-            except Exception:
-                raise ToolError(
-                    f"No company profile available for {key}.", code="wiki_entity_unavailable"
-                ) from None
-            async with self.worker_db.connect() as conn:
-                key, entity = await query.resolve_entity_key(conn, key)
-                bundle = await query.read_entity_cache_bundle(conn, key)
+            needs_refresh = entity is None
+            if entity is not None:
+                expected_hashes = query.dossier_params_hashes(key, entity)
+                bundle = await query.read_entity_cache_bundle(
+                    conn, key, expected_hashes=expected_hashes
+                )
                 coverage = await self.sources.coverage(conn, key)
+                needs_refresh = bool(
+                    self._missing_datasets(
+                        bundle, coverage, utc_now(), force_refresh, expected_hashes
+                    )
+                )
+        if entity is None:
+            timeout_message = f"Timed out waiting for company profile for {key}."
+            async with self.sources.refresh_lock(key, deadline) as conn:
+                if conn is None:
+                    raise ToolError(timeout_message, code="wiki_timeout")
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        async with conn.begin():
+                            key, entity = await query.resolve_entity_key(conn, key)
+                        if entity is None:
+                            await self._refresh_bist_dataset(key, "profile")
+                            async with conn.begin():
+                                key, entity = await query.resolve_entity_key(conn, key)
+                except TimeoutError:
+                    raise ToolError(timeout_message, code="wiki_timeout") from None
+                except Exception:
+                    raise ToolError(
+                        f"No company profile available for {key}.", code="wiki_entity_unavailable"
+                    ) from None
             if entity is None:
                 raise ToolError(
                     f"No company data available for {key}.", code="wiki_entity_unavailable"
                 )
 
-        now = utc_now()
-        missing = self._missing_datasets(bundle, coverage, now, force_refresh)
-        if missing:
+        if needs_refresh:
             async with self.sources.refresh_lock(key, deadline) as conn:
                 if conn is None:
                     errors["refresh"] = "Timed out waiting for the company source refresh."
                 else:
-                    async with self.worker_db.connect() as read_conn:
-                        bundle = await query.read_entity_cache_bundle(read_conn, key)
-                        coverage = await self.sources.coverage(read_conn, key)
+                    async with conn.begin():
+                        key, latest_entity = await query.resolve_entity_key(conn, key)
+                        expected_hashes = query.dossier_params_hashes(key, latest_entity or entity)
+                        bundle = await query.read_entity_cache_bundle(
+                            conn, key, expected_hashes=expected_hashes
+                        )
+                        coverage = await self.sources.coverage(conn, key)
                     now = utc_now()
-                    pending = self._missing_datasets(bundle, coverage, now, force_refresh)
+                    pending = self._missing_datasets(
+                        bundle, coverage, now, force_refresh, expected_hashes
+                    )
                     results = await asyncio.gather(
                         *(self._refresh_dataset(key, dataset, deadline) for dataset in pending),
                         return_exceptions=True,
@@ -489,13 +503,19 @@ class WikiService(WikiPort):
         now = utc_now()
         async with self.worker_db.connect() as conn:
             view = await query.fetch_dossier_view(conn, key)
-            bundle = await query.read_entity_cache_bundle(conn, key)
+            if view is None:
+                raise ToolError(
+                    f"No company data available for {key}.", code="wiki_entity_unavailable"
+                )
+            key = view["entity"]["canonical_key"]
+            expected_hashes = query.dossier_params_hashes(key, view["entity"])
+            bundle = await query.read_entity_cache_bundle(
+                conn, key, expected_hashes=expected_hashes
+            )
             coverage = await self.sources.coverage(conn, key)
-        if view is None:
-            raise ToolError(f"No company data available for {key}.", code="wiki_entity_unavailable")
         view["freshness"] = {
             dataset: asdict(_cache_fresh(bundle.get(dataset), dataset, now))
-            for dataset in _DOSSIER_DATASETS
+            for dataset in expected_hashes
         }
         if self.enable_istfin:
             view["freshness"]["daily_ratios"] = asdict(
@@ -513,10 +533,11 @@ class WikiService(WikiPort):
         coverage: Mapping[str, Row],
         now: datetime,
         force_refresh: bool,
+        datasets: Collection[str],
     ) -> list[str]:
         missing = [
             dataset
-            for dataset in _DOSSIER_DATASETS
+            for dataset in datasets
             if not _cache_fresh(bundle.get(dataset), dataset, now, force=force_refresh).fresh
         ]
         if self.enable_istfin:
@@ -545,19 +566,10 @@ class WikiService(WikiPort):
     async def _refresh_bist_dataset(self, key: str, dataset: str) -> None:
         async with self.worker_db.connect() as conn:
             _, entity = await query.resolve_entity_key(conn, key)
-        entity = entity or {}
-        ticker = key.removeprefix("XIST:")
-        statements = dataset in ("income_statement", "balance_sheet", "cash_flow")
-        financial_group = entity.get("financial_group") if statements else None
-        if statements and financial_group is None:
-            financial_group, _ = adapters.resolve_bist_reporting_group(
-                ticker, sector=entity.get("sector")
-            )
-        if dataset == "cash_flow" and financial_group == "UFRS":
+        req = query.dossier_dataset_request(key, dataset, entity or {})
+        if req is None:
             return
-        req = bist_data.BistDataRequest(
-            symbol=key, dataset=dataset, financial_group=financial_group
-        )
+        ticker = key.removeprefix("XIST:")
         notes: list[str] = []
         if dataset == "corporate_actions":
             rows, notes = await bist.run(key, dataset, lambda _: bist_data._fetch_actions(ticker))

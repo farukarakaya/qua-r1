@@ -9,6 +9,8 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
+from sqlalchemy.dialects import postgresql
+
 from trading_r1.assembly import catalog_tool_registry
 from trading_r1.contract.spec import ToolError
 from trading_r1.runtime.prompts import build_system_prompt
@@ -204,7 +206,7 @@ class IstfinCacheToolTests(unittest.IsolatedAsyncioTestCase):
             ).fresh
         )
 
-    def test_kap_corrections_and_updates_invalidate_the_cached_disclosure(self) -> None:
+    async def test_kap_corrections_and_updates_invalidate_the_cached_disclosure(self) -> None:
         filing = {
             "id": 912345,
             "title": "Quarterly report",
@@ -220,6 +222,19 @@ class IstfinCacheToolTests(unittest.IsolatedAsyncioTestCase):
             changes, corrected.source_revisions[0], prior_exists=False
         )
         self.assertIn(("istfin", "istfin_disclosure", "KAP:912345"), changes.cache_invalidations)
+        conn = AsyncMock()
+        await query.invalidate_dataset_cache(conn, changes.cache_invalidations, datetime.now(UTC))
+        where_clause = conn.execute.call_args.args[0].whereclause
+        self.assertEqual(
+            str(
+                where_clause.compile(
+                    dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
+                )
+            ),
+            "wiki.dataset_cache.provider = 'istfin' AND "
+            "wiki.dataset_cache.dataset = 'istfin_disclosure' AND "
+            "wiki.dataset_cache.canonical_key = 'KAP:912345'",
+        )
 
         revised = adapters.normalize_istfin_disclosures("THYAO", [filing])
         prior_changes = ingestion._Changes()
@@ -236,23 +251,23 @@ class IstfinCacheToolTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(fresh_changes.cache_invalidations, set())
 
-    def test_empty_material_disclosure_stores_an_empty_body(self) -> None:
-        batch = adapters.normalize_istfin_disclosures(
-            "THYAO",
-            [
-                {
-                    "id": 912345,
-                    "title": "Quarterly report",
-                    "type": "FR",
-                    "symbols": ["THYAO"],
-                    "published_at": "2026-10-15T14:00:00+03:00",
-                    "content": [],
-                }
-            ],
-        )
-        source = batch.source_revisions[0]
-        self.assertTrue(adapters.is_material_kap_disclosure(source.raw_payload))
-        self.assertEqual(source.raw_payload["body"], "")
+    def test_list_and_empty_detail_produce_distinct_disclosure_revisions(self) -> None:
+        filing = {
+            "id": 912345,
+            "title": "Quarterly report",
+            "type": "FR",
+            "symbols": ["THYAO"],
+            "published_at": "2026-10-15T14:00:00+03:00",
+        }
+        (listed,) = adapters.normalize_istfin_disclosures("THYAO", [filing]).source_revisions
+        (detail,) = adapters.normalize_istfin_disclosures(
+            "THYAO", [{**filing, "content": []}]
+        ).source_revisions
+        self.assertTrue(adapters.is_material_kap_disclosure(listed.raw_payload))
+        self.assertNotIn("body", listed.raw_payload)
+        self.assertEqual(detail.raw_payload["body"], "")
+        self.assertNotEqual(listed.revision_key, detail.revision_key)
+        self.assertNotEqual(listed.content_sha256, detail.content_sha256)
 
 
 class DatasetFreshnessTests(unittest.TestCase):
@@ -360,12 +375,69 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
         fresh = {"fetched_at": now, "invalidated_at": None}
         bundle = {dataset: fresh for dataset in ("income_statement", "balance_sheet")}
         service = WikiService(Mock(), workspace_id=uuid4(), user_id=uuid4(), enable_istfin=True)
-        missing = service._missing_datasets(bundle, {}, now, False)
+        expected_hashes = query.dossier_params_hashes("XIST:LILAK", {})
+        missing = service._missing_datasets(bundle, {}, now, False, expected_hashes)
         self.assertIn("profile", missing)
         self.assertIn("cash_flow", missing)
         self.assertNotIn("income_statement", missing)
         self.assertIn("daily_ratios", missing)
         self.assertIn("kap_disclosures", missing)
+
+    async def test_cold_profile_fetch_holds_refresh_lock_and_respects_deadline(self) -> None:
+        key = "XIST:LILAK"
+        worker_db = Mock()
+        worker_db.connect = lambda: _ConnectionContext()
+        wiki = WikiService(worker_db, workspace_id=uuid4(), user_id=uuid4(), enable_istfin=False)
+        locked = False
+        profile_started = False
+        profile_cancelled = False
+        entered_deadline = None
+        loop = asyncio.get_running_loop()
+        timeout_at = asyncio.timeout_at
+
+        @asynccontextmanager
+        async def lock(lock_key: str, deadline: float):
+            nonlocal locked, entered_deadline
+            self.assertEqual(lock_key, key)
+            entered_deadline = deadline
+            locked = True
+            try:
+                yield Mock(begin=_ConnectionContext)
+            finally:
+                locked = False
+
+        async def refresh(refresh_key: str, dataset: str) -> None:
+            nonlocal profile_started, profile_cancelled
+            self.assertTrue(locked)
+            self.assertEqual((refresh_key, dataset), (key, "profile"))
+            profile_started = True
+            try:
+                await asyncio.Event().wait()
+            finally:
+                profile_cancelled = True
+
+        def short_timeout(deadline: float):
+            self.assertEqual(deadline, entered_deadline)
+            return timeout_at(loop.time() + 0.01)
+
+        with (
+            patch.object(
+                query, "resolve_entity_key", AsyncMock(return_value=(key, None))
+            ) as resolve,
+            patch.object(wiki.sources, "refresh_lock", lock),
+            patch.object(wiki, "_refresh_bist_dataset", side_effect=refresh),
+            patch.object(service.asyncio, "timeout_at", side_effect=short_timeout),
+            self.assertRaisesRegex(
+                ToolError, f"Timed out waiting for company profile for {key}"
+            ) as raised,
+        ):
+            await asyncio.wait_for(wiki.read_bist_dossier("LILAK"), timeout=1)
+
+        self.assertEqual(raised.exception.code, "wiki_timeout")
+        self.assertEqual(resolve.await_count, 2)
+        self.assertTrue(profile_started)
+        self.assertTrue(profile_cancelled)
+        self.assertFalse(locked)
 
     async def test_dossier_refreshes_missing_datasets_in_parallel_and_reports_errors(self) -> None:
         key = "XIST:LILAK"
@@ -386,7 +458,7 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
 
         @asynccontextmanager
         async def lock(_key: str, _deadline: float):
-            yield object()
+            yield Mock(begin=_ConnectionContext)
 
         view = {
             "entity": {"canonical_key": key},
@@ -454,8 +526,16 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
             await wiki._refresh_bist_dataset(key, "income_statement")
             await wiki._refresh_bist_dataset(key, "cash_flow")
         self.assertEqual(len(requests), 1)
-        self.assertEqual(requests[0].financial_group, "UFRS")
-        self.assertEqual(persist.await_args_list[0].args[1]["financial_group"], "UFRS")
+        request = requests[0]
+        self.assertEqual(
+            (request.cadence, request.periods, request.financial_group), ("annual", 4, "UFRS")
+        )
+        persisted_params = persist.await_args.args[1]
+        self.assertEqual(persisted_params["financial_group"], "UFRS")
+        self.assertEqual(
+            query.dossier_params_hashes(key, entity)["income_statement"],
+            query.params_hash(persisted_params),
+        )
 
     async def test_dossier_refresh_preserves_bist_notes_for_cache_hits(self) -> None:
         key = "XIST:LILAK"

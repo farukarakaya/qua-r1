@@ -28,8 +28,9 @@ from trading_r1.saas.db import (
     workspace_tx,
 )
 from trading_r1.saas.models import session_sources
-from trading_r1.saas.wiki import adapters, models
+from trading_r1.saas.wiki import adapters, jobs, models, query
 from trading_r1.saas.wiki.ingestion import IngestBatch, IngestionService
+from trading_r1.saas.wiki.service import WikiService
 from trading_r1.tools.data.market import bist_data, istfin
 from trading_r1.tools.data.wiki_port import WikiPort, current_wiki_port, wiki_scope
 
@@ -166,6 +167,122 @@ class WikiStage1PostgresTests(unittest.IsolatedAsyncioTestCase):
             income_rows=[{"period": "2026Q3", "revenue": revenue, "operating_profit": 20}],
             checked_at=utc_now(),
         )
+
+    async def test_kap_correction_invalidates_the_matching_disclosure_cache(self) -> None:
+        ingestion = IngestionService()
+        key = f"KAP:{self.filing['id']}"
+        async with self.worker.begin() as conn:
+            for provider in ("istfin", "borsapy"):
+                await query.upsert_dataset_cache(
+                    conn,
+                    provider=provider,
+                    dataset="istfin_disclosure",
+                    canonical_key=key,
+                    params={},
+                    payload={"disclosure": self.filing},
+                    as_of=None,
+                    fetched_at=self.now - timedelta(days=1),
+                )
+            await ingestion.ingest_batch(
+                conn,
+                adapters.normalize_istfin_disclosures(
+                    self.symbol, [self.filing], checked_at=self.now - timedelta(minutes=1)
+                ),
+            )
+            correction = adapters.normalize_istfin_disclosures(
+                self.symbol, [{**self.filing, "is_correction": True}], checked_at=self.now
+            )
+            await ingestion.ingest_batch(conn, correction)
+            table = models.dataset_cache
+            rows = await conn.execute(
+                sa.select(table.c.provider, table.c.invalidated_at).where(
+                    table.c.canonical_key == key
+                )
+            )
+            self.assertEqual(dict(rows.tuples().all()), {"istfin": self.now, "borsapy": None})
+
+    async def test_dossier_reads_and_refreshes_only_its_annual_statement(self) -> None:
+        dataset = "income_statement"
+        annual = bist_data.BistDataRequest(symbol=self.key, dataset=dataset, financial_group="UFRS")
+        quarterly = annual.model_copy(update={"cadence": "quarterly", "periods": 1})
+        annual_rows = [{"Item": "Krediler", "2025": 100, "2024": 90, "2023": 80, "2022": 70}]
+        quarterly_rows = [{"Item": "Krediler", "2026Q3": 120}]
+        wiki = WikiService(self.worker, workspace_id=uuid4(), user_id=uuid4(), enable_istfin=False)
+        async with self.worker.begin() as conn:
+            await IngestionService().ingest_batch(
+                conn,
+                adapters.normalize_bist_statements(
+                    self.symbol,
+                    financial_group="UFRS",
+                    sector="Banking",
+                    income_rows=[{"period": "2025", "net_income": 100}],
+                    cadence="annual",
+                ),
+            )
+            await query.upsert_dataset_cache(
+                conn,
+                provider="borsapy",
+                dataset=dataset,
+                canonical_key=self.key,
+                params=quarterly.model_dump(mode="json"),
+                payload={"rows": quarterly_rows},
+                as_of=None,
+                fetched_at=self.now,
+            )
+
+        with patch.object(wiki, "_refresh_dataset", new_callable=AsyncMock) as refresh:
+            view = await wiki.read_bist_dossier(self.symbol)
+        self.assertEqual(view[dataset], [])
+        self.assertFalse(view["freshness"][dataset]["fresh"])
+        self.assertEqual(view["freshness"][dataset]["reason"], "unchecked")
+        attempted = {args[1] for args, _ in refresh.await_args_list}
+        self.assertIn(dataset, attempted)
+        self.assertNotIn("cash_flow", attempted)
+        self.assertNotIn("cash_flow", view["freshness"])
+
+        async with self.worker.begin() as conn:
+            await query.upsert_dataset_cache(
+                conn,
+                provider="borsapy",
+                dataset=dataset,
+                canonical_key=self.key,
+                params=annual.model_dump(mode="json"),
+                payload={"rows": annual_rows},
+                as_of=None,
+                fetched_at=self.now - timedelta(minutes=1),
+            )
+        with patch.object(wiki, "_refresh_dataset", new_callable=AsyncMock) as refresh:
+            view = await wiki.read_bist_dossier(self.symbol)
+        self.assertEqual(view[dataset], annual_rows)
+        self.assertTrue(view["freshness"][dataset]["fresh"])
+        self.assertNotIn(dataset, {args[1] for args, _ in refresh.await_args_list})
+
+    async def test_material_list_filing_refreshes_once_when_detail_is_empty(self) -> None:
+        listed = adapters.normalize_istfin_disclosures(
+            self.symbol, [self.filing], checked_at=self.now
+        )
+        async with self.worker.begin() as conn:
+            await IngestionService().ingest_batch(conn, listed)
+        detail = istfin.DisclosureDetail(
+            **self.filing, is_update=False, is_correction=False, content=[], attachments=[]
+        )
+
+        async def call_istfin(load):
+            return await load()
+
+        config = HostedConfig(database_url=self._worker_url, enable_istfin=True)
+        with (
+            # Exclude filings inserted by earlier tests from the job's two-day window.
+            patch.object(jobs, "utc_now", return_value=self.now + timedelta(days=2)),
+            patch.object(istfin, "fetch_disclosure", return_value=detail) as fetch,
+        ):
+            self.assertEqual(
+                await jobs._refresh_material_bodies(config, self.worker, call_istfin), 1
+            )
+            self.assertEqual(
+                await jobs._refresh_material_bodies(config, self.worker, call_istfin), 0
+            )
+        fetch.assert_awaited_once_with(self.filing["id"])
 
     async def test_qua_api_can_read_but_cannot_mutate_wiki_facts(self) -> None:
         async with self.api.begin() as conn:

@@ -384,6 +384,54 @@ class WikiAdapterTests(unittest.IsolatedAsyncioTestCase):
             )
         )
 
+    def test_quarterly_cash_flow_derives_q4_and_keeps_earlier_periods_cumulative(self) -> None:
+        cash_rows = [
+            {
+                "Item": "Operating cash flow",
+                "2025Q1": 60,
+                "2025Q2": 110,
+                "2025Q3": 200,
+                "2025Q4": 340,
+            },
+            {
+                "Item": "Capital expenditures",
+                "2025Q1": -10,
+                "2025Q2": -20,
+                "2025Q3": -30,
+                "2025Q4": -51,
+            },
+        ]
+        batch = adapters.normalize_bist_statements(
+            "THYAO", financial_group=None, sector=None, income_rows=[], cash_flow_rows=cash_rows
+        )
+        by_key = {(obs.period_end, obs.metric_key): obs for obs in batch.observations}
+        for day, fcf in (
+            (date(2025, 3, 31), 50),
+            (date(2025, 6, 30), 90),
+            (date(2025, 9, 30), 170),
+        ):
+            with self.subTest(period_end=day):
+                obs = by_key[day, "free_cash_flow"]
+                self.assertEqual((obs.value_numeric, obs.period_start), (fcf, date(2025, 1, 1)))
+
+        for metric, value in (
+            ("operating_cash_flow", 140),
+            ("capex", -21),
+            ("free_cash_flow", 119),
+        ):
+            with self.subTest(metric=metric):
+                obs = by_key[date(2025, 12, 31), metric]
+                self.assertEqual((obs.value_numeric, obs.period_start), (value, date(2025, 10, 1)))
+
+        fy_only = adapters.normalize_bist_statements(
+            "THYAO",
+            financial_group=None,
+            sector=None,
+            income_rows=[],
+            cash_flow_rows=[{**row, "2025Q3": None} for row in cash_rows],
+        )
+        self.assertFalse(any(obs.period_end == date(2025, 12, 31) for obs in fy_only.observations))
+
     def test_q4_ufrs_operating_margin_is_inapplicable(self) -> None:
         batch = adapters.normalize_bist_statements(
             "ISCTR",

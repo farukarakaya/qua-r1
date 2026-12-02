@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
@@ -18,9 +18,19 @@ from sqlalchemy.dialects import postgresql as pg
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from trading_r1.saas.wiki import models as db
-from trading_r1.saas.wiki.adapters import bist_key
+from trading_r1.saas.wiki.adapters import bist_key, resolve_bist_reporting_group
+from trading_r1.tools.data.market.bist_data import BistDataRequest
 
 type Row = dict[str, Any]
+
+_DOSSIER_DATASETS = (
+    "profile",
+    "income_statement",
+    "balance_sheet",
+    "cash_flow",
+    "corporate_actions",
+    "holders",
+)
 
 
 def json_row(row: sa.RowMapping) -> Row:
@@ -131,6 +141,29 @@ def params_hash(params: Row) -> str:
     return _payload_hash(normalized)
 
 
+def dossier_dataset_request(
+    canonical_key: str, dataset: str, entity: Row
+) -> BistDataRequest | None:
+    financial_group = None
+    if dataset in ("income_statement", "balance_sheet", "cash_flow"):
+        financial_group, _ = resolve_bist_reporting_group(
+            canonical_key,
+            financial_group=entity.get("financial_group"),
+            sector=entity.get("sector"),
+        )
+    if dataset == "cash_flow" and financial_group == "UFRS":
+        return None
+    return BistDataRequest(symbol=canonical_key, dataset=dataset, financial_group=financial_group)
+
+
+def dossier_params_hashes(canonical_key: str, entity: Row) -> dict[str, str]:
+    return {
+        dataset: params_hash(request.model_dump(mode="json"))
+        for dataset in _DOSSIER_DATASETS
+        if (request := dossier_dataset_request(canonical_key, dataset, entity)) is not None
+    }
+
+
 async def read_dataset_cache(
     conn: AsyncConnection,
     *,
@@ -208,11 +241,11 @@ async def invalidate_dataset_cache(
     table = db.dataset_cache
     for target in sorted(targets):
         if len(target) == 3:
-            provider, canonical_key, dataset = target
+            provider, dataset, canonical_key = target
             where = (
                 table.c.provider == provider,
-                table.c.canonical_key == canonical_key,
                 table.c.dataset == dataset,
+                table.c.canonical_key == canonical_key,
             )
         else:
             canonical_key, dataset = target
@@ -226,14 +259,20 @@ async def invalidate_dataset_cache(
         )
 
 
-async def read_entity_cache_bundle(conn: AsyncConnection, canonical_key: str) -> dict[str, Row]:
+async def read_entity_cache_bundle(
+    conn: AsyncConnection,
+    canonical_key: str,
+    *,
+    expected_hashes: Mapping[str, str] | None = None,
+) -> dict[str, Row]:
     table = db.dataset_cache
-    rows = (
-        await conn.execute(
-            sa.select(table)
-            .where(table.c.canonical_key == canonical_key)
-            .order_by(table.c.fetched_at.desc(), table.c.dataset)
+    statement = sa.select(table).where(table.c.canonical_key == canonical_key)
+    if expected_hashes is not None:
+        statement = statement.where(
+            sa.tuple_(table.c.dataset, table.c.params_hash).in_(list(expected_hashes.items()))
         )
+    rows = (
+        await conn.execute(statement.order_by(table.c.fetched_at.desc(), table.c.dataset))
     ).mappings()
     bundle: dict[str, Row] = {}
     for row in rows:
@@ -247,12 +286,19 @@ def _cached_rows(bundle: dict[str, Row], dataset: str) -> list[Row]:
     return rows if isinstance(rows, list) else []
 
 
-async def fetch_dossier_view(conn: AsyncConnection, canonical_key: str) -> Row | None:
+async def fetch_dossier_view(
+    conn: AsyncConnection,
+    canonical_key: str,
+    *,
+    expected_hashes: Mapping[str, str] | None = None,
+) -> Row | None:
     key, entity = await resolve_entity_key(conn, canonical_key)
     if entity is None:
         return None
 
-    bundle = await read_entity_cache_bundle(conn, key)
+    if expected_hashes is None:
+        expected_hashes = dossier_params_hashes(key, entity)
+    bundle = await read_entity_cache_bundle(conn, key, expected_hashes=expected_hashes)
     profile = _cached_rows(bundle, "profile")
     observations = db.observations
     key_metrics = [
