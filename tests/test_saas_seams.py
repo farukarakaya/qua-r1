@@ -299,7 +299,7 @@ class SaasSeamsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(local_names - hosted_names, set())
         self.assertEqual(
             hosted_names - local_names,
-            {f"data_market_wiki_{name}" for name in ("brief", "changes", "note", "scan")},
+            {"data_market_bist_dossier"},
         )
         run_registry = build_run_registry(
             hosted,
@@ -311,7 +311,7 @@ class SaasSeamsTests(unittest.IsolatedAsyncioTestCase):
             ask_questions=AsyncMock(return_value=[]),
         )
         self.assertIn("ask_user", run_registry.names())
-        self.assertEqual(len(run_registry.names()), 77)
+        self.assertEqual(len(run_registry.names()), 74)
 
     async def test_hosted_clarification_respects_wrap_up_deadline(self) -> None:
         ask = ToolCall(

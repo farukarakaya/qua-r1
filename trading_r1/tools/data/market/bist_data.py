@@ -22,6 +22,20 @@ _STATEMENTS = {
     "income_statement": "get_income_stmt",
     "cash_flow": "get_cashflow",
 }
+_CACHEABLE_DATASETS = frozenset(
+    {
+        "profile",
+        "isin",
+        "balance_sheet",
+        "income_statement",
+        "cash_flow",
+        "dividends",
+        "capital_changes",
+        "corporate_actions",
+        "holders",
+        "analyst_targets",
+    }
+)
 _IS = "İş Yatırım via borsapy"
 _KAP = "KAP via borsapy"
 _TARGETS = "Hedef Fiyat via borsapy"
@@ -217,6 +231,23 @@ def _fetch_actions(ticker: str) -> tuple[list[dict[str, Any]], list[str]]:
     return _parse_actions(get_isyatirim_provider()._fetch_sermaye_data(ticker), ticker)
 
 
+def _dataset_notes(dataset: str, notes: list[str] | None = None) -> list[str]:
+    notes = list(notes or [])
+    if dataset in _STATEMENTS:
+        notes.append("Native İş Yatırım line items and reporting periods; not normalized SEC data.")
+    if note := _NOTES.get(dataset):
+        notes.append(note)
+    return notes
+
+
+def _source_label(dataset: str) -> str:
+    if dataset == "profile":
+        return "borsapy BIST profile"
+    if dataset in _STATEMENTS or dataset == "corporate_actions":
+        return _IS
+    return _PROPERTIES.get(dataset, (None, _IS))[1]
+
+
 def _fetch(bp: Any, req: BistDataRequest, ticker: str | None) -> tuple[list[dict[str, Any]], str]:
     dataset = req.dataset
     if dataset == "companies":
@@ -306,6 +337,14 @@ async def _handler(req: BistDataRequest) -> Result:
     if dataset == "disclosure":
         subject = f"KAP {req.disclosure_id}"
     notes = []
+    port = current_wiki_port()
+    if port is not None and dataset in _CACHEABLE_DATASETS and req.symbol:
+        cached = await port.read_cached_fetch("data.market.bist", req.model_dump(mode="json"))
+        if cached is not None:
+            return Result(
+                BistDataOutput.model_validate(cached),
+                Provenance(source=_source_label(dataset), subject=subject, view=dataset),
+            )
     if dataset == "corporate_actions":
         rows, notes = await bist.run(subject, dataset, lambda _: _fetch_actions(ticker))
         rows, source = rows[: req.limit], _IS
@@ -313,15 +352,12 @@ async def _handler(req: BistDataRequest) -> Result:
         rows, source = await bist.run(subject, dataset, lambda bp: _fetch(bp, req, ticker))
     if not rows and not notes:
         raise ToolError(f"No {dataset} available from {source} for {subject}.")
-    if dataset in _STATEMENTS:
-        notes.append("Native İş Yatırım line items and reporting periods; not normalized SEC data.")
-    if note := _NOTES.get(dataset):
-        notes.append(note)
+    notes = _dataset_notes(dataset, notes)
     result = Result(
         BistDataOutput(dataset=dataset, symbol=subject if ticker else None, rows=rows, notes=notes),
         Provenance(source=source, subject=subject, view=dataset),
     )
-    if port := current_wiki_port():
+    if port is not None:
         await port.record_tool_fetch(
             "data.market.bist", req.model_dump(mode="json"), result.payload
         )

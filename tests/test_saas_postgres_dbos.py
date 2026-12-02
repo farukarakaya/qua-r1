@@ -17,9 +17,8 @@ import unittest
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import timedelta
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 from uuid import UUID
 
 import httpx
@@ -52,10 +51,6 @@ from trading_r1.saas.models import (
     workspace_ideas,
     workspace_quota_periods,
 )
-from trading_r1.saas.wiki import adapters, scans
-from trading_r1.saas.wiki.briefs import BriefWriter
-from trading_r1.saas.wiki.ingestion import IngestionService
-from trading_r1.saas.wiki.service import WikiService
 from trading_r1.saas.worker import (
     WorkerRuntime,
     execute_run_async,
@@ -65,7 +60,6 @@ from trading_r1.saas.worker import (
     workflow_id_for,
 )
 from trading_r1.state import credentials
-from trading_r1.tools.data import bist
 from trading_r1.tools.web.search_engines import SearchResult, StubEngine
 from trading_r1.tools.web.visit_fetch import FetchedPage
 
@@ -2168,187 +2162,3 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(ra_cnt, 0)
         finally:
             await admin_engine.dispose()
-
-    async def test_15_stock_wiki_reuses_facts_and_discards_a_stale_draft(self) -> None:
-        cfg = self._config()
-        ws, uid = self._provision("wiki", "wiki-analyst", "Wiki Analyst")
-        worker = create_hosted_async_engine(cfg.effective_worker_url(), pool_size=1, max_overflow=0)
-        api = create_hosted_async_engine(cfg.database_url)
-        self.addAsyncCleanup(worker.dispose)
-        self.addAsyncCleanup(api.dispose)
-        from trading_r1.saas.wiki.freshness import _latest_close
-
-        symbol = f"W{uuid.uuid4().hex[:7].upper()}"
-        now = utc_now()
-        day = _latest_close(now.astimezone(bist.istanbul())).date().isoformat()
-
-        def statement(revenue: int):
-            return adapters.normalize_bist_statements(
-                symbol,
-                financial_group="XI_29",
-                sector=None,
-                income_rows=[{"period": "2026Q3", "revenue": revenue, "operating_profit": 20}],
-                checked_at=utc_now(),
-            )
-
-        fetchers = {
-            "kap_disclosures": AsyncMock(
-                return_value=adapters.normalize_istfin_disclosures(
-                    symbol,
-                    [
-                        {
-                            "id": int(uuid.uuid4().hex[:14], 16),
-                            "title": "Quarterly report",
-                            "type": "FR",
-                            "symbols": [symbol],
-                            "published_at": now.isoformat(),
-                        }
-                    ],
-                )
-            ),
-            "daily_prices": AsyncMock(
-                return_value=adapters.normalize_bist_prices(symbol, [{"date": day, "close": 100}])
-            ),
-            "daily_ratios": AsyncMock(
-                return_value=adapters.normalize_istfin_ratios(
-                    symbol, [{"day": day, "values": {"pe": 10}}]
-                )
-            ),
-            "financial_statements": AsyncMock(side_effect=lambda _symbol: statement(100)),
-        }
-        enqueued = AsyncMock()
-        wiki = WikiService(
-            worker,
-            app_db=api,
-            workspace_id=ws,
-            user_id=uid,
-            fetchers=fetchers,
-            enqueue_brief=enqueued,
-        )
-        first = await wiki.read_brief(symbol)
-        self.assertTrue(first["pending_refresh"]["latest_earnings"])
-        self.assertEqual(first["entity"]["canonical_key"], f"XIST:{symbol}")
-        self.assertEqual(
-            first["key_metrics"], (await wiki.read_brief(f"{symbol}.IS"))["key_metrics"]
-        )
-        for fetch in fetchers.values():
-            fetch.assert_awaited_once()
-        self.assertTrue(any(call.args[1] == "latest_earnings" for call in enqueued.await_args_list))
-
-        checkpoint = await wiki.list_changes(symbol=symbol, advance_checkpoint=True, limit=1)
-        following = await wiki.list_changes(symbol=symbol)
-        self.assertTrue(checkpoint["has_more"])
-        self.assertEqual(following["since_commit_seq"], checkpoint["next_since_commit_seq"])
-        self.assertTrue(following["observations"])
-
-        async def restate(_entity, _section, inputs):
-            async with worker.begin() as conn:
-                await IngestionService().ingest_batch(conn, statement(125))
-            return "Old earnings draft", inputs["observations"][:1], 20, "stub-wiki"
-
-        entity_id = UUID(first["entity"]["id"])
-        writer = BriefWriter(worker, platform_daily_token_budget=100_000, generator=restate)
-        stale = await writer.write_section(entity_id, "latest_earnings")
-        self.assertEqual(stale.status, "stale_discarded")
-        self.assertTrue(stale.requeue)
-
-        async def draft(_entity, _section, inputs):
-            self.assertTrue(any(row["value_numeric"] == "125" for row in inputs["observations"]))
-            return "Restated earnings draft", inputs["observations"][:1], 20, "stub-wiki"
-
-        writer = BriefWriter(worker, platform_daily_token_budget=100_000, generator=draft)
-        current = await writer.write_section(entity_id, "latest_earnings", stale.pending_basis_hash)
-        self.assertEqual(current.status, "published")
-        await wiki.write_note(symbol, "Workspace research note", section_key="latest_earnings")
-
-        async with self._client_ctx(cfg) as client:
-            await self._dev_login(client, subject="wiki-analyst", display_name="Wiki Analyst")
-            path = f"/api/v1/workspaces/{ws}/wiki"
-            response = await client.get(f"{path}/entities/XIST:{symbol}/brief")
-            self.assertEqual(response.status_code, 200, response.text)
-            view = response.json()
-            self.assertFalse(view["pending_refresh"]["latest_earnings"])
-            self.assertEqual(
-                view["sections"]["latest_earnings"]["body_markdown"], "Restated earnings draft"
-            )
-            self.assertEqual(view["notes"][0]["body_markdown"], "Workspace research note")
-            response = await client.get(f"{path}/changes", params={"symbol": symbol, "limit": 1})
-            self.assertEqual(response.status_code, 200, response.text)
-            self.assertEqual(
-                response.json()["next_since_commit_seq"], checkpoint["next_since_commit_seq"]
-            )
-
-    async def test_16_stock_wiki_freezes_scan_membership_and_change_cutoff(self) -> None:
-        cfg = self._config()
-        ws, uid = self._provision("wiki-scan", "wiki-scanner", "Wiki Scanner")
-        other_ws, _ = self._provision("wiki-other", "wiki-scanner", "Other Workspace")
-        worker = create_hosted_async_engine(cfg.effective_worker_url())
-        api = create_hosted_async_engine(cfg.database_url)
-        self.addAsyncCleanup(worker.dispose)
-        self.addAsyncCleanup(api.dispose)
-        now = utc_now()
-        today = now.astimezone(bist.istanbul()).date()
-        original = today - timedelta(days=1)
-        universe = "XIST:XU100"
-        first, second = "XIST:WIKIONE", "XIST:WIKITWO"
-        roster = adapters.normalize_bist_index_roster(
-            universe, [{"symbol": first}], as_of_date=original, checked_at=now
-        )
-
-        def statement(symbol, revenue):
-            return adapters.normalize_bist_statements(
-                symbol,
-                financial_group="XI_29",
-                sector=None,
-                income_rows=[
-                    {"period": "2025Q3", "revenue": 100, "operating_profit": 10},
-                    {"period": "2026Q3", "revenue": revenue, "operating_profit": 20},
-                ],
-                checked_at=utc_now(),
-            )
-
-        ingestion = IngestionService()
-        async with worker.begin() as conn:
-            await ingestion.ingest_batch(conn, roster)
-            await ingestion.ingest_batch(conn, statement(first, 100))
-        service = WikiService(worker, app_db=api, workspace_id=ws, user_id=uid)
-        saved = await service.run_scan(save_as="Margin screen")
-        self.assertEqual(saved["coverage_summary"]["comparable"], 1)
-        self.assertEqual(saved["matches"][0]["canonical_key"], first)
-        self.assertEqual(float(saved["matches"][0]["change"]), 10)
-
-        async with worker.begin() as conn:
-            existing = await scans.resolve_active_members(conn, universe, today)
-            rebalance = adapters.normalize_bist_index_roster(
-                universe, [{"symbol": second}], as_of_date=today, existing_members=existing
-            )
-            await ingestion.ingest_batch(conn, rebalance)
-            self.assertEqual(await scans.resolve_active_members(conn, universe, original), existing)
-            self.assertEqual(
-                await scans.resolve_active_members(conn, universe, today), {second: today}
-            )
-            late = await ingestion.ingest_batch(conn, statement(first, 125))
-            await ingestion.ingest_batch(conn, statement(second, 200))
-        changes = await service.list_changes(scan_id=saved["scan_id"], limit=1)
-        self.assertEqual(changes["since_commit_seq"], saved["wiki_commit_seq"])
-        self.assertEqual({row["commit_seq"] for row in changes["observations"]}, {late.commit_seq})
-        self.assertGreater(len(changes["observations"]), 1)
-        self.assertFalse(changes["has_more"])
-        replay = await service.run_scan(scan_id=saved["scan_id"])
-        self.assertEqual(replay["matches"][0]["canonical_key"], second)
-        self.assertEqual(replay["scan_id"], saved["scan_id"])
-        self.assertNotEqual(replay["run_id"], saved["run_id"])
-
-        async with self._client_ctx(cfg) as client:
-            await self._dev_login(client, subject="wiki-scanner", display_name="Wiki Scanner")
-            path = f"/api/v1/workspaces/{ws}/wiki/scans"
-            listing = await client.get(path)
-            self.assertEqual(listing.status_code, 200, listing.text)
-            self.assertEqual([scan["id"] for scan in listing.json()["scans"]], [saved["scan_id"]])
-            suffix = f"/{saved['scan_id']}/runs/{saved['run_id']}"
-            run = await client.get(path + suffix)
-            self.assertEqual(run.status_code, 200, run.text)
-            self.assertEqual(run.json()["results"]["member_keys"], [first])
-            self.assertEqual(run.json()["wiki_commit_seq"], saved["wiki_commit_seq"])
-            other = await client.get(f"/api/v1/workspaces/{other_ws}/wiki/scans" + suffix)
-            self.assertEqual(other.status_code, 404)

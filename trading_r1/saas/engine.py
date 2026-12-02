@@ -28,7 +28,7 @@ from trading_r1.runtime.session import recorder
 from trading_r1.runtime.session.recorder import Recording
 from trading_r1.runtime.session.store import strip_system
 from trading_r1.saas.attachments import dehydrate_continuation_messages
-from trading_r1.saas.wiki.service import EnqueueBrief, EnqueueRefresh, WikiService
+from trading_r1.saas.wiki.service import WikiService
 from trading_r1.state import credentials
 from trading_r1.state import runtime_config as rc_mod
 from trading_r1.state.runtime_config import RuntimeConfig
@@ -381,18 +381,12 @@ class HostedResearchEngine:
         fetcher: Any | None = None,
         wiki_service_factory: Callable[[EngineRunRequest], WikiPort] | None = None,
         worker_db: AsyncEngine | None = None,
-        app_db: AsyncEngine | None = None,
-        enqueue_brief: EnqueueBrief | None = None,
-        enqueue_refresh: EnqueueRefresh | None = None,
     ) -> None:
         self._client = client
         self._search_engine = search_engine
         self._fetcher = fetcher
         self._wiki_service_factory = wiki_service_factory
         self._worker_db = worker_db
-        self._app_db = app_db
-        self._enqueue_brief = enqueue_brief
-        self._enqueue_refresh = enqueue_refresh
 
     def _wiki_scope(self, req: EngineRunRequest):
         if self._wiki_service_factory is not None:
@@ -401,12 +395,9 @@ class HostedResearchEngine:
             return wiki_scope(
                 WikiService(
                     self._worker_db,
-                    app_db=self._app_db,
                     workspace_id=req.workspace_id,
                     user_id=req.requested_by,
                     enable_istfin=req.enable_istfin,
-                    enqueue_brief=self._enqueue_brief,
-                    enqueue_refresh=self._enqueue_refresh,
                 )
             )
         return nullcontext()

@@ -272,11 +272,11 @@ Wiki news ingestion reads headlines and excerpts from the configured RSS feeds a
 | `env` | Paths, terminal profile (`TR1_PROFILE`), logging, and credential references |
 | `profiles` | Named analyst, `reader`, wiki, and OCR models (inline alternative to providers JSON) |
 | `runtime` | Generation, retries, compaction, fetching, local scheduler, and delivery limits |
-| `saas` | PostgreSQL, API/Firebase sign-in, tools, DBOS queues, wiki feeds/schedules, and token budgets |
+| `saas` | PostgreSQL, API/Firebase sign-in, tools, DBOS queues, and wiki feeds/schedules |
 
 Precedence is `built-in defaults < legacy JSON < YAML < .env < exported shell variables`; CLI `--profile`, `--host`, and `--port` override file settings. The terminal loads `.env` only with `--env-file`, while `saas` commands load `./.env` by default when `--env-file` is omitted. Move non-secret settings out of `.env` if you want YAML values to take effect.
 
-Use `${NAME}` for required env vars or `${NAME:-fallback}` for defaults; relative paths resolve against the YAML file directory. Invalid YAML, duplicate keys, and unknown fields fail fast without echoing secret values. For hosted runs, `saas.per_run_timeout_s` and `saas.per_run_tool_limit` override `runtime.limits`, and `saas.wiki_*_model_profile` fall back to `saas.wiki_model_profile`. Saved UI preferences, channels, and schedules stay in their existing stores. Restart processes after config changes.
+Use `${NAME}` for required env vars or `${NAME:-fallback}` for defaults; relative paths resolve against the YAML file directory. Invalid YAML, duplicate keys, and unknown fields fail fast without echoing secret values. For hosted runs, `saas.per_run_timeout_s` and `saas.per_run_tool_limit` override `runtime.limits`. Saved UI preferences, channels, and schedules stay in their existing stores. Restart processes after config changes.
 
 ### Environment and existing JSON files
 

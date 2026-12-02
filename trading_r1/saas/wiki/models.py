@@ -1,7 +1,7 @@
 # Copyright 2026 Tauric Research
 # SPDX-License-Identifier: Apache-2.0
 
-"""SQLAlchemy schema definitions for shared stock wiki facts and briefs."""
+"""SQLAlchemy schema definitions for shared stock wiki facts and cached datasets."""
 
 from __future__ import annotations
 
@@ -204,20 +204,6 @@ events = sa.Table(
 sa.Index("ix_wiki_events_commit_seq", events.c.commit_seq)
 sa.Index("ix_wiki_events_event_at", events.c.event_at)
 
-event_redirects = sa.Table(
-    "event_redirects",
-    wiki_metadata,
-    sa.Column("source_event_id", pg.UUID(as_uuid=True), primary_key=True),
-    sa.Column(
-        "target_event_id",
-        pg.UUID(as_uuid=True),
-        sa.ForeignKey("wiki.events.id", ondelete="CASCADE"),
-        nullable=False,
-    ),
-    sa.CheckConstraint("source_event_id <> target_event_id"),
-)
-sa.Index("ix_wiki_event_redirects_target", event_redirects.c.target_event_id)
-
 event_entities = sa.Table(
     "event_entities",
     wiki_metadata,
@@ -261,60 +247,18 @@ source_coverage = sa.Table(
     sa.CheckConstraint("status IN ('ok', 'partial', 'error')", name="ck_wiki_coverage_status"),
 )
 
-brief_sections = sa.Table(
-    "brief_sections",
+dataset_cache = sa.Table(
+    "dataset_cache",
     wiki_metadata,
-    sa.Column("id", pg.UUID(as_uuid=True), primary_key=True),
-    sa.Column("entity_id", sa.ForeignKey("wiki.entities.id", ondelete="CASCADE"), nullable=False),
-    sa.Column("section_key", sa.Text, nullable=False),
-    sa.Column("version", sa.Integer, nullable=False),
-    sa.Column("status", sa.Text, nullable=False),
-    sa.Column("body_markdown", sa.Text, nullable=False),
-    sa.Column("structured_data", pg.JSONB, nullable=False, server_default=sa.text("'{}'::jsonb")),
-    sa.Column("citations", pg.JSONB, nullable=False, server_default=sa.text("'[]'::jsonb")),
-    sa.Column("input_versions", pg.JSONB, nullable=False, server_default=sa.text("'{}'::jsonb")),
-    sa.Column("basis_hash", sa.Text, nullable=False),
-    sa.Column("model", sa.Text, nullable=False),
-    sa.Column("generated_at", sa.DateTime(timezone=True), nullable=False),
-    sa.Column("commit_seq", sa.ForeignKey("wiki.commits.commit_seq"), nullable=False),
-    sa.UniqueConstraint("entity_id", "section_key", "version"),
-    sa.CheckConstraint(
-        "section_key IN ('key_metrics', 'overview', 'latest_earnings', 'recent_developments',"
-        " 'risks_and_uncertainties')",
-        name="ck_wiki_brief_sections_key",
-    ),
-    sa.CheckConstraint(
-        "status IN ('current', 'superseded', 'failed')", name="ck_wiki_brief_sections_status"
-    ),
+    sa.Column("provider", sa.Text, primary_key=True),
+    sa.Column("dataset", sa.Text, primary_key=True),
+    sa.Column("canonical_key", sa.Text, primary_key=True),
+    sa.Column("params_hash", sa.Text, primary_key=True),
+    sa.Column("params", pg.JSONB, nullable=False, server_default=sa.text("'{}'::jsonb")),
+    sa.Column("payload", pg.JSONB, nullable=False),
+    sa.Column("content_sha256", sa.Text, nullable=False),
+    sa.Column("as_of", sa.Text),
+    sa.Column("fetched_at", sa.DateTime(timezone=True), nullable=False),
+    sa.Column("invalidated_at", sa.DateTime(timezone=True)),
 )
-
-brief_section_state = sa.Table(
-    "brief_section_state",
-    wiki_metadata,
-    sa.Column("entity_id", sa.ForeignKey("wiki.entities.id", ondelete="CASCADE"), primary_key=True),
-    sa.Column("section_key", sa.Text, primary_key=True),
-    sa.Column("current_section_id", sa.ForeignKey("wiki.brief_sections.id")),
-    sa.Column("pending_basis_hash", sa.Text),
-    sa.Column("pending_since", sa.DateTime(timezone=True)),
-    sa.Column("last_error", sa.Text),
-    sa.Column("last_error_code", sa.Text),
-    sa.Column("retry_at", sa.DateTime(timezone=True)),
-)
-
-brief_provider_cooldowns = sa.Table(
-    "brief_provider_cooldowns",
-    wiki_metadata,
-    sa.Column("profile", sa.Text, primary_key=True),
-    sa.Column("retry_at", sa.DateTime(timezone=True), nullable=False),
-)
-
-platform_llm_usage = sa.Table(
-    "platform_llm_usage",
-    wiki_metadata,
-    sa.Column("usage_date", sa.Date, primary_key=True),
-    sa.Column("budget_tokens", sa.BigInteger, nullable=False),
-    sa.Column("reserved_tokens", sa.BigInteger, nullable=False, server_default=sa.text("0")),
-    sa.Column("used_tokens", sa.BigInteger, nullable=False, server_default=sa.text("0")),
-    sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
-    sa.CheckConstraint("reserved_tokens >= 0", name="ck_wiki_platform_llm_reserved_nonneg"),
-)
+sa.Index("ix_wiki_dataset_cache_key", dataset_cache.c.canonical_key, dataset_cache.c.dataset)

@@ -675,8 +675,8 @@ class SaasEventsAndAuthTests(unittest.IsolatedAsyncioTestCase):
         profile = ModelProfile(name="fake", model="gpt-test", context_window=128_000)
         without_wiki = build_tool_registry(FetchCache(), profile, use_wiki=False)
         with_wiki = build_tool_registry(FetchCache(), profile, use_wiki=True)
-        self.assertIsNone(without_wiki.get("data.market.wiki_brief"))
-        self.assertIsNotNone(with_wiki.get("data.market.wiki_brief"))
+        self.assertIsNone(without_wiki.get("data.market.bist_dossier"))
+        self.assertIsNotNone(with_wiki.get("data.market.bist_dossier"))
 
         with self.assertRaises(AttachmentValidationError) as utf_err:
             validate_attachment(b"\xff\xfe", filename="bad.csv", content_type="text/csv")

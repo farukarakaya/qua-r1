@@ -128,20 +128,6 @@ def apply_role_grants(
                     f"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA wiki TO {worker}"
                 )
             )
-            conn.execute(
-                sa.text(
-                    "GRANT SELECT, INSERT, UPDATE, DELETE ON "
-                    "qua.wiki_saved_scans, qua.wiki_review_checkpoints, qua.wiki_workspace_notes "
-                    f"TO {api}"
-                )
-            )
-            conn.execute(sa.text(f"GRANT SELECT, INSERT ON qua.wiki_scan_runs TO {api}"))
-            conn.execute(
-                sa.text(
-                    "GRANT SELECT, INSERT, UPDATE ON qua.wiki_saved_scans, qua.wiki_scan_runs, "
-                    f"qua.wiki_review_checkpoints, qua.wiki_workspace_notes TO {worker}"
-                )
-            )
             conn.execute(sa.text(f"GRANT SELECT, INSERT, UPDATE ON qua.users TO {api}"))
             conn.execute(
                 sa.text(

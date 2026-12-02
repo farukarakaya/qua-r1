@@ -196,7 +196,9 @@ class Disclosure(ProviderRow):
 
 def _cite(item: Disclosure) -> None:
     item.url = f"https://www.kap.org.tr/tr/Bildirim/{item.id}"
-    item.symbols = [f"XIST:{symbol}" for symbol in item.symbols]
+    item.symbols = [
+        symbol if symbol.startswith("XIST:") else f"XIST:{symbol}" for symbol in item.symbols
+    ]
     item.citation = cite_source(item.url, item.title, item.title or item.url)
 
 
@@ -275,16 +277,37 @@ class DisclosureOutput(IstfinOutput):
     disclosure: DisclosureDetail
 
 
-async def _disclosure(req: DisclosureRequest) -> Result:
-    detail, _ = await _get(f"/v1/news/{req.disclosure_id}", TypeAdapter(DisclosureDetail))
-    if detail.id != req.disclosure_id:
+async def fetch_disclosure(disclosure_id: int) -> DisclosureDetail:
+    detail, _ = await _get(f"/v1/news/{disclosure_id}", TypeAdapter(DisclosureDetail))
+    if detail.id != disclosure_id:
         raise ToolError("IstFin returned a different disclosure ID.")
+    return detail
+
+
+async def _disclosure(req: DisclosureRequest) -> Result:
+    port = current_wiki_port()
+    if port is not None:
+        cached = await port.read_cached_fetch(
+            "data.market.istfin_disclosure", req.model_dump(mode="json")
+        )
+        if cached is not None:
+            output = DisclosureOutput.model_validate(cached)
+            _cite(output.disclosure)
+            return Result(
+                output,
+                Provenance(
+                    source=_KAP,
+                    subject=f"KAP {output.disclosure.id}",
+                    as_of=output.disclosure.published_at,
+                ),
+            )
+    detail = await fetch_disclosure(req.disclosure_id)
     _cite(detail)
     result = Result(
         DisclosureOutput(disclosure=detail),
         Provenance(source=_KAP, subject=f"KAP {detail.id}", as_of=detail.published_at),
     )
-    if port := current_wiki_port():
+    if port is not None:
         await port.record_tool_fetch(
             "data.market.istfin_disclosure",
             req.model_dump(mode="json"),
@@ -333,10 +356,21 @@ async def fetch_ratios(req: RatiosRequest) -> RatiosOutput:
 
 
 async def _ratios(req: RatiosRequest) -> Result:
+    port = current_wiki_port()
+    if port is not None:
+        cached = await port.read_cached_fetch(
+            "data.market.istfin_ratios", req.model_dump(mode="json")
+        )
+        if cached is not None:
+            output = RatiosOutput.model_validate(cached)
+            return Result(
+                output,
+                Provenance(source=_BIST, subject=output.symbol, as_of=output.rows[-1].day),
+            )
     output = await fetch_ratios(req)
     as_of = output.rows[-1].day
     result = Result(output, Provenance(source=_BIST, subject=output.symbol, as_of=as_of))
-    if port := current_wiki_port():
+    if port is not None:
         await port.record_tool_fetch(
             "data.market.istfin_ratios", req.model_dump(mode="json"), result.payload, as_of=as_of
         )

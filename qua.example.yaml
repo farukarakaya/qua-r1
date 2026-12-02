@@ -235,10 +235,7 @@ saas:
   - data.market.istfin_news
   - data.market.istfin_disclosure
   - data.market.istfin_ratios
-  - data.market.wiki_brief
-  - data.market.wiki_changes
-  - data.market.wiki_note
-  - data.market.wiki_scan
+  - data.market.bist_dossier
   - data.macro.turkey
   - compute.valuation.wacc
   - compute.valuation.dcf
@@ -308,9 +305,7 @@ saas:
   queue_concurrency: 8
   workspace_concurrency: 2
   wiki_refresh_queue: qua_wiki_refresh
-  wiki_briefs_queue: qua_wiki_briefs
   wiki_crawl_queue: qua_wiki_crawl
-  wiki_briefs_concurrency: 2
   wiki_refresh_concurrency: 4
   wiki_crawl_concurrency: 1
 
@@ -321,16 +316,11 @@ saas:
   wiki_news_feeds:
   - https://www.foreks.com/rss
   - https://www.foreks.com/sitemap-news.xml
-  wiki_news_tier2_enabled: true
   wiki_news_poll_cron: '*/15 * * * *'
   wiki_periodic_fetch_cron: 30 18 * * 1-5
 
-  # Wiki LLM profiles. null per-task profiles inherit wiki_model_profile.
-  # Clustering and briefs share the platform daily token budget.
+  # Wiki analyst model profile for shared ingestion and summaries.
   wiki_model_profile: gpt
-  wiki_cluster_model_profile: null
-  wiki_brief_model_profile: null
-  wiki_platform_daily_token_budget: 100000
 
   # Worker identity and cancellation polling.
   executor_id: qua-worker-1

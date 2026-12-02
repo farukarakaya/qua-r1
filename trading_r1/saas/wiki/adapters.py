@@ -63,7 +63,33 @@ _STATEMENT_LABELS = {
     "short_debt": ("kisa vadeli borclanmalar", "short term borrowings"),
     "current_long_debt": ("uzun vadeli borclanmalarin kisa vadeli kisimlari",),
     "long_debt": ("uzun vadeli borclanmalar", "long term borrowings"),
+    "operating_cash_flow": (
+        "isletme faaliyetlerinden kaynaklanan net nakit",
+        "isletme faaliyetlerinden nakit akislari",
+        "operating cash flow",
+    ),
+    "capex": (
+        "maddi duran varlik alimlari",
+        "maddi ve maddi olmayan duran varlik alimlari",
+        "capital expenditures",
+    ),
 }
+_CASH_FLOW_INPUTS = ("operating_cash_flow", "capex")
+_CASH_FLOW_METRICS = (*_CASH_FLOW_INPUTS, "free_cash_flow")
+_MATERIAL_ODA_TITLES = (
+    "Geleceğe Dönük Değerlendirmeler",
+    "İhale",
+    "Yeni İş İlişkisi",
+    "Pay Alım",
+    "Temettü",
+    "Kâr Payı",
+    "Birleşme",
+    "Devralma",
+    "Sermaye Artırımı",
+    "Kredi Derecelendirmesi",
+    "Yatırım",
+    "Sözleşme",
+)
 _PERIOD = re.compile(r"(\d{4})(?:Q([1-4]))?", re.I)
 _PRICE_URL = "https://tr.tradingview.com/symbols/BIST-{ticker}/"
 _STATEMENT_URL = (
@@ -157,6 +183,33 @@ def _source(
     )
 
 
+def is_material_kap_disclosure(item: Row) -> bool:
+    """Whether a KAP disclosure is likely to move a company's facts or thesis."""
+    disclosure_type = str(item.get("type") or item.get("disclosure_type") or "").upper()
+    if disclosure_type in ("FR", "CA"):
+        return True
+    if disclosure_type != "ODA":
+        return False
+    title = str(item.get("title") or "").casefold()
+    return any(marker.casefold() in title for marker in _MATERIAL_ODA_TITLES)
+
+
+def condense_disclosure_content(content_blocks: list[Row], limit: int = 2500) -> str:
+    """Flatten KAP content blocks into bounded text with labels kept as context."""
+    parts = []
+    for block in content_blocks:
+        if not isinstance(block, Mapping):
+            continue
+        text = " ".join(
+            str(block[key]).strip()
+            for key in ("label", "value")
+            if block.get(key) not in (None, "")
+        )
+        if text:
+            parts.append(text)
+    return "\n".join(parts)[:limit].strip()
+
+
 def normalize_istfin_disclosures(
     symbol: str | None,
     items: list[Row],
@@ -185,7 +238,8 @@ def normalize_istfin_disclosures(
             tags.add(subject)
         keys = tuple(sorted(tags))
         entities.update((key, bist_entity(key)) for key in keys if key not in entities)
-
+        has_content = "content" in item
+        body = condense_disclosure_content(item.get("content") or []) if has_content else ""
         raw = {
             "id": filing_id,
             "title": title,
@@ -193,10 +247,12 @@ def normalize_istfin_disclosures(
             "symbols": list(keys),
             "published_at": published.isoformat(),
             "updated_at": updated.isoformat() if updated else None,
-            "summary": item.get("summary") or "",
+            "summary": body or item.get("summary") or "",
             "is_update": bool(item.get("is_update", item.get("isUpdate", False))),
             "is_correction": bool(item.get("is_correction", item.get("isCorrection", False))),
         }
+        if has_content:
+            raw["body"] = body
         raw.update({key: item[key] for key in ("content", "attachments") if key in item})
         source = _source(
             "istfin",
@@ -487,18 +543,19 @@ def _statement_values(rows: Sequence[Row]) -> dict[date, dict[str, Decimal]]:
 
 def _derive_quarterly_flow(
     day: date,
-    income: dict[date, dict[str, Decimal]],
+    periods: dict[date, dict[str, Decimal]],
+    metrics: Sequence[str],
 ) -> tuple[dict[str, Decimal], dict[str, Row], date]:
-    values = income.get(day, {})
+    values = periods.get(day, {})
     if day.month != 12:
-        curated = {metric: values[metric] for metric in _FLOW_METRICS if metric in values}
+        curated = {metric: values[metric] for metric in metrics if metric in values}
         return curated, {}, date(day.year, 1, 1)
 
     # Is Yatirim December tables report full-year cumulative totals, not standalone Q4.
-    nine_month = income.get(date(day.year, 9, 30), {})
+    nine_month = periods.get(date(day.year, 9, 30), {})
     curated: dict[str, Decimal] = {}
     details: dict[str, Row] = {}
-    for metric in _FLOW_METRICS:
+    for metric in metrics:
         if metric in values and metric in nine_month:
             curated[metric] = values[metric] - nine_month[metric]
             details[metric] = {
@@ -516,6 +573,7 @@ def normalize_bist_statements(
     sector: str | None,
     income_rows: list[Row],
     balance_rows: Sequence[Row] = (),
+    cash_flow_rows: Sequence[Row] = (),
     cadence: str = "quarterly",
     actor_kind: str = "on_demand",
     checked_at: datetime | None = None,
@@ -526,17 +584,34 @@ def normalize_bist_statements(
     period_type = {"quarterly": "quarter", "annual": "annual"}[cadence]
     url = _STATEMENT_URL.format(ticker=key.removeprefix("XIST:"))
     income, balance = _statement_values(income_rows), _statement_values(balance_rows)
+    cash = _statement_values(cash_flow_rows)
     metrics = []
-    for day in sorted(income.keys() | balance.keys()):
+    for day in sorted(income.keys() | balance.keys() | cash.keys()):
         bal_values = balance.get(day, {})
         inc_values = income.get(day, {})
-        values = {**bal_values, **inc_values}
+        cash_values = cash.get(day, {})
+        values = {**bal_values, **inc_values, **cash_values}
         if cadence == "quarterly":
-            curated, details, flow_start = _derive_quarterly_flow(day, income)
+            curated, details, flow_start = _derive_quarterly_flow(day, income, _FLOW_METRICS)
+            cash_curated, cash_details, _ = _derive_quarterly_flow(day, cash, _CASH_FLOW_INPUTS)
+            curated.update(cash_curated)
+            details.update(cash_details)
         else:
             curated = {metric: values[metric] for metric in _FLOW_METRICS if metric in values}
+            curated.update(
+                (metric, cash_values[metric])
+                for metric in _CASH_FLOW_INPUTS
+                if metric in cash_values
+            )
             details = {}
             flow_start = date(day.year, 1, 1)
+
+        if "operating_cash_flow" in curated and "capex" in curated:
+            curated["free_cash_flow"] = curated["operating_cash_flow"] - abs(curated["capex"])
+            details["free_cash_flow"] = {
+                "operating_cash_flow": str(curated["operating_cash_flow"]),
+                "capex": str(curated["capex"]),
+            }
 
         if "net_debt" in values:
             curated["net_debt"] = values["net_debt"]
@@ -564,7 +639,7 @@ def normalize_bist_statements(
 
         for metric, value in curated.items():
             margin = metric == "operating_margin"
-            is_flow = metric in _FLOW_METRICS or margin
+            is_flow = metric in _FLOW_METRICS or margin or metric in _CASH_FLOW_METRICS
             metrics.append(
                 _metric(
                     key=key,

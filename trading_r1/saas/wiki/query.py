@@ -5,22 +5,32 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection
-from datetime import UTC, date, datetime
+import hashlib
+import json
+from collections.abc import Collection, Mapping
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
 import sqlalchemy as sa
+from sqlalchemy.dialects import postgresql as pg
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from trading_r1.saas.models import wiki_saved_scans, wiki_scan_runs, wiki_workspace_notes
 from trading_r1.saas.wiki import models as db
-from trading_r1.saas.wiki.adapters import bist_key
+from trading_r1.saas.wiki.adapters import bist_key, resolve_bist_reporting_group
+from trading_r1.tools.data.market.bist_data import BistDataRequest
 
 type Row = dict[str, Any]
 
-BRIEF_SECTIONS = ("overview", "latest_earnings", "recent_developments", "risks_and_uncertainties")
+_DOSSIER_DATASETS = (
+    "profile",
+    "income_statement",
+    "balance_sheet",
+    "cash_flow",
+    "corporate_actions",
+    "holders",
+)
 
 
 def json_row(row: sa.RowMapping) -> Row:
@@ -41,7 +51,25 @@ async def resolve_entity_key(conn: AsyncConnection, symbol_or_key: str) -> tuple
         .mappings()
         .one_or_none()
     )
-    return key, dict(row) if row is not None else None
+    if row is None:
+        alias = db.entity_aliases
+        row = (
+            (
+                await conn.execute(
+                    sa.select(db.entities)
+                    .select_from(alias.join(db.entities, alias.c.entity_id == db.entities.c.id))
+                    .where(
+                        alias.c.alias_kind == "ticker",
+                        alias.c.alias_value == key.removeprefix("XIST:"),
+                    )
+                )
+            )
+            .mappings()
+            .one_or_none()
+        )
+    if row is None:
+        return key, None
+    return row["canonical_key"], dict(row)
 
 
 def entity_events(entity_id: UUID) -> sa.Select:
@@ -70,54 +98,242 @@ async def fetch_coverage(conn: AsyncConnection, canonical_key: str) -> list[Row]
     ]
 
 
-async def fetch_company_brief_view(conn: AsyncConnection, canonical_key: str) -> Row | None:
+async def resolve_active_members(
+    conn: AsyncConnection, universe_key: str, as_of: date
+) -> dict[str, date]:
+    membership = db.universe_memberships
+    universe, member = db.entities.alias("universe"), db.entities.alias("member")
+    rows = await conn.execute(
+        sa.select(member.c.canonical_key, sa.func.max(membership.c.effective_from))
+        .select_from(
+            membership.join(universe, universe.c.id == membership.c.universe_entity_id).join(
+                member, member.c.id == membership.c.member_entity_id
+            )
+        )
+        .where(
+            universe.c.canonical_key == universe_key,
+            membership.c.effective_from <= as_of,
+            sa.or_(membership.c.effective_to.is_(None), membership.c.effective_to > as_of),
+        )
+        .group_by(member.c.canonical_key)
+        .order_by(member.c.canonical_key)
+    )
+    return {key: start for key, start in rows}
+
+
+def _payload_hash(value: Any) -> str:
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":"), default=str).encode()
+    ).hexdigest()
+
+
+_CACHE_KEY_FIELDS = frozenset({"symbol", "dataset", "disclosure_id"})
+
+
+def params_hash(params: Row) -> str:
+    # The cache row's primary key already identifies these fields. Drop them, plus omitted
+    # (None) options, so equivalent request spellings hit the same row.
+    normalized = {
+        key: value
+        for key, value in params.items()
+        if key not in _CACHE_KEY_FIELDS and value is not None
+    }
+    return _payload_hash(normalized)
+
+
+def dossier_dataset_request(
+    canonical_key: str, dataset: str, entity: Row
+) -> BistDataRequest | None:
+    financial_group = None
+    if dataset in ("income_statement", "balance_sheet", "cash_flow"):
+        financial_group, _ = resolve_bist_reporting_group(
+            canonical_key,
+            financial_group=entity.get("financial_group"),
+            sector=entity.get("sector"),
+        )
+    if dataset == "cash_flow" and financial_group == "UFRS":
+        return None
+    return BistDataRequest(symbol=canonical_key, dataset=dataset, financial_group=financial_group)
+
+
+def dossier_params_hashes(canonical_key: str, entity: Row) -> dict[str, str]:
+    return {
+        dataset: params_hash(request.model_dump(mode="json"))
+        for dataset in _DOSSIER_DATASETS
+        if (request := dossier_dataset_request(canonical_key, dataset, entity)) is not None
+    }
+
+
+async def read_dataset_cache(
+    conn: AsyncConnection,
+    *,
+    provider: str,
+    dataset: str,
+    canonical_key: str,
+    params_hash: str,
+) -> Row | None:
+    table = db.dataset_cache
+    row = (
+        (
+            await conn.execute(
+                sa.select(table).where(
+                    table.c.provider == provider,
+                    table.c.dataset == dataset,
+                    table.c.canonical_key == canonical_key,
+                    table.c.params_hash == params_hash,
+                )
+            )
+        )
+        .mappings()
+        .one_or_none()
+    )
+    return dict(row) if row is not None else None
+
+
+async def upsert_dataset_cache(
+    conn: AsyncConnection,
+    *,
+    provider: str,
+    dataset: str,
+    canonical_key: str,
+    params: Row,
+    payload: Row,
+    as_of: str | None,
+    fetched_at: datetime,
+) -> None:
+    table = db.dataset_cache
+    digest = params_hash(params)
+    insert = pg.insert(table).values(
+        provider=provider,
+        dataset=dataset,
+        canonical_key=canonical_key,
+        params_hash=digest,
+        params=params,
+        payload=payload,
+        content_sha256=_payload_hash(payload),
+        as_of=as_of,
+        fetched_at=fetched_at,
+        invalidated_at=None,
+    )
+    await conn.execute(
+        insert.on_conflict_do_update(
+            index_elements=list(table.primary_key.columns),
+            set_={
+                "params": insert.excluded.params,
+                "payload": insert.excluded.payload,
+                "content_sha256": insert.excluded.content_sha256,
+                "as_of": insert.excluded.as_of,
+                "fetched_at": insert.excluded.fetched_at,
+                "invalidated_at": sa.case(
+                    (table.c.invalidated_at <= insert.excluded.fetched_at, sa.null()),
+                    else_=table.c.invalidated_at,
+                ),
+            },
+        )
+    )
+
+
+async def invalidate_dataset_cache(
+    conn: AsyncConnection,
+    targets: Collection[tuple[str, str] | tuple[str, str, str]],
+    at: datetime,
+) -> None:
+    table = db.dataset_cache
+    for target in sorted(targets):
+        if len(target) == 3:
+            provider, dataset, canonical_key = target
+            where = (
+                table.c.provider == provider,
+                table.c.dataset == dataset,
+                table.c.canonical_key == canonical_key,
+            )
+        else:
+            canonical_key, dataset = target
+            where = (table.c.canonical_key == canonical_key, table.c.dataset == dataset)
+        await conn.execute(
+            sa.update(table)
+            .where(*where)
+            .values(
+                invalidated_at=sa.func.coalesce(sa.func.greatest(table.c.invalidated_at, at), at)
+            )
+        )
+
+
+async def read_entity_cache_bundle(
+    conn: AsyncConnection,
+    canonical_key: str,
+    *,
+    expected_hashes: Mapping[str, str] | None = None,
+) -> dict[str, Row]:
+    table = db.dataset_cache
+    statement = sa.select(table).where(table.c.canonical_key == canonical_key)
+    if expected_hashes is not None:
+        statement = statement.where(
+            sa.tuple_(table.c.dataset, table.c.params_hash).in_(list(expected_hashes.items()))
+        )
+    rows = (
+        await conn.execute(statement.order_by(table.c.fetched_at.desc(), table.c.dataset))
+    ).mappings()
+    bundle: dict[str, Row] = {}
+    for row in rows:
+        bundle.setdefault(row["dataset"], dict(row))
+    return bundle
+
+
+def _cached_rows(bundle: dict[str, Row], dataset: str) -> list[Row]:
+    payload = bundle.get(dataset, {}).get("payload") or {}
+    rows = payload.get("rows")
+    return rows if isinstance(rows, list) else []
+
+
+async def fetch_dossier_view(
+    conn: AsyncConnection,
+    canonical_key: str,
+    *,
+    expected_hashes: Mapping[str, str] | None = None,
+) -> Row | None:
     key, entity = await resolve_entity_key(conn, canonical_key)
     if entity is None:
         return None
 
-    sections, state = db.brief_sections, db.brief_section_state
-    rows = (
-        await conn.execute(
-            sa.select(
-                sections,
-                state.c.section_key.label("state_key"),
-                state.c.pending_basis_hash,
-                state.c.pending_since,
-                state.c.last_error,
+    if expected_hashes is None:
+        expected_hashes = dossier_params_hashes(key, entity)
+    bundle = await read_entity_cache_bundle(conn, key, expected_hashes=expected_hashes)
+    profile = _cached_rows(bundle, "profile")
+    observations = db.observations
+    key_metrics = [
+        json_row(row)
+        for row in (
+            await conn.execute(
+                sa.select(observations)
+                .where(
+                    observations.c.entity_id == entity["id"],
+                    observations.c.superseded_by.is_(None),
+                )
+                .order_by(
+                    observations.c.metric_key,
+                    observations.c.period_end.desc(),
+                    observations.c.commit_seq.desc(),
+                )
+                .distinct(observations.c.metric_key)
             )
-            .select_from(state.outerjoin(sections, sections.c.id == state.c.current_section_id))
-            .where(state.c.entity_id == entity["id"])
-            .order_by(state.c.section_key)
-        )
-    ).mappings()
-    pending = dict.fromkeys(BRIEF_SECTIONS, False)
-    current: dict[str, Row] = {}
-    key_metrics, revision_ids = [], set()
-    for row in rows:
-        section_key = row["state_key"]
-        if section_key in pending:
-            pending[section_key] = row["pending_basis_hash"] is not None
-        if row["id"] is None:
-            continue
-        if section_key == "key_metrics":
-            key_metrics = row["structured_data"]["metrics"]
-        else:
-            current[section_key] = json_row(row)
-            current[section_key].pop("state_key")
-        revision_ids.update(UUID(ref["source_revision_id"]) for ref in row["citations"])
-
+        ).mappings()
+    ]
     event_rows = [
         json_row(row)
         for row in (
             await conn.execute(
                 entity_events(entity["id"])
                 .order_by(
-                    db.events.c.event_at.desc(), db.events.c.commit_seq.desc(), db.events.c.id
+                    db.events.c.event_at.desc(),
+                    db.events.c.commit_seq.desc(),
+                    db.events.c.id,
                 )
                 .limit(20)
             )
         ).mappings()
     ]
+    revision_ids = {UUID(row["source_revision_id"]) for row in key_metrics}
     event_links = db.event_sources
     event_ids = [UUID(row["id"]) for row in event_rows]
     if event_ids:
@@ -131,10 +347,8 @@ async def fetch_company_brief_view(conn: AsyncConnection, canonical_key: str) ->
         for event_id, revision_id in links:
             revision_ids.add(revision_id)
             by_event[str(event_id)].setdefault("source_revision_ids", []).append(str(revision_id))
-
-    citations = []
-    if revision_ids:
-        citations = [
+    revisions = (
+        [
             json_row(row)
             for row in (
                 await conn.execute(
@@ -144,216 +358,20 @@ async def fetch_company_brief_view(conn: AsyncConnection, canonical_key: str) ->
                 )
             ).mappings()
         ]
+        if revision_ids
+        else []
+    )
     return {
         "entity": json_row(entity),
+        "profile": profile[0] if profile else None,
         "key_metrics": key_metrics,
-        "sections": current,
-        "pending_refresh": pending,
-        "coverage": [json_row(row) for row in await fetch_coverage(conn, key)],
+        "income_statement": _cached_rows(bundle, "income_statement"),
+        "balance_sheet": _cached_rows(bundle, "balance_sheet"),
+        "cash_flow": _cached_rows(bundle, "cash_flow"),
+        "corporate_actions": _cached_rows(bundle, "corporate_actions"),
+        "holders": _cached_rows(bundle, "holders"),
         "events": event_rows,
-        "source_revisions": citations,
-    }
-
-
-async def query_changes(
-    conn: AsyncConnection,
-    *,
-    canonical_key: str | None = None,
-    canonical_keys: Collection[str] | None = None,
-    since_commit_seq: int = 0,
-    limit: int = 50,
-) -> Row:
-    """Read a single snapshot and preserve commit boundaries across pages."""
-    if since_commit_seq < 0 or not 1 <= limit <= 250:
-        raise ValueError("Invalid wiki change cursor or limit")
-    events, obs = db.events, db.observations
-    event_rows = sa.select(
-        events.c.commit_seq,
-        events.c.id,
-        sa.literal("event").label("kind"),
-    ).where(events.c.commit_seq > since_commit_seq)
-    obs_rows = sa.select(
-        obs.c.commit_seq,
-        obs.c.id,
-        sa.literal("observation").label("kind"),
-    ).where(obs.c.commit_seq > since_commit_seq)
-    if canonical_key is not None or canonical_keys is not None:
-        entity_id = sa.select(db.entities.c.id)
-        if canonical_key is not None:
-            entity_id = entity_id.where(db.entities.c.canonical_key == canonical_key)
-        if canonical_keys is not None:
-            entity_id = entity_id.where(db.entities.c.canonical_key.in_(canonical_keys))
-        link = db.event_entities
-        event_rows = event_rows.where(
-            sa.exists().where(link.c.event_id == events.c.id, link.c.entity_id.in_(entity_id))
-        )
-        obs_rows = obs_rows.where(obs.c.entity_id.in_(entity_id))
-
-    changes = event_rows.union_all(obs_rows).cte("changes")
-    page = (
-        sa.select(changes).order_by(changes.c.commit_seq).fetch(limit, with_ties=True).cte("page")
-    )
-    watermark = sa.select(
-        sa.select(sa.func.coalesce(sa.func.max(db.commits.c.commit_seq), 0))
-        .scalar_subquery()
-        .label("latest"),
-        sa.select(sa.func.coalesce(sa.func.max(changes.c.commit_seq), 0))
-        .scalar_subquery()
-        .label("latest_matching"),
-    ).subquery()
-    obs_payload = sa.func.to_jsonb(obs.table_valued()).op("||")(
-        sa.func.jsonb_build_object(
-            sa.literal_column("'value_numeric'"), sa.cast(obs.c.value_numeric, sa.Text)
-        )
-    )
-    payload = sa.case(
-        (page.c.kind == "event", sa.func.to_jsonb(events.table_valued())), else_=obs_payload
-    )
-    rows = (
-        await conn.execute(
-            sa.select(watermark, page, payload.label("payload"))
-            .select_from(
-                watermark.outerjoin(page, sa.true())
-                .outerjoin(events, (page.c.kind == "event") & (events.c.id == page.c.id))
-                .outerjoin(obs, (page.c.kind == "observation") & (obs.c.id == page.c.id))
-            )
-            .order_by(page.c.commit_seq, page.c.kind, page.c.id)
-        )
-    ).all()
-    latest = rows[0].latest
-    last_returned = rows[-1].commit_seq or since_commit_seq
-    has_more = rows[0].latest_matching > last_returned
-    return {
-        "canonical_key": canonical_key,
-        "since_commit_seq": since_commit_seq,
-        "latest_commit_seq": latest,
-        "next_since_commit_seq": last_returned if has_more else max(latest, since_commit_seq),
-        "has_more": has_more,
-        "events": [row.payload for row in rows if row.kind == "event"],
-        "observations": [row.payload for row in rows if row.kind == "observation"],
-    }
-
-
-async def list_saved_scans(conn: AsyncConnection, workspace_id: UUID) -> list[Row]:
-    table = wiki_saved_scans
-    return [
-        json_row(row)
-        for row in (
-            await conn.execute(
-                sa.select(table)
-                .where(table.c.workspace_id == workspace_id)
-                .order_by(table.c.updated_at.desc(), table.c.id)
-            )
-        ).mappings()
-    ]
-
-
-def _scan_runs(workspace_id: UUID, scan_id: UUID) -> sa.Select:
-    table = wiki_scan_runs
-    return sa.select(table).where(table.c.workspace_id == workspace_id, table.c.scan_id == scan_id)
-
-
-async def fetch_scan_run(
-    conn: AsyncConnection, workspace_id: UUID, scan_id: UUID, run_id: UUID
-) -> Row | None:
-    row = (
-        (await conn.execute(_scan_runs(workspace_id, scan_id).where(wiki_scan_runs.c.id == run_id)))
-        .mappings()
-        .one_or_none()
-    )
-    return json_row(row) if row is not None else None
-
-
-async def fetch_latest_scan_run(
-    conn: AsyncConnection, workspace_id: UUID, scan_id: UUID
-) -> Row | None:
-    table = wiki_scan_runs
-    row = (
-        (
-            await conn.execute(
-                _scan_runs(workspace_id, scan_id)
-                .order_by(table.c.created_at.desc(), table.c.id.desc())
-                .limit(1)
-            )
-        )
-        .mappings()
-        .one_or_none()
-    )
-    return json_row(row) if row is not None else None
-
-
-async def fetch_notes(conn: AsyncConnection, workspace_id: UUID, entity_id: UUID) -> list[Row]:
-    table = wiki_workspace_notes
-    return [
-        json_row(row)
-        for row in (
-            await conn.execute(
-                sa.select(table)
-                .where(table.c.workspace_id == workspace_id, table.c.entity_id == entity_id)
-                .order_by(table.c.created_at, table.c.id)
-            )
-        ).mappings()
-    ]
-
-
-async def fetch_feed_status(conn: AsyncConnection, *, now: datetime | None = None) -> Row:
-    """Return per-feed source lag, errors, pending brief counts, and daily platform budget."""
-    current = (now or datetime.now(UTC)).astimezone(UTC)
-    cov = db.source_coverage
-    feeds = []
-    for row in (
-        await conn.execute(
-            sa.select(cov).order_by(cov.c.provider, cov.c.data_family, cov.c.subject_key)
-        )
-    ).mappings():
-        item = json_row(row)
-        item.pop("cursor_state", None)
-        covered_through = row["covered_through"]
-        item["lag_seconds"] = (
-            max(0, int((current - covered_through.astimezone(UTC)).total_seconds()))
-            if covered_through is not None
-            else None
-        )
-        feeds.append(item)
-
-    state = db.brief_section_state
-    brief_row = (
-        await conn.execute(
-            sa.select(
-                sa.func.count().filter(state.c.pending_basis_hash.is_not(None)).label("pending"),
-                sa.func.min(state.c.pending_since)
-                .filter(state.c.pending_basis_hash.is_not(None))
-                .label("oldest_pending_since"),
-                sa.func.count()
-                .filter(state.c.last_error.is_not(None), state.c.retry_at.is_(None))
-                .label("failed"),
-                sa.func.count().filter(state.c.retry_at.is_not(None)).label("deferred"),
-            )
-        )
-    ).one()
-
-    usage_table = db.platform_llm_usage
-    usage_row = (
-        (
-            await conn.execute(
-                sa.select(usage_table).where(usage_table.c.usage_date == current.date())
-            )
-        )
-        .mappings()
-        .one_or_none()
-    )
-    return {
-        "as_of": current.isoformat(),
-        "feeds": feeds,
-        "pending_briefs": {
-            "count": int(brief_row.pending or 0),
-            "oldest_pending_since": (
-                brief_row.oldest_pending_since.isoformat()
-                if brief_row.oldest_pending_since is not None
-                else None
-            ),
-            "failed_count": int(brief_row.failed or 0),
-            "deferred_count": int(brief_row.deferred or 0),
-        },
-        "platform_llm_usage": json_row(usage_row) if usage_row is not None else None,
+        "source_revisions": revisions,
+        "freshness": {},
+        "refresh_errors": {},
     }

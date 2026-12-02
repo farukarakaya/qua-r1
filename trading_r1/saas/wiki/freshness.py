@@ -84,6 +84,23 @@ def is_coverage_fresh(
                 fresh = True
         case "financial_statements":
             fresh = age_s < 7 * 86_400
+        case "istfin_ratios":
+            fresh = age_s < 86_400
+        case (
+            "profile"
+            | "isin"
+            | "holders"
+            | "analyst_targets"
+            | "dividends"
+            | "capital_changes"
+            | "corporate_actions"
+            | "income_statement"
+            | "balance_sheet"
+            | "cash_flow"
+        ):
+            fresh = age_s < 7 * 86_400
+        case "istfin_disclosure":
+            fresh = True
         case "index_roster":
             fresh = age_s < 86_400
         case "news_feed":
@@ -168,9 +185,3 @@ def is_refresh_due(
         return RefreshDecision(False, "partial_backoff", age_s)
     usable = is_coverage_usable(data_family, row, now=now, intraday=intraday)
     return RefreshDecision(not usable.fresh, usable.reason, usable.stale_age_s)
-
-
-def scan_coverage_freshness(data_family: str, row: dict, now: datetime) -> FreshnessDecision:
-    """Compatibility helper mapping refresh scheduling into FreshnessDecision."""
-    decision = is_refresh_due(data_family, row, now=now)
-    return FreshnessDecision(not decision.due, decision.reason, decision.age_s)

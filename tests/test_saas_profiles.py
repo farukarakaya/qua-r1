@@ -7,7 +7,6 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
-from uuid import uuid4
 
 import httpx
 from google.genai import types
@@ -16,9 +15,6 @@ from openai import AsyncOpenAI
 from trading_r1.providers import get_profile, provider_for
 from trading_r1.providers.profiles import ProfileSelectionError
 from trading_r1.saas.config import HostedConfig
-from trading_r1.saas.wiki import jobs
-from trading_r1.saas.wiki.briefs import BriefResult
-from trading_r1.saas.wiki.crawler import NewsCrawlSummary
 from trading_r1.state import credentials
 
 
@@ -176,31 +172,3 @@ class HostedProfilesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(create.call_args.kwargs["api_key"], "summary-fixture-key")
         self.assertEqual(generate.await_args.kwargs["model"], "gemini-fixture")
         self.assertEqual(turn.content, "Gemini summary.")
-
-    async def test_wiki_jobs_use_individual_profiles_or_the_existing_wiki_default(self):
-        for overrides in ({}, self.env):
-            with self.subTest(overrides=bool(overrides)):
-                cfg = HostedConfig.from_env(
-                    {"QUA_SAAS_WIKI_MODEL_PROFILE": "shared-wiki", **overrides}
-                )
-                database = Mock(dispose=AsyncMock())
-                cluster = Mock(cluster_recent=AsyncMock(return_value=Mock(affected_entities=())))
-                writer = Mock(write_section=AsyncMock(return_value=BriefResult(status="noop")))
-                with (
-                    patch.object(jobs, "create_hosted_async_engine", return_value=database),
-                    patch.object(jobs, "EventClusterer", return_value=cluster) as cluster_type,
-                    patch.object(jobs, "BriefWriter", return_value=writer) as writer_type,
-                    patch.object(
-                        jobs,
-                        "crawl_news_feeds",
-                        return_value=NewsCrawlSummary(
-                            feeds_checked=0, feeds_failed=0, articles_seen=0
-                        ),
-                    ) as crawl,
-                ):
-                    await jobs._run_news_crawl(cfg, None)
-                    await jobs._write_section(cfg, str(uuid4()), "overview", "basis")
-                expected = ("analyst", "brief") if overrides else ("shared-wiki", "shared-wiki")
-                self.assertEqual(cluster_type.call_args.kwargs["wiki_model_profile"], expected[0])
-                self.assertEqual(writer_type.call_args.kwargs["wiki_model_profile"], expected[1])
-                crawl.assert_awaited_once_with(database, cfg.wiki_news_feeds, enqueue_brief=None)
