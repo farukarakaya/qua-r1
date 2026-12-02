@@ -59,9 +59,9 @@ _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _KAP_URL_RE = re.compile(r"kap\.org\.tr/(?:tr|en)/Bildirim/(\d+)", re.IGNORECASE)
 _KAP_REF_RE = re.compile(r"\bKAP(?:\s+Bildirim(?:i)?|\s+ID)?\s*[:#]?\s*(\d{5,})\b", re.IGNORECASE)
 _TICKER_RE = re.compile(r"(?<![A-Z0-9])([A-Z]{4,5})(?![A-Z0-9])")
-_EXCERPT_LIMIT = 500
+_EXCERPT_LIMIT = 800
 _MAX_FEED_BYTES = 5 * 1024 * 1024
-_DIGEST_VERSION = 2
+_DIGEST_VERSION = 3
 _FOREKS_ARTICLE_PATH = "/haber/detay/"
 _BODY_CONCURRENCY = 4
 _BODY_ATTEMPTS = 3
@@ -69,10 +69,6 @@ _PENDING_BODIES_LIMIT = 50
 _LOG = logging.getLogger(__name__)
 # The provider key for RSS news feeds. It predates other feeds and stays for coverage rows.
 _RSS_PROVIDER = "investing_rss"
-
-
-def _fold_tr(text: str) -> str:
-    return " ".join(text.replace("İ", "i").replace("I", "ı").lower().split())
 
 
 _USER_AGENT = "QuaResearchWiki/1.0"
@@ -367,7 +363,7 @@ async def _read_foreks_bodies(
     pending: Mapping[str, int],
     fetch: BodyFetcher,
 ) -> tuple[FeedFetchResult, int, dict[str, int]]:
-    """Fetch bodies for new Foreks links, then keep only the first 500 characters as the excerpt."""
+    """Fetch bodies for new Foreks links, then keep only the first 800 characters as the excerpt."""
     if result.not_modified:
         return result, 0, dict(pending)
     replacements: dict[str, NewsArticle] = {}
@@ -455,7 +451,7 @@ def _build_entity_matcher(
     seen_names: set[tuple[str, str]] = set()
 
     def add_name(raw_name: str | None, canonical_key: str) -> None:
-        norm = _fold_tr(raw_name or "")
+        norm = query.fold_tr(raw_name or "")
         if len(norm) < 5 or (norm, canonical_key) in seen_names:
             return
         seen_names.add((norm, canonical_key))
@@ -488,7 +484,7 @@ def _match_entities(
     for token in _TICKER_RE.findall(text):
         if key := ticker_map.get(token):
             matched.add(key)
-    folded = _fold_tr(text)
+    folded = query.fold_tr(text)
     for pattern, key in name_patterns:
         if pattern.search(folded):
             matched.add(key)

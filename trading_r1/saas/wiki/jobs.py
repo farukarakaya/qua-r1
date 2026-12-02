@@ -30,6 +30,7 @@ from trading_r1.saas.wiki.crawler import (
     run_periodic_bist_fetch,
 )
 from trading_r1.saas.wiki.ingestion import IngestionService
+from trading_r1.saas.wiki.radar import CatalystRadarCurator, RadarResult
 from trading_r1.saas.wiki.service import (
     BACKGROUND_REFRESH_TIMEOUT_S,
     SOURCE_PROVIDERS,
@@ -41,6 +42,7 @@ from trading_r1.tools.data.market import istfin
 REFRESH_WORKFLOW_NAME = "qua_wiki_refresh_batch"
 NEWS_CRAWL_WORKFLOW_NAME = "qua_wiki_news_crawl"
 PERIODIC_FETCH_WORKFLOW_NAME = "qua_wiki_periodic_fetch"
+RADAR_WORKFLOW_NAME = "qua_wiki_catalyst_radar"
 
 
 async def enqueue_refresh_batch(
@@ -223,9 +225,22 @@ async def _run_periodic_fetch(
         await db.dispose()
 
 
+async def _run_catalyst_radar(config: HostedConfig) -> RadarResult:
+    db = create_hosted_async_engine(config.effective_worker_url(), poolclass=NullPool)
+    try:
+        with credentials.scoped(config.provider_credentials):
+            return await CatalystRadarCurator(
+                db,
+                model_profile=config.wiki_radar_model_profile or config.wiki_model_profile,
+                provider_credentials=config.provider_credentials,
+            ).curate()
+    finally:
+        await db.dispose()
+
+
 def register_crawl_workflows(
     config: HostedConfig, client: DBOSClient | None = None
-) -> tuple[Any, Any]:
+) -> tuple[Any, Any, Any]:
     @DBOS.step(name="qua_wiki_run_news_crawl", retries_allowed=True)
     def run_news_crawl_step() -> int:
         return len(asyncio.run(_run_news_crawl(config)).changed_commits)
@@ -248,4 +263,16 @@ def register_crawl_workflows(
         del context
         return run_periodic_fetch_step(scheduled_time)
 
-    return news_crawl_workflow, periodic_fetch_workflow
+    @DBOS.step(name="qua_wiki_run_catalyst_radar", retries_allowed=True)
+    def run_catalyst_radar_step() -> int:
+        result = asyncio.run(_run_catalyst_radar(config))
+        if result.error:
+            raise RuntimeError(result.error)
+        return result.active_themes + result.fresh_catalysts
+
+    @DBOS.workflow(name=RADAR_WORKFLOW_NAME)
+    def catalyst_radar_workflow(scheduled_time: datetime | None = None, context: Any = None) -> int:
+        del scheduled_time, context
+        return run_catalyst_radar_step()
+
+    return news_crawl_workflow, periodic_fetch_workflow, catalyst_radar_workflow

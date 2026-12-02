@@ -37,6 +37,7 @@ DEFAULT_PILOT_TOOLS: tuple[str, ...] = (
     "data.market.istfin_disclosure",
     "data.market.istfin_ratios",
     "data.market.bist_dossier",
+    "data.market.news_radar",
     "data.macro.turkey",
     "compute.valuation.wacc",
     "compute.valuation.dcf",
@@ -94,11 +95,12 @@ DEFAULT_PILOT_TOOLS: tuple[str, ...] = (
 )
 
 DEFAULT_WIKI_NEWS_FEEDS: tuple[str, ...] = (
-    "https://tr.investing.com/rss/news_1067.rss",
-    "https://tr.investing.com/rss/news_14.rss",
-    "https://tr.investing.com/rss/news_289.rss",
-    "https://tr.investing.com/rss/news_12.rss",
-    "https://tr.investing.com/rss/news_11.rss",
+    "https://www.foreks.com/rss",
+    "https://www.foreks.com/sitemap-news.xml",
+    "https://www.bloomberght.com/rss",
+    "https://www.aa.com.tr/tr/rss/default?cat=ekonomi",
+    "https://oilprice.com/rss/main",
+    "https://www.cnbce.com/rss",
 )
 
 _CREDENTIAL_KEYS = (
@@ -191,7 +193,9 @@ class HostedConfig(BaseModel):
     wiki_news_feeds: tuple[str, ...] = DEFAULT_WIKI_NEWS_FEEDS
     wiki_news_poll_cron: str = "*/15 * * * *"
     wiki_periodic_fetch_cron: str = "30 18 * * 1-5"
+    wiki_radar_cron: str = "30 9,18 * * 1-5"
     wiki_model_profile: str = "gpt"
+    wiki_radar_model_profile: str | None = None
     executor_id: str = "qua-worker-1"
     cancel_poll_s: float = Field(0.5, gt=0.05)
 

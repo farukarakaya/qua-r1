@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import unittest
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import UUID
@@ -14,9 +15,10 @@ import sqlalchemy as sa
 
 from tests.saas_pg_helpers import provision_test_workspace, setup_test_postgres
 from trading_r1.contract.spec import ToolError
+from trading_r1.runtime.sources import source_scope
 from trading_r1.saas.config import DEFAULT_WIKI_NEWS_FEEDS, HostedConfig
 from trading_r1.saas.db import create_hosted_async_engine, utc_now
-from trading_r1.saas.wiki import adapters, jobs, models
+from trading_r1.saas.wiki import adapters, crawler, jobs, models, query, radar
 from trading_r1.saas.wiki.crawler import (
     FeedFetchResult,
     NewsCrawlSummary,
@@ -26,7 +28,19 @@ from trading_r1.saas.wiki.crawler import (
     parse_rss_feed,
 )
 from trading_r1.saas.wiki.freshness import is_coverage_fresh
-from trading_r1.saas.wiki.ingestion import EntityInput, IngestBatch, IngestionService
+from trading_r1.saas.wiki.ingestion import (
+    EntityInput,
+    EventEntityInput,
+    EventInput,
+    EventSourceInput,
+    IngestBatch,
+    IngestionService,
+    SourceRevisionInput,
+)
+from trading_r1.saas.wiki.service import WikiService
+from trading_r1.tools.data.market.wiki import WIKI_SPECS, NewsRadarRequest
+from trading_r1.tools.data.wiki_port import wiki_scope
+from trading_r1.tools.web.cache import FetchCache
 from trading_r1.tools.web.visit_fetch import FetchedPage
 
 RSS_FIXTURE = """<?xml version="1.0" encoding="UTF-8"?>
@@ -69,7 +83,7 @@ class WikiStage3UnitTests(unittest.IsolatedAsyncioTestCase):
                 ),
             ) as crawl,
         ):
-            news_workflow, _ = jobs.register_crawl_workflows(config)
+            news_workflow, _, _ = jobs.register_crawl_workflows(config)
             self.assertEqual(await asyncio.to_thread(news_workflow, scheduled_at, None), 1)
 
         self.assertIsNone(crawl.await_args.kwargs.get("now"))
@@ -124,13 +138,16 @@ class WikiStage3UnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             cfg.wiki_news_feeds,
             (
-                "https://tr.investing.com/rss/news_1067.rss",
-                "https://tr.investing.com/rss/news_14.rss",
-                "https://tr.investing.com/rss/news_289.rss",
-                "https://tr.investing.com/rss/news_12.rss",
-                "https://tr.investing.com/rss/news_11.rss",
+                "https://www.foreks.com/rss",
+                "https://www.foreks.com/sitemap-news.xml",
+                "https://www.bloomberght.com/rss",
+                "https://www.aa.com.tr/tr/rss/default?cat=ekonomi",
+                "https://oilprice.com/rss/main",
+                "https://www.cnbce.com/rss",
             ),
         )
+        self.assertEqual(cfg.wiki_radar_cron, "30 9,18 * * 1-5")
+        self.assertIsNone(cfg.wiki_radar_model_profile)
 
         custom = HostedConfig.from_env(
             {
@@ -286,6 +303,7 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
 
     async def _reset_news_tables(self) -> None:
         async with self.worker.begin() as conn:
+            await conn.execute(models.catalyst_radar.delete())
             await conn.execute(models.event_sources.delete())
             await conn.execute(models.event_entities.delete())
             await conn.execute(models.events.delete())
@@ -429,7 +447,7 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
             "Turk Hava Yollari THYAO yeni bir siparis duyurdu. "
             "Ayrintilar https://www.kap.org.tr/tr/Bildirim/900123 adresinde. "
             + "Uzun govde metni. "
-            * 40
+            * 50
         )
         fetched: list[str] = []
 
@@ -471,11 +489,139 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
                     )
                 ).scalars()
             )
-        self.assertEqual(source["excerpt"], " ".join(body.split())[:500])
+        self.assertEqual(source["excerpt"], " ".join(body.split())[: crawler._EXCERPT_LIMIT])
         self.assertEqual(source["retention_mode"], "metadata_excerpt")
         self.assertIsNone(source["raw_payload"])
         self.assertIn(thyao, linked)
         self.assertEqual(event["primary_filing_key"], "kap:900123")
+
+    async def test_kap_wire_articles_and_exact_radar_revisions(self) -> None:
+        await self._reset_news_tables()
+        thyao, _ = await self._seed_entities()
+        filed_at = self.now - timedelta(hours=2)
+        original = SourceRevisionInput(
+            provider="foreks",
+            source_kind="news_article",
+            external_id="first-wire",
+            revision_key="v1",
+            content_sha256="original",
+            reuse_policy="metadata_only",
+            retention_mode="metadata_excerpt",
+            title="Original wire article",
+            url="https://www.foreks.com/first-wire",
+        )
+        filing = replace(
+            original,
+            provider="istfin",
+            source_kind="kap_disclosure",
+            external_id="900123",
+            title="KAP filing",
+            url="https://www.kap.org.tr/tr/Bildirim/900123",
+        )
+        filing_event = EventInput(
+            event_kind="filing",
+            title=filing.title,
+            summary="Filing summary",
+            event_at=filed_at,
+            primary_filing_key="kap:900123",
+            entities=(EventEntityInput(entity_key=thyao),),
+            sources=(
+                EventSourceInput(source_key=filing.key, is_primary=True),
+                EventSourceInput(source_key=original.key, is_primary=False),
+            ),
+        )
+        batch = IngestBatch(
+            actor_kind="backfill",
+            summary="Seed KAP filing and wire",
+            coverage=adapters.CoverageWindow(
+                provider="seed", data_family="news_feed", subject_key="test:kap-wire"
+            ),
+            source_revisions=(filing, original),
+            events=(filing_event,),
+            checked_at=self.now,
+        )
+        updated = replace(
+            original,
+            title="Updated wire article",
+            revision_key="v2",
+            content_sha256="updated",
+            published_at=self.now,
+            excerpt="Updated excerpt",
+            supersedes=original.key,
+        )
+        other = replace(
+            original,
+            title="Second wire article",
+            external_id="second-wire",
+            url="https://www.foreks.com/second-wire",
+        )
+        async with self.worker.begin() as conn:
+            first = await self.ingestion.ingest_batch(conn, batch, update_coverage=False)
+            second = await self.ingestion.ingest_batch(
+                conn,
+                replace(
+                    batch,
+                    source_revisions=(original, updated, other),
+                    events=(
+                        replace(
+                            filing_event,
+                            sources=tuple(
+                                EventSourceInput(source_key=wire.key, is_primary=False)
+                                for wire in (updated, other)
+                            ),
+                        ),
+                    ),
+                ),
+                update_coverage=False,
+            )
+            original_id = str(first.source_revision_ids[original.key])
+            await conn.execute(
+                models.catalyst_radar.insert().values(
+                    active_themes=[
+                        {
+                            "id": "fleet",
+                            "title": "Fleet orders",
+                            "summary": "Fleet investment trend",
+                            "expires_at": (self.now.date() + timedelta(days=14)).isoformat(),
+                            "source_revision_ids": [original_id, "invalid-uuid"],
+                        }
+                    ],
+                    curated_at=self.now,
+                )
+            )
+            candidates = await radar._recent_news_candidates(conn, self.now - timedelta(days=3))
+            articles = await query.search_stored_news(
+                conn, query=None, canonical_key=None, days=60, limit=10
+            )
+        expected_ids = [str(second.source_revision_ids[wire.key]) for wire in (updated, other)]
+        self.assertEqual([row["source_revision_id"] for row in candidates], expected_ids)
+        self.assertEqual([row["id"] for row in articles], expected_ids)
+
+        workspace, user, _ = self._provision("radar")
+        service = WikiService(self.worker, workspace_id=workspace, user_id=user)
+        spec = next(spec for spec in WIKI_SPECS if spec.name == "data_market_news_radar")
+        cache = FetchCache()
+        with wiki_scope(service), source_scope(cache):
+            result = await spec.handler(NewsRadarRequest(symbol="THYAO.IS", days=60))
+        self.assertEqual([row["id"] for row in result.output.articles], expected_ids)
+        self.assertEqual(
+            result.output.source_revisions,
+            [
+                {
+                    "id": original_id,
+                    "title": original.title,
+                    "url": original.url,
+                    "revision_key": original.revision_key,
+                    "excerpt": filing_event.summary,
+                    "published_at": filed_at.isoformat(),
+                    "source": "foreks.com",
+                    "citation": 3,
+                }
+            ],
+        )
+        citation = cache.citations[2]
+        self.assertEqual(citation.wiki_source_revision_id, original_id)
+        self.assertEqual(citation.revision_tag, original.revision_key)
 
     async def test_foreks_bodies_are_fetched_once_and_keep_the_body_excerpt(self) -> None:
         await self._reset_news_tables()
@@ -484,7 +630,7 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
         article = "https://www.foreks.com/haber/detay/abc/FRKS/tr/haber-01-12-26/"
         calendar = "https://www.foreks.com/haberler/ekonomik-takvim/detay/abc/"
         external = "https://tr.investing.com/news/other"
-        body = "Sirket ayrintisi. " * 40
+        body = "Sirket ayrintisi. " * 50
         fetched: list[str] = []
 
         async def body_fetcher(url: str) -> FetchedPage:
@@ -525,7 +671,7 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
             sources = (await conn.execute(sa.select(models.source_revisions))).mappings().all()
         self.assertEqual(len(sources), 3)
         stored = next(row for row in sources if row["url"] == canonicalize_url(article))
-        self.assertEqual(stored["excerpt"], " ".join(body.split())[:500])
+        self.assertEqual(stored["excerpt"], " ".join(body.split())[: crawler._EXCERPT_LIMIT])
 
     async def test_rss_and_sitemap_ingest_a_shared_url_once(self) -> None:
         await self._reset_news_tables()
@@ -691,7 +837,7 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(sources), 2)
         self.assertEqual(
             max(sources, key=lambda row: row["commit_seq"])["excerpt"],
-            " ".join(body.split())[:500],
+            " ".join(body.split())[: crawler._EXCERPT_LIMIT],
         )
         self.assertNotIn("bodies_pending", coverage["cursor_state"])
         self.assertIn(thyao, linked)

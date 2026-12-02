@@ -247,6 +247,20 @@ source_coverage = sa.Table(
     sa.CheckConstraint("status IN ('ok', 'partial', 'error')", name="ck_wiki_coverage_status"),
 )
 
+catalyst_radar = sa.Table(
+    "catalyst_radar",
+    wiki_metadata,
+    sa.Column("id", sa.SmallInteger, primary_key=True, server_default=sa.text("1")),
+    sa.Column("active_themes", pg.JSONB, nullable=False, server_default=sa.text("'[]'::jsonb")),
+    sa.Column("fresh_catalysts", pg.JSONB, nullable=False, server_default=sa.text("'[]'::jsonb")),
+    sa.Column("rendered_prompt", sa.Text, nullable=False, server_default=sa.text("''")),
+    sa.Column("model", sa.Text),
+    sa.Column("curated_at", sa.DateTime(timezone=True)),
+    sa.Column("last_commit_seq", sa.BigInteger, nullable=False, server_default=sa.text("0")),
+    sa.Column("last_error", sa.Text),
+    sa.CheckConstraint("id = 1", name="ck_wiki_catalyst_radar_id"),
+)
+
 dataset_cache = sa.Table(
     "dataset_cache",
     wiki_metadata,

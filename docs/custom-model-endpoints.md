@@ -56,6 +56,8 @@ QUA_SAAS_READER_PROFILE=web-reader
 - Put secrets in `.env` or environment variables and reference them with `api_key_env`; hosted runs copy only credentials referenced by the selected config and ignore ambient `~/.trading-r1/providers.json`.
 - Missing config files or unknown profile names fail explicitly.
 
+Wiki news ingestion defaults to Foreks news and its news sitemap, Bloomberg HT, AA Ekonomi, OilPrice and CNBC-e. The catalyst radar curates those items on `wiki_radar_cron` and is exposed to research runs as `data.market.news_radar`. Set `QUA_SAAS_WIKI_RADAR_MODEL_PROFILE` or `saas.wiki_radar_model_profile` to use a separate model for curation; null uses `wiki_model_profile`.
+
 ## PDF OCR uses a separate endpoint
 
 `trading-r1 docs add` uses the separate `gpt-ocr` entry in the [example `.providers.json`](../.providers.json). To use a custom OCR service, keep `provider` and `role` as shown, replace `https://ocr.example/v1` with the service's API base URL, and set `model` to a PDF-capable model it serves. Then store its own key and import a PDF:

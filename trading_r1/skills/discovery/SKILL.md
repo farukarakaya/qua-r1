@@ -24,6 +24,8 @@ or rank candidates, and do not propose weights. A good result can be no eligible
   membership. If neither is available, ask for it or state that US coverage is unavailable.
   Do not substitute daily movers or describe a supplied list as the whole US market.
   Pass its tickers as `us_universe`; report names with no usable evidence separately.
+- When `data_market_news_radar` is available, check stored sector and policy catalysts before
+  running open web searches. Use it for dated leads, then verify the underlying source.
 - Look for at least one of these paths to an opportunity, as the question warrants:
   - **Compounder** (`compounder`): repeat orders, better cash conversion or higher returns on
     new investment. Test working capital, dilution, or customer concentration.

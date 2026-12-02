@@ -5,7 +5,7 @@
 
 from typing import Annotated, Any
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from trading_r1.contract.spec import Output, Provenance, Result, ToolError, ToolSpec, hint
 from trading_r1.runtime.sources import cite_source
@@ -20,6 +20,23 @@ class DossierRequest(BaseModel):
 
     symbol: Symbol
     force_refresh: bool = False
+
+
+class NewsRadarRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    query: str | None = None
+    symbol: Symbol | None = None
+    days: int = Field(14, ge=1, le=60)
+    limit: int = Field(12, ge=1, le=30)
+
+
+class NewsRadarOutput(Output):
+    active_themes: list[Row]
+    fresh_catalysts: list[Row]
+    curated_at: str | None = None
+    articles: Annotated[list[Row], hint(rows=12)]
+    source_revisions: list[Row] = Field(default_factory=list)
 
 
 class DossierOutput(Output):
@@ -52,6 +69,17 @@ async def _dossier(req: DossierRequest) -> Result:
     return Result(view, Provenance(source="BIST dossier", subject=view.entity["canonical_key"]))
 
 
+async def _news_radar(req: NewsRadarRequest) -> Result:
+    view = NewsRadarOutput.model_validate(
+        await _port().search_news_radar(
+            query=req.query, symbol=req.symbol, days=req.days, limit=req.limit
+        )
+    )
+    _cite_revisions(view.articles)
+    _cite_revisions(view.source_revisions)
+    return Result(view, Provenance(source="News radar", subject=req.symbol or req.query or "macro"))
+
+
 def _cite_revisions(revisions: list[Row]) -> None:
     for source in revisions:
         url = source.get("url")
@@ -81,5 +109,18 @@ WIKI_SPECS = (
         request_schema=DossierRequest,
         output=DossierOutput,
         handler=_dossier,
+    ),
+    ToolSpec(
+        name="data_market_news_radar",
+        display_name="data.market.news_radar",
+        tier="deferred",
+        result_kind="data",
+        description="Search the curated macro, policy and sector catalyst radar and the stored "
+        "Turkish and global wire coverage behind it. Returns active multi-week themes, fresh "
+        "72-hour catalysts, their cited source revisions, and matching articles with citations. "
+        "Use it before open web searches for pre-balance-sheet catalysts.",
+        request_schema=NewsRadarRequest,
+        output=NewsRadarOutput,
+        handler=_news_radar,
     ),
 )
