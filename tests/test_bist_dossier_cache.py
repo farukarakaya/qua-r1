@@ -430,6 +430,139 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.provenance.subject, "XIST:LILAK")
         self.assertIsNotNone(result.payload["source_revisions"][0]["citation"])
 
+    async def test_dossier_tool_formats_try_scale_and_computes_ttm_dividend_yield(self) -> None:
+        view = {
+            "entity": {"canonical_key": "XIST:TUPRS", "name": "TUPRAS"},
+            "profile": {
+                "marketCap": 668_000_000_000.0,
+                "netDebt": 14_555_600_000.0,
+                "last": 346.75,
+            },
+            "key_metrics": [
+                {
+                    "id": str(uuid4()),
+                    "entity_id": str(uuid4()),
+                    "commit_seq": 100,
+                    "metric_key": "close_price_adj",
+                    "period_end": "2026-12-01",
+                    "status": "available",
+                    "value_numeric": "346.75",
+                    "unit": "TRY",
+                    "currency": "TRY",
+                    "inapplicable_reason": None,
+                    "superseded_by": None,
+                },
+                {
+                    "id": str(uuid4()),
+                    "entity_id": str(uuid4()),
+                    "commit_seq": 101,
+                    "metric_key": "net_income",
+                    "period_end": "2026-09-30",
+                    "status": "available",
+                    "value_numeric": "121300937000.0",
+                    "unit": "TRY",
+                    "currency": "TRY",
+                    "inapplicable_reason": None,
+                },
+                {
+                    "id": str(uuid4()),
+                    "entity_id": str(uuid4()),
+                    "commit_seq": 102,
+                    "metric_key": "operating_cash_flow",
+                    "period_end": "2025-12-31",
+                    "status": "available",
+                    "value_numeric": "-620000000.0",
+                    "unit": "TRY",
+                    "currency": "TRY",
+                    "inapplicable_reason": None,
+                },
+                {
+                    "id": str(uuid4()),
+                    "entity_id": str(uuid4()),
+                    "commit_seq": 103,
+                    "metric_key": "operating_margin",
+                    "period_end": "2026-06-30",
+                    "status": "inapplicable",
+                    "value_numeric": None,
+                    "unit": "ratio",
+                    "currency": None,
+                    "inapplicable_reason": "UFRS financial institution",
+                },
+            ],
+            "income_statement": [
+                {"Item": "Satis Gelirleri", "2025": 1_032_275_630_748.0, "2024": 890_000_000.0}
+            ],
+            "balance_sheet": [],
+            "cash_flow": [{"Item": "Isletme Nakit Akisi", "2025": -6_200_000_000.0}],
+            "corporate_actions": [
+                {
+                    "Date": "2026-09-30T00:00:00.000",
+                    "action": "dividend",
+                    "Amount": 6.747,
+                    "TotalDividend": 13_000_000_000.0,
+                },
+                {
+                    "Date": "2026-05-01T00:00:00.000",
+                    "action": "capital_change",
+                    "BonusFromCapital": 100.0,
+                },
+                {
+                    "Date": "2026-03-16T00:00:00.000",
+                    "action": "dividend",
+                    "Amount": 10.3799,
+                    "TotalDividend": 20_000_000_000.0,
+                },
+                {
+                    "Date": "2025-09-30T00:00:00.000",
+                    "action": "dividend",
+                    "Amount": 7.4216,
+                    "TotalDividend": 14_300_000_000.0,
+                },
+            ],
+            "holders": [],
+            "events": [],
+            "source_revisions": [],
+            "freshness": {},
+            "refresh_errors": {},
+        }
+        port = AsyncMock(spec=WikiPort)
+        port.read_bist_dossier.return_value = view
+        handler = wiki.WIKI_SPECS[0].handler
+        with wiki_scope(port), source_scope(_Bibliography()):
+            result = await handler(wiki.DossierRequest(symbol="TUPRS"))
+
+        payload = result.payload
+        self.assertEqual(payload["profile"]["marketCapDisplay"], "668.00B TRY")
+        self.assertEqual(payload["profile"]["netDebtDisplay"], "14.56B TRY")
+        metrics = {m["metric_key"]: m for m in payload["key_metrics"]}
+        self.assertNotIn("id", metrics["close_price_adj"])
+        self.assertNotIn("commit_seq", metrics["close_price_adj"])
+        self.assertNotIn("display", metrics["close_price_adj"])
+        self.assertEqual(metrics["net_income"]["display"], "121.30B TRY")
+        self.assertEqual(metrics["operating_cash_flow"]["display"], "-620.00M TRY")
+        self.assertEqual(
+            metrics["operating_margin"]["inapplicable_reason"], "UFRS financial institution"
+        )
+        self.assertEqual(payload["income_statement"][0]["2025"], "1032.28B TRY")
+        self.assertEqual(payload["income_statement"][0]["2024"], "890.00M TRY")
+        self.assertEqual(payload["cash_flow"][0]["2025"], "-6.20B TRY")
+        self.assertEqual(payload["corporate_actions"][0]["TotalDividendDisplay"], "13.00B TRY")
+
+        ttm = payload["ttm_dividend_yield"]
+        self.assertEqual(ttm["payout_count"], 2)
+        self.assertEqual(ttm["ttm_dividend_per_share_try"], 17.1269)
+        self.assertEqual(ttm["gross_yield_pct"], 4.94)
+        self.assertIn("capital change", ttm["note"])
+
+        # Corporate actions refresh error suppresses TTM yield instead of reporting 0%.
+        port.read_bist_dossier.return_value = {
+            **view,
+            "refresh_errors": {"corporate_actions": "timeout"},
+        }
+        with wiki_scope(port), source_scope(_Bibliography()):
+            errored = await handler(wiki.DossierRequest(symbol="TUPRS"))
+        self.assertIsNone(errored.payload["ttm_dividend_yield"])
+
     def test_missing_datasets_include_core_and_enabled_istfin_families(self) -> None:
         now = datetime(2026, 12, 2, tzinfo=UTC)
         fresh = {"fetched_at": now, "invalidated_at": None}

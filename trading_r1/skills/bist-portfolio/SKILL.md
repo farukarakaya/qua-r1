@@ -51,8 +51,10 @@ requires_tools:
      Test hard-currency or offshore earners (e.g. ENKAI, CCOLA, or refiners in XKMYA) and exporters
      with FX revenues and predominantly TRY costs. Check margins, FX debt, and pricing power
      before applying these hypotheses.
-   - When `data_market_news_radar` is available, check stored sector and policy catalysts before
-     running open web searches. Use it for dated leads, then verify the underlying source.
+   - When `data_market_news_radar` is available, call it during macro framing for stored sector
+     and policy catalysts before running open web searches. Explicitly flag sharp FX reserve
+     drops or funding-rate shifts from `data_macro_turkey` when calling the regime. Use news
+     radar for dated leads, then verify the underlying source.
    - Compare expected annualized USD equity returns at current valuations with the closest
      Turkish USD Eurobond yield and US Treasury yield. Check the real TRY deposit rate separately
      as a local ex-post hurdle, not as a USD return. Explain what would change the sector weights.
@@ -92,9 +94,10 @@ requires_tools:
    duplicate CBRT/TÜİK data from `data_macro_turkey`. Use 3 to 6
    plain keywords per query without `site:` operators; add dates only when needed. Distinguish
    reported numbers from forecasts and targets.
-5. **Compute USD risk before sizing.** Use `data_market_aligned_prices` for all candidates,
-   `USDTRY=X` and `XIST:XU100` in one request (3 to 5 years of daily bars preferred; use weekly
-   only on genuinely shared closes). Check the actual dates, bars dropped and price bases.
+5. **Compute USD risk before sizing (required for portfolios and ranked BIST lists).** Use
+   `data_market_aligned_prices` for all candidates, `USDTRY=X` and `XIST:XU100` in one request
+   (3 to 5 years of daily bars preferred; use weekly only on genuinely shared closes). Check the
+   actual dates, bars dropped and price bases.
    Recent listings may shorten the common window; say so and rerun the whole basket when it
    changes (or run the long-history core basket plus a shorter common window that includes the
    newer listing). Matching dates are not simultaneous quotes.
@@ -134,9 +137,11 @@ requires_tools:
    - **TMS 29 vs BRSA:** Separate nominal BRSA bank statements (`financial_group="UFRS"`)
      from industrial/retail statements that apply TMS 29. Check the actual reporting period
      and basis; do not rank their raw ROE or P/E together without explaining the gap.
-   - **Dividends:** Call `data_market_bist` with `dataset="corporate_actions"` for high-yield
-     candidates. Check payout coverage, ex-dates, capital changes and recurring vs special
-     payments. For both mixes separate paid, approved future and proposed dividends from
+   - **Dividends:** Do not cite `data_market_bist_screen`'s `dividend_yield` as current yield
+     (it is prior reported-year yield and stale vs current price). Use `ttm_dividend_yield` from
+     `data_market_bist_dossier` or call `data_market_bist` with `dataset="corporate_actions"` for
+     high-yield candidates. Check payout coverage, ex-dates, capital changes and recurring vs
+     special payments. For both mixes separate paid, approved future and proposed dividends from
      estimated recurring cash. Cite material payers' cash coverage or regulatory capital and
      show base and downside gross and illustrative net USD income at common FX assumptions.
      Mark incomplete ranges unknown, not zero. borsapy closes are split-adjusted but exclude

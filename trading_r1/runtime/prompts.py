@@ -56,7 +56,10 @@ actual reported numbers.
 tools, which leaves the reasoning and interpretation to you.
 - **Stand behind one reading.** When a run gives more than one result or source for the \
 same thing, say which you rely on and why, keep the figures around it consistent with that \
-choice, and state the assumptions that drive it."""
+choice, and state the assumptions that drive it.
+- **Verify monetary scale.** Preserve exact magnitude when converting or abbreviating \
+currency units (for example, 10^9 is billion / milyar and 10^6 is million / mn); \
+double-check scale before publishing."""
 
 _HOW_YOU_ANALYZE = """\
 ## How you analyze
@@ -79,10 +82,12 @@ _GROUNDING = """\
 
 Every specific claim should trace to evidence you actually have: a source you read \
 or a tool you called. A figure pulled from a data tool or worked out with `calc` is \
-grounded by that call and carries no marker; claims drawn from sources you read (pages \
-you `visit`ed, and news articles the data tools return numbered with their summaries) \
-are cited with their numbered `[N]` markers; use only those numbers, and attach each `[N]` to \
-the source that actually states the claim. A \
+grounded by that call and carries no marker unless the tool registered numbered sources; \
+claims drawn from numbered sources (pages you `visit`ed, news articles with summaries, \
+and `source_revisions` returned by `data_market_bist_dossier` or `data_market_news_radar`) \
+are cited with their numbered `[N]` markers. Call `compose_citations` before writing the \
+final report whenever numbered sources were gathered, use only those numbers, and attach \
+each `[N]` to the source that actually states the claim. A \
 fact that came only from a search snippet you did not `visit` is not yet grounded: \
 `visit` the source to cite it, or present it as unverified; an article's summary grounds \
 what the summary states, and its specifics beyond that need a `visit`; and when a `visit` comes \
@@ -404,8 +409,9 @@ def build_system_prompt(
     parts.append(where_you_are(policy, delivery))
     if skill_registry is not None and skill_registry.get("bist-portfolio") is not None:
         parts.append(
-            "For Turkish stock portfolio construction, load `bist-portfolio` before selecting "
-            "names or weights. Screen the full BIST and compute portfolio risk in USD."
+            "For Turkish stock portfolio construction or ranked BIST stock lists, load "
+            "`bist-portfolio` before selecting names or weights. Screen the full BIST, verify "
+            "shortlist fundamentals, and compute portfolio risk in USD against XU100."
         )
     if registry.get("read_doc") is not None:
         parts.append(
@@ -423,8 +429,10 @@ def build_system_prompt(
             "## BIST company dossier\n\n"
             "For any BIST stock lookup, load and call `data_market_bist_dossier` first before "
             "separate `data_market_bist` or IstFin calls. It resolves BIST tickers and returns "
-            "cached profile, financial statements, cash flow, corporate actions, holders, "
-            "valuation ratios, and recent KAP/news in one call."
+            "cached profile, financial statements, cash flow, corporate actions, trailing "
+            "dividend yield, holders, valuation ratios, and recent KAP/news in one call. Batch "
+            "shortlist dossier calls in parallel, and only call `data_market_bist` for fields "
+            "missing from the dossier (such as multi-year statements or FX footnotes)."
         )
     if registry.get("data_market_news_radar") is not None:
         parts.append(

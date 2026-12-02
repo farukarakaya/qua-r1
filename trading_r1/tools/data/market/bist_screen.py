@@ -68,7 +68,11 @@ class BistScreenRequest(BaseModel):
         None, description="Forecast net income growth in percent."
     )
     dividend_yield_min: FiniteFloat | None = Field(
-        None, description="Reported-year dividend yield in percent."
+        None,
+        description=(
+            "Prior reported-year dividend yield in percent (stale vs current price and latest "
+            "payouts)."
+        ),
     )
     upside_potential_min: FiniteFloat | None = Field(
         None, description="Analyst target upside in percent."
@@ -108,7 +112,13 @@ class BistScreenRow(Output):
     roe: Percent = None
     net_margin: Percent = Field(None, description="First forecast year net margin.")
     net_income_growth: Percent = Field(None, description="First forecast year net income growth.")
-    dividend_yield: Percent = Field(None, description="Reported-year dividend yield.")
+    dividend_yield: Percent = Field(
+        None,
+        description=(
+            "Prior reported-year dividend yield from Is Yatirim (stale vs current price; verify "
+            "TTM payouts before citing)."
+        ),
+    )
     upside_potential: Percent = None
 
 
@@ -242,10 +252,12 @@ async def _screen(req: BistScreenRequest) -> Result:
             unavailable_metrics=capture.unavailable_metrics,
             note=(
                 "Market cap and 3-month average volume are in USD millions. Dividend yield is "
-                "for the reported year. Net margin and net income growth are forecasts. "
-                "Sector may be unavailable without a sector filter. Banks report under BRSA "
-                "rules, not TMS 29; do not compare their raw multiples or ROE directly with "
-                "inflation-adjusted companies."
+                "prior reported-year yield from Is Yatirim (stale vs current price and latest "
+                "payouts); do not cite it as current yield without verifying trailing 12-month "
+                "dividends in data.market.bist_dossier or corporate_actions + quotes. Net margin "
+                "and net income growth are forecasts. Sector may be unavailable without a sector "
+                "filter. Banks report under BRSA rules, not TMS 29; do not compare their raw "
+                "multiples or ROE directly with inflation-adjusted companies."
             ),
         ),
         Provenance(
