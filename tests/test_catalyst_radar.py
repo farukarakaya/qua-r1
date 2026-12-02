@@ -295,7 +295,8 @@ class RadarCurationTests(unittest.IsolatedAsyncioTestCase):
                     "sectors": ["banking"],
                     "transmission_channel": "net interest margin",
                     "source_revision_ids": ["r1"],
-                }
+                },
+                _theme("expired", expires_at="2026-12-02"),
             ],
             "fresh_catalysts": [],
         }
@@ -385,22 +386,7 @@ class RadarCurationTests(unittest.IsolatedAsyncioTestCase):
                     "source_revision_ids": ["r1", "unknown"],
                 }
             ],
-            "fresh_catalysts": [
-                {
-                    "id": "empty-title",
-                    "title": "",
-                    "summary": "Summary",
-                    "status": "confirmed_policy",
-                    "source_revision_ids": ["r1"],
-                },
-                {
-                    "id": "unknown-id",
-                    "title": "Unknown",
-                    "summary": "Summary",
-                    "status": "confirmed_policy",
-                    "source_revision_ids": ["unknown"],
-                },
-            ],
+            "fresh_catalysts": [],
         }
         themes, catalysts, _ = radar._finalize_radar(
             payload,
@@ -411,6 +397,66 @@ class RadarCurationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(themes[0]["source_revision_ids"], ["r1"])
         self.assertEqual(themes[0]["status"], "reported_statement")
         self.assertEqual(catalysts, [])
+
+    def test_finalize_rejects_malformed_items_in_either_list(self):
+        valid = _catalyst("valid")
+        for key in ("active_themes", "fresh_catalysts"):
+            for item in (
+                "not an object",
+                {},
+                {**valid, "title": " "},
+                {**valid, "summary": None},
+                {**valid, "source_revision_ids": "r1"},
+                {**valid, "source_revision_ids": ["unknown"]},
+            ):
+                payload = {"active_themes": [], "fresh_catalysts": [], key: [item]}
+                with (
+                    self.subTest(key=key, item=item),
+                    self.assertRaisesRegex(ValueError, r"^Malformed catalyst radar item\.$"),
+                ):
+                    radar._finalize_radar(
+                        payload, candidates=[_candidate("r1", 11)], current={}, now=NOW
+                    )
+
+    def test_finalize_uses_newest_source_timestamp_in_utc(self):
+        payload = {
+            "active_themes": [],
+            "fresh_catalysts": [
+                {**_catalyst("fresh"), "source_revision_ids": ["older", "r1"]},
+                _catalyst("stale", published_at=NOW.isoformat(), revision_id="older"),
+                _catalyst("fallback", published_at="2026-12-01T23:00:00Z", revision_id="prior"),
+            ],
+        }
+        _, catalysts, prompt = radar._finalize_radar(
+            payload,
+            candidates=[
+                _candidate("r1", 12),
+                {
+                    **_candidate("older", 11),
+                    "published_at": (NOW - timedelta(hours=73)).isoformat(),
+                },
+            ],
+            current={"active_themes": [_theme("prior", revision_id="prior")]},
+            now=NOW,
+        )
+        self.assertEqual(
+            [(item["id"], item["published_at"]) for item in catalysts],
+            [("fresh", "2026-12-02T06:00:00+00:00"), ("fallback", "2026-12-01T23:00:00+00:00")],
+        )
+        self.assertIn("[2026-12-02 | reported_statement", prompt)
+
+    def test_pruning_uses_the_exact_72_hour_window(self):
+        now = NOW.replace(hour=23)
+        cutoff = now - timedelta(hours=72)
+        row = {
+            "fresh_catalysts": [
+                _catalyst(str(hours), published_at=(now - timedelta(hours=hours)).isoformat())
+                for hours in (71, 72, 73, 89)
+            ]
+            + [_catalyst("legacy date", published_at=cutoff.date().isoformat())]
+        }
+        view = radar.prune_radar_view(row, now)
+        self.assertEqual([item["id"] for item in view["fresh_catalysts"]], ["71", "72"])
 
     async def test_model_failure_preserves_the_prior_radar_and_records_the_error(self):
         current = {
@@ -441,7 +487,7 @@ class RadarCurationTests(unittest.IsolatedAsyncioTestCase):
             "fresh_catalysts": [],
             "rendered_prompt": "existing prompt",
         }
-        curator = _StubCurator(response={})
+        curator = _StubCurator(response={"active_themes": [{}], "fresh_catalysts": []})
         with (
             patch.object(query, "read_catalyst_radar", AsyncMock(return_value=current)),
             patch.object(
@@ -453,6 +499,9 @@ class RadarCurationTests(unittest.IsolatedAsyncioTestCase):
             result = await curator.curate()
         save_success.assert_not_awaited()
         save_failure.assert_awaited_once()
+        self.assertEqual(
+            str(save_failure.await_args.kwargs["exc"]), "Malformed catalyst radar item."
+        )
         self.assertEqual(result.last_commit_seq, 10)
         self.assertEqual(result.error, "Catalyst radar failed (ValueError).")
 
@@ -529,7 +578,7 @@ class NewsRadarToolTests(unittest.IsolatedAsyncioTestCase):
                 ranked = query._rank_news(rows, text, 10)
                 self.assertEqual([row["id"] for row in ranked], expected)
 
-    async def test_search_stored_news_collapses_duplicate_revisions_per_event(self):
+    async def test_search_stored_news_collapses_revisions_by_article(self):
         rows = [
             {
                 "event_id": "event-1",
@@ -551,17 +600,27 @@ class NewsRadarToolTests(unittest.IsolatedAsyncioTestCase):
                 "revision_key": "rev-1",
                 "published_at": NOW - timedelta(hours=1),
             },
+            {
+                "event_id": "event-1",
+                "id": "another-article",
+                "title": "Another article",
+                "summary": "Another wire story.",
+                "excerpt": "Separate coverage.",
+                "url": "https://www.example.com/another",
+                "revision_key": "rev-3",
+                "published_at": NOW - timedelta(hours=2),
+            },
         ]
         conn = Mock(execute=AsyncMock(return_value=_NewsRows(rows)))
         articles = await query.search_stored_news(
             conn, query=None, canonical_key=None, days=60, limit=10
         )
-        self.assertEqual([article["id"] for article in articles], ["revision-2"])
+        self.assertEqual([article["id"] for article in articles], ["revision-2", "another-article"])
         self.assertEqual(articles[0]["revision_key"], "rev-2")
 
     async def test_tool_filters_by_symbol_and_pins_each_article_revision(self):
         payload = {
-            "active_themes": [_theme("theme")],
+            "active_themes": [_theme("theme", revision_id="original")],
             "fresh_catalysts": [],
             "curated_at": "2026-12-02T09:30:00+00:00",
             "articles": [
@@ -574,6 +633,14 @@ class NewsRadarToolTests(unittest.IsolatedAsyncioTestCase):
                     "url": "https://www.example.com/article",
                     "revision_key": "rev-key",
                 }
+            ],
+            "source_revisions": [
+                {
+                    "id": "original",
+                    "title": "Original article",
+                    "url": "https://www.example.com/article",
+                    "revision_key": "original-key",
+                },
             ],
         }
 
@@ -589,7 +656,7 @@ class NewsRadarToolTests(unittest.IsolatedAsyncioTestCase):
         request = wiki_tool.NewsRadarRequest(query="policy", symbol="THYAO.IS", days=7, limit=5)
         with (
             patch.object(wiki_tool, "current_wiki_port", return_value=port),
-            patch.object(wiki_tool, "cite_source", return_value=1) as cite,
+            patch.object(wiki_tool, "cite_source", side_effect=[1, 2]) as cite,
         ):
             result = await wiki_tool._news_radar(request)
         self.assertEqual(
@@ -597,12 +664,20 @@ class NewsRadarToolTests(unittest.IsolatedAsyncioTestCase):
             [{"query": "policy", "symbol": "THYAO.IS", "days": 7, "limit": 5}],
         )
         self.assertEqual(result.output.articles[0]["citation"], 1)
-        cite.assert_called_once_with(
+        self.assertEqual(result.output.source_revisions[0]["citation"], 2)
+        cite.assert_any_call(
             "https://www.example.com/article",
             "Article",
             "Article",
             revision_tag="rev-key",
             wiki_source_revision_id="revision-1",
+        )
+        cite.assert_any_call(
+            "https://www.example.com/article",
+            "Original article",
+            "Original article",
+            revision_tag="original-key",
+            wiki_source_revision_id="original",
         )
 
 

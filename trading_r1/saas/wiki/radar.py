@@ -9,7 +9,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
@@ -28,6 +28,7 @@ _ISTANBUL = ZoneInfo("Europe/Istanbul")
 _STATUSES = frozenset({"confirmed_policy", "reported_statement"})
 _CANDIDATE_LIMIT = 150
 _CANDIDATE_DAYS = 3
+_CATALYST_MAX_AGE = timedelta(hours=72)
 _MAX_ITEMS = 5
 type Row = dict[str, Any]
 
@@ -81,34 +82,50 @@ def _expired(theme: Row, now: datetime) -> bool:
         return False
 
 
-def _stale_catalyst(item: Row, now: datetime) -> bool:
+def _utc_timestamp(value: Any) -> datetime | None:
     try:
-        published = date.fromisoformat(str(item.get("published_at") or "")[:10])
-    except ValueError:
-        return True
-    return published < (now - timedelta(days=3)).date()
+        stamp = datetime.fromisoformat(str(value or ""))
+        return stamp.replace(tzinfo=stamp.tzinfo or UTC).astimezone(UTC)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _stale_catalyst(item: Row, now: datetime) -> bool:
+    published = _utc_timestamp(item.get("published_at"))
+    return published is None or published < now - _CATALYST_MAX_AGE
 
 
 def _short(value: Any, limit: int) -> str:
     return " ".join(str(value or "").split())[:limit]
 
 
-def _normalize_item(raw: Any, known_ids: set[str], now: datetime, *, active: bool) -> Row | None:
+def _normalize_item(
+    raw: Any,
+    published_by_id: dict[str, datetime | None],
+    now: datetime,
+    *,
+    active: bool,
+) -> Row | None:
     if not isinstance(raw, dict):
-        return None
-    title = _short(raw.get("title"), 120)
-    summary = _short(raw.get("summary"), 200)
-    if not title or not summary:
-        return None
+        raise ValueError("Malformed catalyst radar item.")
+    title = raw.get("title")
+    summary = raw.get("summary")
     raw_ids = raw.get("source_revision_ids")
+    if (
+        not isinstance(title, str)
+        or not title.strip()
+        or not isinstance(summary, str)
+        or not summary.strip()
+        or not isinstance(raw_ids, list)
+    ):
+        raise ValueError("Malformed catalyst radar item.")
     ids = list(
-        dict.fromkeys(str(value) for value in raw_ids if str(value))
-        if isinstance(raw_ids, list)
-        else []
+        dict.fromkeys(
+            value for value in raw_ids if isinstance(value, str) and value in published_by_id
+        )
     )
-    ids = [revision_id for revision_id in ids if revision_id in known_ids]
     if not ids:
-        return None
+        raise ValueError("Malformed catalyst radar item.")
     status = raw.get("status")
     raw_sectors = raw.get("sectors")
     sectors = (
@@ -118,8 +135,8 @@ def _normalize_item(raw: Any, known_ids: set[str], now: datetime, *, active: boo
     )
     item: Row = {
         "id": str(raw.get("id") or "").strip() or _slug(title),
-        "title": title,
-        "summary": summary,
+        "title": _short(title, 120),
+        "summary": _short(summary, 200),
         "status": status
         if isinstance(status, str) and status in _STATUSES
         else "reported_statement",
@@ -130,7 +147,6 @@ def _normalize_item(raw: Any, known_ids: set[str], now: datetime, *, active: boo
     if active:
         first_seen = _date_only(raw.get("first_seen"), now)
         expires_at = date.fromisoformat(_date_only(raw.get("expires_at"), now + timedelta(days=21)))
-        expires_at = max(expires_at, now.date() + timedelta(days=1))
         expires_at = min(expires_at, date.fromisoformat(first_seen) + timedelta(days=30))
         if expires_at <= now.date():
             return None
@@ -140,9 +156,18 @@ def _normalize_item(raw: Any, known_ids: set[str], now: datetime, *, active: boo
             expires_at=expires_at.isoformat(),
         )
     else:
-        item["published_at"] = _date_only(raw.get("published_at"), now)
-        if _stale_catalyst(item, now):
+        newest = max(
+            (
+                stamp
+                for revision_id in ids
+                if (stamp := published_by_id.get(revision_id)) is not None
+            ),
+            default=None,
+        )
+        published = newest or _utc_timestamp(raw.get("published_at")) or now
+        if published < now - _CATALYST_MAX_AGE:
             return None
+        item["published_at"] = published.astimezone(UTC).isoformat()
     return item
 
 
@@ -162,31 +187,39 @@ def _finalize_radar(
     now: datetime,
 ) -> tuple[list[Row], list[Row], str]:
     response = _validate_payload(payload)
-    known_ids = {str(candidate["source_revision_id"]) for candidate in candidates}
+    published_by_id = {
+        str(candidate["source_revision_id"]): _utc_timestamp(candidate.get("published_at"))
+        for candidate in candidates
+    }
     for theme in current.get("active_themes") or []:
         if isinstance(theme, dict):
-            known_ids.update(
-                str(value) for value in theme.get("source_revision_ids") or [] if value
-            )
+            ids = theme.get("source_revision_ids")
+            if isinstance(ids, list):
+                for revision_id in ids:
+                    if isinstance(revision_id, str) and revision_id:
+                        published_by_id.setdefault(revision_id, None)
     themes = [
         item
         for raw in response["active_themes"]
-        if (item := _normalize_item(raw, known_ids, now, active=True)) is not None
+        if (item := _normalize_item(raw, published_by_id, now, active=True)) is not None
     ][:_MAX_ITEMS]
     catalysts = [
         item
         for raw in response["fresh_catalysts"]
-        if (item := _normalize_item(raw, known_ids, now, active=False)) is not None
+        if (item := _normalize_item(raw, published_by_id, now, active=False)) is not None
     ][:_MAX_ITEMS]
     return themes, catalysts, render_catalyst_prompt(themes, catalysts, now)
 
 
 def _bullet(item: Row, *, active: bool) -> str:
-    day = item["last_updated"] if active else item["published_at"]
-    sectors = ", ".join(item["sectors"]) or "macro"
-    line = f"[{day} | {item['status']} | {sectors}] {item['title']}: {item['summary']}"
-    if item["transmission_channel"]:
-        line += f" ({item['transmission_channel']})"
+    day = str(item.get("last_updated" if active else "published_at") or "")[:10]
+    raw_sectors = item.get("sectors")
+    sectors = ", ".join(map(str, raw_sectors)) if isinstance(raw_sectors, list) else ""
+    status = item.get("status") or "reported_statement"
+    title, summary = item.get("title", ""), item.get("summary", "")
+    line = f"[{day} | {status} | {sectors or 'macro'}] {title}: {summary}"
+    if channel := item.get("transmission_channel"):
+        line += f" ({channel})"
     return f"- {line}"
 
 

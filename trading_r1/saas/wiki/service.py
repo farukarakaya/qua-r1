@@ -541,10 +541,18 @@ class WikiService(WikiPort):
     ) -> Row:
         async with self.worker_db.connect() as conn:
             row = await wiki_query.read_catalyst_radar(conn)
+            radar = prune_radar_view(row, utc_now())
+            revision_ids = {
+                revision_id
+                for item in (*radar["active_themes"], *radar["fresh_catalysts"])
+                if isinstance(ids := item.get("source_revision_ids"), list)
+                for revision_id in ids
+                if isinstance(revision_id, str)
+            }
+            source_revisions = await wiki_query.fetch_source_revisions_by_ids(conn, revision_ids)
             articles = await wiki_query.search_stored_news(
                 conn, query=query, canonical_key=symbol, days=days, limit=limit
             )
-        radar = prune_radar_view(row, utc_now())
         curated_at = radar.get("curated_at")
         return {
             "active_themes": radar["active_themes"],
@@ -553,6 +561,7 @@ class WikiService(WikiPort):
                 curated_at.isoformat() if isinstance(curated_at, date | datetime) else curated_at
             ),
             "articles": articles,
+            "source_revisions": source_revisions,
         }
 
     def _missing_datasets(

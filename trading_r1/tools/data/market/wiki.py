@@ -36,6 +36,7 @@ class NewsRadarOutput(Output):
     fresh_catalysts: list[Row]
     curated_at: str | None = None
     articles: Annotated[list[Row], hint(rows=12)]
+    source_revisions: list[Row] = Field(default_factory=list)
 
 
 class DossierOutput(Output):
@@ -75,6 +76,7 @@ async def _news_radar(req: NewsRadarRequest) -> Result:
         )
     )
     _cite_revisions(view.articles)
+    _cite_revisions(view.source_revisions)
     return Result(view, Provenance(source="News radar", subject=req.symbol or req.query or "macro"))
 
 
@@ -115,8 +117,8 @@ WIKI_SPECS = (
         result_kind="data",
         description="Search the curated macro, policy and sector catalyst radar and the stored "
         "Turkish and global wire coverage behind it. Returns active multi-week themes, fresh "
-        "72-hour catalysts, and matching articles with live source citations. Use it before open "
-        "web searches for pre-balance-sheet catalysts.",
+        "72-hour catalysts, their cited source revisions, and matching articles with citations. "
+        "Use it before open web searches for pre-balance-sheet catalysts.",
         request_schema=NewsRadarRequest,
         output=NewsRadarOutput,
         handler=_news_radar,

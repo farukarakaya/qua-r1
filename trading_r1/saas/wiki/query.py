@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Collection, Mapping
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 from urllib.parse import urlparse
@@ -398,62 +398,64 @@ def recent_news_query(
     limit: int,
     entity_id: UUID | None = None,
 ) -> sa.Select:
-    """Select the latest primary revision for each news event in the window."""
+    """Select the latest revision of each stored news article in the window."""
     events, links, revisions = db.events, db.event_sources, db.source_revisions
+    published = sa.func.coalesce(revisions.c.published_at, events.c.event_at)
     latest = (
         sa.select(
             links.c.event_id,
             revisions.c.id,
+            revisions.c.provider,
+            revisions.c.external_id,
             revisions.c.commit_seq,
             revisions.c.title,
             revisions.c.excerpt,
             revisions.c.url,
             revisions.c.revision_key,
-            revisions.c.published_at,
-        )
-        .select_from(links.join(revisions, revisions.c.id == links.c.source_revision_id))
-        .where(links.c.is_primary.is_(True))
-        .ext(pg.distinct_on(links.c.event_id))
-        .order_by(links.c.event_id, revisions.c.commit_seq.desc(), revisions.c.id.desc())
-        .subquery("latest_news")
-    )
-    published = sa.func.coalesce(latest.c.published_at, events.c.event_at)
-    stmt = (
-        sa.select(
-            events.c.id.label("event_id"),
-            latest.c.id,
-            latest.c.commit_seq,
-            latest.c.title,
-            latest.c.excerpt,
-            latest.c.url,
-            latest.c.revision_key,
             events.c.summary,
-            events.c.event_at,
             published.label("published_at"),
         )
-        .select_from(latest.join(events, events.c.id == latest.c.event_id))
-        .where(events.c.event_kind == "news", published >= since)
-        .order_by(published.desc(), latest.c.id.desc())
-        .limit(limit)
+        .select_from(
+            revisions.join(links, links.c.source_revision_id == revisions.c.id).join(
+                events, events.c.id == links.c.event_id
+            )
+        )
+        .where(revisions.c.source_kind == "news_article")
+        .ext(pg.distinct_on(revisions.c.provider, revisions.c.external_id))
+        .order_by(
+            revisions.c.provider,
+            revisions.c.external_id,
+            revisions.c.commit_seq.desc(),
+            revisions.c.id.desc(),
+            links.c.is_primary.desc(),
+            links.c.event_id,
+        )
     )
     if entity_id is not None:
         entity_links = db.event_entities
-        stmt = stmt.where(
+        latest = latest.where(
             sa.exists().where(
                 entity_links.c.event_id == events.c.id,
                 entity_links.c.entity_id == entity_id,
             )
         )
-    return stmt
+    recent = latest.subquery("latest_news")
+    return (
+        sa.select(recent)
+        .where(recent.c.published_at >= since)
+        .order_by(recent.c.published_at.desc(), recent.c.id.desc())
+        .limit(limit)
+    )
 
 
 def _rank_news(rows: list[Row], query: str | None, limit: int) -> list[Row]:
     tokens = fold_tr(query).split() if query else []
     ranked: list[tuple[int, str, Row]] = []
-    seen: set[str] = set()
+    seen: set[tuple[str | None, str]] = set()
     for row in rows:
-        key = str(row.get("event_id") or row.get("id") or "")
-        if not key or key in seen:
+        article_id = str(row.get("external_id") or row.get("url") or row.get("id") or "")
+        key = (row.get("provider"), article_id)
+        if not article_id or key in seen:
             continue
         score = 0
         if tokens:
@@ -469,6 +471,55 @@ def _rank_news(rows: list[Row], query: str | None, limit: int) -> list[Row]:
         ranked.append((score, str(row.get("published_at") or ""), row))
     ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
     return [item[2] for item in ranked[:limit]]
+
+
+def _news_article(row: Mapping[str, Any]) -> Row:
+    published = row["published_at"]
+    if isinstance(published, datetime) and published.tzinfo is not None:
+        published = published.astimezone(UTC)
+    return {
+        "id": str(row["id"]),
+        "title": row["title"],
+        "published_at": published.isoformat() if published is not None else None,
+        "source": urlparse(str(row["url"] or "")).netloc.removeprefix("www."),
+        "excerpt": row["excerpt"],
+        "url": row["url"],
+        "revision_key": row["revision_key"],
+    }
+
+
+async def fetch_source_revisions_by_ids(
+    conn: AsyncConnection, revision_ids: Collection[str]
+) -> list[Row]:
+    ids: set[UUID] = set()
+    for revision_id in revision_ids:
+        try:
+            ids.add(UUID(revision_id))
+        except ValueError:
+            continue
+    if not ids:
+        return []
+
+    revisions, links, events = db.source_revisions, db.event_sources, db.events
+    stmt = (
+        sa.select(
+            revisions.c.id,
+            revisions.c.title,
+            revisions.c.url,
+            revisions.c.revision_key,
+            sa.func.coalesce(revisions.c.excerpt, events.c.summary).label("excerpt"),
+            sa.func.coalesce(revisions.c.published_at, events.c.event_at).label("published_at"),
+        )
+        .select_from(
+            revisions.outerjoin(links, links.c.source_revision_id == revisions.c.id).outerjoin(
+                events, events.c.id == links.c.event_id
+            )
+        )
+        .where(revisions.c.id.in_(ids))
+        .ext(pg.distinct_on(revisions.c.id))
+        .order_by(revisions.c.id, links.c.is_primary.desc(), links.c.event_id)
+    )
+    return [_news_article(row) for row in (await conn.execute(stmt)).mappings()]
 
 
 async def search_stored_news(
@@ -489,18 +540,4 @@ async def search_stored_news(
         since=utc_now() - timedelta(days=days), limit=2000, entity_id=entity_id
     )
     rows = [dict(row) for row in (await conn.execute(stmt)).mappings()]
-    articles = []
-    for row in _rank_news(rows, query, limit):
-        published = row.get("published_at")
-        articles.append(
-            {
-                "id": str(row["id"]),
-                "title": row["title"],
-                "published_at": published.isoformat() if isinstance(published, datetime) else None,
-                "source": urlparse(str(row.get("url") or "")).netloc.removeprefix("www."),
-                "excerpt": row.get("excerpt"),
-                "url": row.get("url"),
-                "revision_key": row["revision_key"],
-            }
-        )
-    return articles
+    return [_news_article(row) for row in _rank_news(rows, query, limit)]
