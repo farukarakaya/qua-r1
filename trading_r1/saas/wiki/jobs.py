@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import Collection
+from collections.abc import Awaitable, Callable, Collection
 from contextlib import suppress
 from datetime import datetime, timedelta
 from functools import partial
@@ -138,44 +138,56 @@ def register_refresh_workflow(config: HostedConfig) -> None:
     # Async DBOS workflows share the worker event loop and these provider limits.
     borsapy_semaphore = asyncio.Semaphore(4)
     istfin_semaphore = asyncio.Semaphore(1)
-    last_istfin_at = 0.0
+    last_istfin_at = float("-inf")
 
-    async def call_istfin(call: Any) -> Any:
+    async def call_istfin[T](call: Callable[[], Awaitable[T]]) -> T:
         nonlocal last_istfin_at
-        async with istfin_semaphore:
-            for attempt in range(2):
-                wait = 1.1 - (asyncio.get_running_loop().time() - last_istfin_at)
-                if wait > 0:
-                    await asyncio.sleep(wait)
-                try:
-                    return await call()
-                except ToolError as error:
-                    delay = _retry_after_seconds(error)
-                    if attempt == 0 and error.code == "istfin_rate_limit" and delay is not None:
-                        await asyncio.sleep(delay)
-                        continue
+        # The caller holds the IstFin semaphore across the subject refresh or body request.
+        spacing = 1.1
+        for attempt in range(2):
+            wait = spacing - (asyncio.get_running_loop().time() - last_istfin_at)
+            if wait > 0:
+                await asyncio.sleep(wait)
+            try:
+                return await call()
+            except ToolError as error:
+                delay = _retry_after_seconds(error)
+                if attempt or error.code != "istfin_rate_limit" or delay is None:
                     raise
-                finally:
-                    last_istfin_at = asyncio.get_running_loop().time()
+                spacing = max(spacing, delay)
+            finally:
+                last_istfin_at = asyncio.get_running_loop().time()
         raise AssertionError("IstFin retry loop did not return")
+
+    async def fetch_news(req: istfin.NewsRequest) -> istfin.NewsOutput:
+        return await call_istfin(lambda: istfin.fetch_news(req))
+
+    async def fetch_ratios(req: istfin.RatiosRequest) -> istfin.RatiosOutput:
+        return await call_istfin(lambda: istfin.fetch_ratios(req))
+
+    async def fetch_body(
+        call: Callable[[], Awaitable[istfin.DisclosureDetail]],
+    ) -> istfin.DisclosureDetail:
+        async with istfin_semaphore:
+            return await call_istfin(call)
 
     @DBOS.step(name="qua_wiki_refresh_sources", retries_allowed=True)
     async def refresh_sources(symbols: list[str], data_family: str) -> int:
         db = create_hosted_async_engine(config.effective_worker_url(), poolclass=NullPool)
-        sources = SourceRefresher(db, enable_istfin=config.enable_istfin)
+        sources = SourceRefresher(
+            db,
+            enable_istfin=config.enable_istfin,
+            fetch_istfin_news=fetch_news,
+            fetch_istfin_ratios=fetch_ratios,
+        )
         use_istfin = SOURCE_PROVIDERS[data_family] == "istfin"
 
         async def refresh(symbol: str) -> str | None:
-            async def call() -> str | None:
+            async with istfin_semaphore if use_istfin else borsapy_semaphore:
                 deadline = asyncio.get_running_loop().time() + BACKGROUND_REFRESH_TIMEOUT_S
                 return await sources.refresh_subject(
                     symbol, data_family, deadline, actor_kind="fetcher"
                 )
-
-            if use_istfin:
-                return await call_istfin(call)
-            async with borsapy_semaphore:
-                return await call()
 
         try:
             with credentials.scoped(config.provider_credentials):
@@ -188,7 +200,7 @@ def register_refresh_workflow(config: HostedConfig) -> None:
                     raise result
             if data_family == "kap_disclosures":
                 with credentials.scoped(config.provider_credentials):
-                    await _refresh_material_bodies(config, db, call_istfin)
+                    await _refresh_material_bodies(config, db, fetch_body)
             return sum(result is None for result in results)
         finally:
             await db.dispose()

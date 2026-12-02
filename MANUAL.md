@@ -251,6 +251,28 @@ They are not shared memory.
 - Reports go to your channels through those services (your mail provider, Telegram). With `reply`
   on, the private chat paired with your Telegram bot can ask the agent questions.
 
+## Hosted BIST research
+
+Hosted research can use `data.market.bist_dossier` for a company's profile, financial
+statements, holders, corporate actions, recent KAP events, and valuation ratios when
+IstFin is enabled. The dossier reuses exact requests from a shared cache and refreshes
+missing or stale data within a bounded wait. It reports freshness and refresh errors.
+KAP filings can invalidate cached statements or corporate actions. The dossier
+includes any provider notes about corporate actions, including explanations for missing rows.
+
+Wiki news ingestion reads headlines and excerpts from configured RSS feeds and news
+sitemaps over HTTP. The default feeds are Foreks news and its news sitemap, Bloomberg HT,
+AA Ekonomi, OilPrice and CNBC-e. For Foreks article links it also reads the article page
+once to match companies and KAP IDs in the full text. It stores only the first 800
+characters. You can remove `wiki_news_fetch_bodies` and `wiki_article_model_profile` from
+existing configurations. Feeds previously crawled in full are refreshed from RSS on
+the first successful poll.
+
+The Catalyst Radar runs on `wiki_radar_cron` (Europe/Istanbul) after the morning and
+evening news cycles. `data.market.news_radar` searches its active multi-week themes,
+fresh 72-hour catalysts, and stored news. Set `wiki_radar_model_profile` to use a
+separate model. A null value uses `wiki_model_profile`.
+
 ## Configuration
 
 ### YAML configuration
@@ -264,10 +286,6 @@ uv run trading-r1 --config qua.yaml --env-file .env saas dev
 ```
 
 `saas dev` runs migrations, the API, and the worker with dev auth. In production, run `saas migrate`, `saas api`, and `saas worker` separately.
-
-Wiki news ingestion reads headlines and excerpts from the configured RSS feeds and news sitemaps over HTTP. The default feeds are Foreks news and its news sitemap, Bloomberg HT, AA Ekonomi, OilPrice and CNBC-e. For Foreks article links it also reads the article page once, over HTTP, to match companies and KAP IDs in the full text; only the first 800 characters are stored. You can remove `wiki_news_fetch_bodies` and `wiki_article_model_profile` from existing configurations. Feeds previously crawled in full are refreshed from RSS on the first successful poll.
-
-The catalyst radar runs on `wiki_radar_cron` (Europe/Istanbul) after the morning and evening news cycles. It curates active multi-week themes and fresh 72-hour catalysts into `data.market.news_radar`, which searches the radar and the stored wire coverage behind it. Set `wiki_radar_model_profile` to use a separate model; null uses `wiki_model_profile`.
 
 | YAML section | Configures |
 |---|---|

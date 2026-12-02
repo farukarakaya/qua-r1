@@ -207,7 +207,7 @@ class WikiStage1PostgresTests(unittest.IsolatedAsyncioTestCase):
         quarterly = annual.model_copy(update={"cadence": "quarterly", "periods": 1})
         annual_rows = [{"Item": "Krediler", "2025": 100, "2024": 90, "2023": 80, "2022": 70}]
         quarterly_rows = [{"Item": "Krediler", "2026Q3": 120}]
-        wiki = WikiService(self.worker, workspace_id=uuid4(), user_id=uuid4(), enable_istfin=False)
+        wiki = WikiService(self.worker, enable_istfin=False)
         async with self.worker.begin() as conn:
             await IngestionService().ingest_batch(
                 conn,

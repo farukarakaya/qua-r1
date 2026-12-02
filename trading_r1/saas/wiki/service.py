@@ -12,7 +12,6 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
 from datetime import date, datetime, time
 from typing import Any, Protocol
-from uuid import UUID
 
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
@@ -30,7 +29,7 @@ from trading_r1.saas.wiki.freshness import (
 from trading_r1.saas.wiki.ingestion import CoverageWindow, IngestBatch, IngestionService
 from trading_r1.saas.wiki.radar import prune_radar_view
 from trading_r1.tools.data import bist
-from trading_r1.tools.data.market import bist_data
+from trading_r1.tools.data.market import bist_data, istfin
 from trading_r1.tools.data.wiki_port import WikiPort
 
 _LOG = logging.getLogger(__name__)
@@ -118,10 +117,16 @@ class SourceRefresher:
         *,
         fetchers: Mapping[str, Callable[[str], Awaitable[IngestBatch]]] | None = None,
         enable_istfin: bool = True,
+        fetch_istfin_news: Callable[[istfin.NewsRequest], Awaitable[istfin.NewsOutput]]
+        | None = None,
+        fetch_istfin_ratios: Callable[[istfin.RatiosRequest], Awaitable[istfin.RatiosOutput]]
+        | None = None,
     ) -> None:
         self.worker_db = worker_db
         self.fetchers = fetchers or {}
         self.enable_istfin = enable_istfin
+        self.fetch_istfin_news = fetch_istfin_news
+        self.fetch_istfin_ratios = fetch_istfin_ratios
         self.ingestion = IngestionService()
 
     @asynccontextmanager
@@ -201,7 +206,10 @@ class SourceRefresher:
                 if remaining <= 0:
                     raise TimeoutError
                 return await adapters.fetch_istfin_kap_batch(
-                    key, timeout_s=remaining, cursor_state=coverage_row.get("cursor_state")
+                    key,
+                    fetch=self.fetch_istfin_news,
+                    timeout_s=remaining,
+                    cursor_state=coverage_row.get("cursor_state"),
                 )
             async with asyncio.timeout_at(deadline):
                 if fetch is not None:
@@ -213,7 +221,9 @@ class SourceRefresher:
                 if family == "daily_prices":
                     return await adapters.fetch_bist_prices_batch(key)
                 if family == "daily_ratios":
-                    return await adapters.fetch_istfin_ratios_batch(key)
+                    return await adapters.fetch_istfin_ratios_batch(
+                        key, fetch=self.fetch_istfin_ratios
+                    )
                 return await adapters.fetch_bist_statements_batch(
                     key,
                     financial_group=entity.get("financial_group"),
@@ -289,15 +299,10 @@ class WikiService(WikiPort):
         self,
         worker_db: AsyncEngine,
         *,
-        workspace_id: UUID | str,
-        user_id: UUID | str,
         fetchers: Mapping[str, Callable[[str], Awaitable[IngestBatch]]] | None = None,
-        refresh_timeout_s: float = 8,
         enable_istfin: bool = True,
     ) -> None:
         self.worker_db = worker_db
-        self.workspace_id, self.user_id = UUID(str(workspace_id)), UUID(str(user_id))
-        self.refresh_timeout_s = refresh_timeout_s
         self.enable_istfin = enable_istfin
         self.sources = SourceRefresher(
             worker_db,
@@ -506,16 +511,16 @@ class WikiService(WikiPort):
 
         now = utc_now()
         async with self.worker_db.connect() as conn:
-            view = await wiki_query.fetch_dossier_view(conn, key)
-            if view is None:
+            key, entity = await wiki_query.resolve_entity_key(conn, key)
+            if entity is None:
                 raise ToolError(
                     f"No company data available for {key}.", code="wiki_entity_unavailable"
                 )
-            key = view["entity"]["canonical_key"]
-            expected_hashes = wiki_query.dossier_params_hashes(key, view["entity"])
+            expected_hashes = wiki_query.dossier_params_hashes(key, entity)
             bundle = await wiki_query.read_entity_cache_bundle(
                 conn, key, expected_hashes=expected_hashes
             )
+            view = await wiki_query.fetch_dossier_view(conn, entity, bundle)
             coverage = await self.sources.coverage(conn, key)
         view["freshness"] = {
             dataset: asdict(_cache_fresh(bundle.get(dataset), dataset, now))
@@ -606,24 +611,10 @@ class WikiService(WikiPort):
         req = wiki_query.dossier_dataset_request(key, dataset, entity or {})
         if req is None:
             return
-        ticker = key.removeprefix("XIST:")
-        notes: list[str] = []
-        if dataset == "corporate_actions":
-            rows, notes = await bist.run(key, dataset, lambda _: bist_data._fetch_actions(ticker))
-            rows = rows[: req.limit]
-        else:
-            rows, _ = await bist.run(key, dataset, lambda bp: bist_data._fetch(bp, req, ticker))
-        if not rows:
-            raise ToolError(f"No {dataset} available for {key}.", code="wiki_provider_error")
-        payload = {
-            "dataset": dataset,
-            "symbol": key,
-            "rows": rows,
-            "notes": bist_data._dataset_notes(dataset, notes),
-        }
-        as_of = None
-        if dataset == "corporate_actions":
-            as_of = rows[0].get("Date")
+        result = await bist_data.fetch_bist_data(req, ticker=key.removeprefix("XIST:"), subject=key)
+        payload = result.payload
+        rows = payload["rows"]
+        as_of = rows[0].get("Date") if dataset == "corporate_actions" and rows else None
         await self._persist_tool_fetch(
             "data.market.bist",
             req.model_dump(mode="json"),

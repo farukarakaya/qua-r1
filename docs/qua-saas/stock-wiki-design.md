@@ -1,5 +1,9 @@
 # Qua stock research wiki
 
+> **Historical design.** This describes the original Stock Wiki proposal. See the
+> [hosted BIST research manual](../../MANUAL.md#hosted-bist-research) for the current
+> dossier, cache, and Catalyst Radar.
+
 **High-level design proposal**
 
 Qua should be able to answer “What changed at THYAO?” and “Which BIST companies reported a material margin change?” from the same body of evidence. The proposed server keeps dated facts, news events and short cited briefs across research sessions. It checks upstream sources only when the requested coverage is missing or too old. A later news crawler and periodic data fetcher can keep this same store current between questions.

@@ -409,8 +409,6 @@ class HostedResearchEngine:
             return wiki_scope(
                 WikiService(
                     self._worker_db,
-                    workspace_id=req.workspace_id,
-                    user_id=req.requested_by,
                     enable_istfin=req.enable_istfin,
                 )
             )

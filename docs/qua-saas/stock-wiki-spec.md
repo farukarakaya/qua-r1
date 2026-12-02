@@ -1,5 +1,9 @@
 # Qua stock research wiki: technical specification
 
+> **Historical specification.** This describes the original Stock Wiki proposal.
+> See the [hosted BIST research manual](../../MANUAL.md#hosted-bist-research) for the
+> current dossier, cache, and Catalyst Radar.
+
 This specification turns the [high-level design](stock-wiki-design.md) into an implementation-ready blueprint for hosted Qua SaaS (PostgreSQL + DBOS). It covers the `wiki` and `qua` database schemas, monotonic `commit_seq` ingestion, freshness and blast-radius rules, agent tools, selective brief generation, DBOS queues, and Stage 1-3 delivery.
 
 ## 1. Architecture and package boundaries

@@ -290,18 +290,11 @@ def _cached_rows(bundle: dict[str, Row], dataset: str) -> list[Row]:
 
 async def fetch_dossier_view(
     conn: AsyncConnection,
-    canonical_key: str,
-    *,
-    expected_hashes: Mapping[str, str] | None = None,
-) -> Row | None:
-    key, entity = await resolve_entity_key(conn, canonical_key)
-    if entity is None:
-        return None
-
-    if expected_hashes is None:
-        expected_hashes = dossier_params_hashes(key, entity)
-    bundle = await read_entity_cache_bundle(conn, key, expected_hashes=expected_hashes)
+    entity: Row,
+    bundle: dict[str, Row],
+) -> Row:
     profile = _cached_rows(bundle, "profile")
+    action_payload = bundle.get("corporate_actions", {}).get("payload") or {}
     observations = db.observations
     key_metrics = [
         json_row(row)
@@ -371,11 +364,10 @@ async def fetch_dossier_view(
         "balance_sheet": _cached_rows(bundle, "balance_sheet"),
         "cash_flow": _cached_rows(bundle, "cash_flow"),
         "corporate_actions": _cached_rows(bundle, "corporate_actions"),
+        "corporate_action_notes": action_payload.get("notes") or [],
         "holders": _cached_rows(bundle, "holders"),
         "events": event_rows,
         "source_revisions": revisions,
-        "freshness": {},
-        "refresh_errors": {},
     }
 
 

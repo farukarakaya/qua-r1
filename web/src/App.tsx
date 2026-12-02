@@ -51,6 +51,7 @@ import {
 } from "./lib/i18n.ts";
 import type { MessageKey } from "./lib/messages.ts";
 import { type AppRoute, navigateTo, parseRoute } from "./lib/router.ts";
+import { createSessionListLoader, type SessionListScope } from "./lib/session-list.ts";
 import type {
   AttachmentRef,
   AuthConfig,
@@ -60,6 +61,7 @@ import type {
   HostedEventFrame,
   IdeaLibrary,
   IdeaSummary,
+  LatestRunRef,
   PlanItemData,
   ReportPayload,
   RunRecord,
@@ -133,13 +135,11 @@ export function App() {
   });
 
   let streamAbort: AbortController | null = null;
-  let workspaceLoadGen = 0;
-  let sessionsPollGen = 0;
   let ideaLoadGen = 0;
   let sessionLoadGen = 0;
   let sourcesLoadGen = 0;
   let clarificationLoadGen = 0;
-  let loadedSessionsWid: string | null = null;
+  let loadedSessionsScope: SessionListScope | null = null;
   let pendingSubmission: { input: string; key: string } | undefined;
   let pendingFollowUp: { input: string; key: string } | undefined;
   let pendingRetry: { input: string; key: string } | undefined;
@@ -171,8 +171,8 @@ export function App() {
 
   function clearWorkspaceState() {
     resetSessionState();
-    loadedSessionsWid = null;
-    setSessions([]);
+    loadedSessionsScope = null;
+    sessionList.reset();
     setNewDraft("");
     setNewAttachments([]);
     setUploadingTarget(null);
@@ -246,6 +246,27 @@ export function App() {
 
   const currentWorkspace = createMemo(
     () => workspaces().find((w) => w.id === currentWorkspaceId()) ?? null,
+  );
+
+  const sidebarUserId = createMemo(() => user()?.id);
+  const sidebarWorkspaceId = createMemo(() =>
+    route().kind === "invite" ? null : currentWorkspaceId(),
+  );
+  const sidebarScope = createMemo<SessionListScope | null>(() => {
+    const userId = sidebarUserId();
+    const workspaceId = sidebarWorkspaceId();
+    return userId && workspaceId ? { userId, workspaceId } : null;
+  });
+  const sessionList = createSessionListLoader(
+    sidebarScope,
+    listSessions,
+    setSessions,
+    (error, reason) => {
+      if (reason === "load") loadedSessionsScope = null;
+      if (reason !== "poll" || (error instanceof ApiError && error.status === 401)) {
+        void handleUnauthorizedOrAccessLost(error);
+      }
+    },
   );
 
   createEffect(() => {
@@ -342,8 +363,8 @@ export function App() {
     }
   }
 
-  function syncSidebarLatestRun(sessionId: string, run: RunRecord) {
-    setSessions((prev) =>
+  function syncSidebarLatestRun(scope: SessionListScope | null, sessionId: string, run: LatestRunRef) {
+    sessionList.update(scope, (prev) =>
       prev.map((s) =>
         s.id === sessionId
           ? {
@@ -429,6 +450,7 @@ export function App() {
     abortStream();
     const ac = new AbortController();
     streamAbort = ac;
+    const scope = sidebarScope();
 
     void streamRunEvents({
       workspaceId,
@@ -462,13 +484,10 @@ export function App() {
             setSessionRuns((prev) =>
               prev.map((r) => (r.id === runId && r.status === "queued" ? { ...r, status: "running" } : r)),
             );
-            setSessions((prev) =>
-              prev.map((s) =>
-                s.id === sessionId && s.latest_run?.id === runId
-                  ? { ...s, latest_run: { ...s.latest_run, status: "running" } }
-                  : s,
-              ),
-            );
+            const latest = sessions().find((s) => s.id === sessionId)?.latest_run;
+            if (latest?.id === runId && latest.status === "queued") {
+              syncSidebarLatestRun(scope, sessionId, { ...latest, status: "running" });
+            }
           }
         } else if (frame.kind === "plan" && Array.isArray(frame.data.items)) {
           setLivePlanByRun((prev) => ({
@@ -489,19 +508,18 @@ export function App() {
         } else if (frame.kind === "done") {
           clarificationLoadGen += 1;
           clearClarification(runId);
+          void sessionList.refresh(scope, "completed");
           void (async () => {
             try {
-              const [detail, srcData, sessList] = await Promise.all([
+              const [detail, srcData] = await Promise.all([
                 getSession(workspaceId, sessionId),
                 getRunSources(workspaceId, runId).catch(() => null),
-                listSessions(workspaceId),
               ]);
               if (ac.signal.aborted) {
                 return;
               }
               setActiveSession(detail.session);
               setSessionRuns(detail.runs);
-              setSessions(sessList);
               if (srcData) {
                 sourcesLoadGen += 1;
                 setTrail({ sources: srcData.sources, publications: srcData.publications ?? [] });
@@ -550,6 +568,7 @@ export function App() {
     onCleanup(() => {
       window.removeEventListener("popstate", onPop);
       abortStream();
+      sessionList.reset();
     });
 
     void (async () => {
@@ -578,29 +597,15 @@ export function App() {
   });
 
   createEffect(() => {
-    const u = user();
-    const wid = currentWorkspaceId();
+    const scope = sidebarScope();
     const r = route();
     setIdeaId(null);
-    if (!u || !wid || r.kind === "invite") {
-      return;
+    if (loadedSessionsScope !== scope) {
+      loadedSessionsScope = scope;
+      sessionList.reset();
+      if (scope) void sessionList.refresh(scope, "load");
     }
-    if (loadedSessionsWid !== wid) {
-      loadedSessionsWid = wid;
-      const gen = ++workspaceLoadGen;
-      void listSessions(wid)
-        .then((list) => {
-          if (gen === workspaceLoadGen) {
-            setSessions(list);
-          }
-        })
-        .catch((err) => {
-          if (gen === workspaceLoadGen) {
-            loadedSessionsWid = null;
-            void handleUnauthorizedOrAccessLost(err);
-          }
-        });
-    }
+    if (!scope) return;
 
     if (r.kind === "session") {
       void hydrateSession(r.workspaceId, r.sessionId);
@@ -619,31 +624,12 @@ export function App() {
   );
 
   createEffect(() => {
-    const u = user();
-    const wid = currentWorkspaceId();
-    if (!u || !wid || !anyRunActive()) {
-      return;
-    }
-    const gen = ++sessionsPollGen;
+    const scope = sidebarScope();
+    if (!scope || !anyRunActive()) return;
     const timer = window.setInterval(() => {
-      void listSessions(wid)
-        .then((list) => {
-          if (gen === sessionsPollGen && wid === currentWorkspaceId()) {
-            setSessions(list);
-          }
-        })
-        .catch((err) => {
-          if (err instanceof ApiError && err.status === 401) {
-            markUnauthorized();
-          }
-        });
+      void sessionList.refresh(scope, "poll");
     }, 4000);
-    onCleanup(() => {
-      window.clearInterval(timer);
-      if (gen === sessionsPollGen) {
-        sessionsPollGen += 1;
-      }
-    });
+    onCleanup(() => window.clearInterval(timer));
   });
 
   async function onAuthenticated(auth: AuthResponse) {
@@ -653,6 +639,7 @@ export function App() {
 
   async function onSignOut() {
     abortStream();
+    sessionList.reset();
     await logout().catch(() => {});
     clearWorkspaceState();
     setUser(null);
@@ -756,6 +743,7 @@ export function App() {
 
   async function onDeleteSession(sessionId: string, title: string) {
     const w = currentWorkspace();
+    const scope = sidebarScope();
     if (!w || deletingSessionId()) {
       return;
     }
@@ -773,7 +761,8 @@ export function App() {
     setBannerError(null);
     try {
       await deleteSession(w.id, sessionId);
-      setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+      if (sidebarScope() !== scope) return;
+      sessionList.update(scope, (prev) => prev.filter((s) => s.id !== sessionId));
       const r = route();
       if (r.kind === "session" && r.sessionId === sessionId) {
         resetSessionState();
@@ -792,16 +781,18 @@ export function App() {
 
   async function onRenameSession(sessionId: string, title: string): Promise<boolean> {
     const w = currentWorkspace();
+    const scope = sidebarScope();
     if (!w) {
       return false;
     }
     setBannerError(null);
     try {
       const updated = await renameSession(w.id, sessionId, title);
+      if (sidebarScope() !== scope) return true;
       setActiveSession((prev) =>
         prev && prev.id === sessionId ? { ...prev, ...updated } : prev,
       );
-      setSessions((prev) =>
+      sessionList.update(scope, (prev) =>
         prev.map((s) => (s.id === sessionId ? { ...s, title: updated.title } : s)),
       );
       return true;
@@ -829,6 +820,7 @@ export function App() {
 
   async function onSubmitNewResearch() {
     const w = currentWorkspace();
+    const scope = sidebarScope();
     const q = newDraft().trim();
     if (!w || submitting() || uploadingTarget()) {
       return;
@@ -855,8 +847,9 @@ export function App() {
         idea_id: selectedIdeaId ?? undefined,
       });
       pendingSubmission = undefined;
-      if (currentWorkspaceId() === w.id && user()) {
-        loadedSessionsWid = null;
+      if (scope && sidebarScope() === scope) {
+        loadedSessionsScope = scope;
+        void sessionList.refresh(scope, "load");
         setNewDraft("");
         setNewAttachments([]);
         setIdeaId(null);
@@ -872,6 +865,7 @@ export function App() {
   async function onSubmitFollowUp() {
     const w = currentWorkspace();
     const s = activeSession();
+    const scope = sidebarScope();
     const q = followDraft().trim();
     if (!w || !s || submitting() || uploadingTarget()) {
       return;
@@ -898,7 +892,7 @@ export function App() {
         idea_id: selectedIdeaId ?? undefined,
       });
       pendingFollowUp = undefined;
-      if (currentWorkspaceId() !== w.id || activeSession()?.id !== s.id || !user()) {
+      if (sidebarScope() !== scope || activeSession()?.id !== s.id) {
         return;
       }
       setFollowDraft("");
@@ -910,7 +904,7 @@ export function App() {
         }
         return [...prev, res.run];
       });
-      syncSidebarLatestRun(s.id, res.run);
+      syncSidebarLatestRun(scope, s.id, res.run);
       setEvents([]);
       startRunStream(w.id, s.id, res.run.id);
     } catch (err) {
@@ -922,6 +916,7 @@ export function App() {
 
   async function onCancelRun(runId: string) {
     const w = currentWorkspace();
+    const scope = sidebarScope();
     if (!w) {
       return;
     }
@@ -929,8 +924,9 @@ export function App() {
     setComposerError(null);
     try {
       const updated = await cancelRun(w.id, runId);
+      if (sidebarScope() !== scope) return;
       setSessionRuns((prev) => prev.map((r) => (r.id === runId ? updated : r)));
-      syncSidebarLatestRun(updated.session_id, updated);
+      syncSidebarLatestRun(scope, updated.session_id, updated);
     } catch (err) {
       reportActionError(err, "app.cancelFailed", true);
     } finally {
@@ -968,6 +964,7 @@ export function App() {
   async function onRetryRun(runId: string) {
     const w = currentWorkspace();
     const s = activeSession();
+    const scope = sidebarScope();
     if (!w || !s || actionBusyRunId()) {
       return;
     }
@@ -980,7 +977,7 @@ export function App() {
     try {
       const res = await retryRun(w.id, runId, pendingRetry.key);
       pendingRetry = undefined;
-      if (currentWorkspaceId() !== w.id || activeSession()?.id !== s.id || !user()) {
+      if (sidebarScope() !== scope || activeSession()?.id !== s.id) {
         return;
       }
       setSessionRuns((prev) => {
@@ -989,7 +986,7 @@ export function App() {
         }
         return [...prev, res.run];
       });
-      syncSidebarLatestRun(s.id, res.run);
+      syncSidebarLatestRun(scope, s.id, res.run);
       setEvents([]);
       startRunStream(w.id, s.id, res.run.id);
     } catch (err) {

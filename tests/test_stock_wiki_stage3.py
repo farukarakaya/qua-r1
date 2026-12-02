@@ -597,8 +597,7 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row["source_revision_id"] for row in candidates], expected_ids)
         self.assertEqual([row["id"] for row in articles], expected_ids)
 
-        workspace, user, _ = self._provision("radar")
-        service = WikiService(self.worker, workspace_id=workspace, user_id=user)
+        service = WikiService(self.worker)
         spec = next(spec for spec in WIKI_SPECS if spec.name == "data_market_news_radar")
         cache = FetchCache()
         with wiki_scope(service), source_scope(cache):

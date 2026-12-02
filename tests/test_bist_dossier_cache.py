@@ -336,6 +336,66 @@ class DisclosureInvalidationTests(unittest.TestCase):
 
 
 class BistDossierTests(unittest.IsolatedAsyncioTestCase):
+    async def test_notes_only_actions_are_cached_and_shown_in_the_dossier(self) -> None:
+        key = "XIST:LILAK"
+        entity = {"id": uuid4(), "canonical_key": key}
+        now = datetime(2026, 12, 2, 12, tzinfo=UTC)
+        bundle = {
+            dataset: {"payload": {"rows": []}, "fetched_at": now, "invalidated_at": None}
+            for dataset in query.dossier_params_hashes(key, entity)
+            if dataset != "corporate_actions"
+        }
+        conn = Mock(execute=AsyncMock(return_value=Mock(mappings=Mock(return_value=[]))))
+
+        @asynccontextmanager
+        async def connect():
+            yield conn
+
+        conn.begin = connect
+        dossier = WikiService(Mock(connect=connect, begin=connect), enable_istfin=False)
+
+        @asynccontextmanager
+        async def lock(_key, _deadline):
+            yield conn
+
+        async def read_bundle(_conn, _key, *, expected_hashes):
+            return {dataset: bundle[dataset] for dataset in expected_hashes if dataset in bundle}
+
+        async def write_cache(_conn, *, dataset, payload, fetched_at, **_kwargs):
+            bundle[dataset] = {
+                "payload": payload,
+                "fetched_at": fetched_at,
+                "invalidated_at": None,
+            }
+
+        note = "The provider omitted an action with an unresolved date."
+        request = bist_data.BistDataRequest(dataset="corporate_actions", symbol=key)
+        with (
+            patch.object(service, "utc_now", return_value=now),
+            patch.object(query, "resolve_entity_key", AsyncMock(return_value=(key, entity))),
+            patch.object(
+                query, "read_entity_cache_bundle", AsyncMock(side_effect=read_bundle)
+            ) as read,
+            patch.object(
+                query, "upsert_dataset_cache", AsyncMock(side_effect=write_cache)
+            ) as write,
+            patch.object(dossier.sources, "refresh_lock", lock),
+            patch.object(bist_data.bist, "run", AsyncMock(return_value=([], [note]))),
+        ):
+            direct = await bist_data.SPEC.handler(request)
+            with wiki_scope(dossier):
+                result = await wiki.WIKI_SPECS[0].handler(wiki.DossierRequest(symbol=key))
+            view = result.payload
+
+        self.assertEqual(view["corporate_actions"], [])
+        self.assertEqual(view["corporate_action_notes"], direct.payload["notes"])
+        self.assertIn(note, view["corporate_action_notes"])
+        self.assertTrue(view["freshness"]["corporate_actions"]["fresh"])
+        self.assertEqual(view["refresh_errors"], {})
+        self.assertEqual(write.await_args.kwargs["payload"], direct.payload)
+        self.assertIsNone(write.await_args.kwargs["as_of"])
+        self.assertEqual(read.await_count, 3)  # Two refresh checks and one final read.
+
     async def test_dossier_tool_pins_citations_and_resolves_bare_tickers(self) -> None:
         self.assertEqual(adapters.bist_key("LILAK"), "XIST:LILAK")
         self.assertEqual(adapters.bist_key("LILAK.IS"), "XIST:LILAK")
@@ -374,7 +434,7 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
         now = datetime(2026, 12, 2, tzinfo=UTC)
         fresh = {"fetched_at": now, "invalidated_at": None}
         bundle = {dataset: fresh for dataset in ("income_statement", "balance_sheet")}
-        service = WikiService(Mock(), workspace_id=uuid4(), user_id=uuid4(), enable_istfin=True)
+        service = WikiService(Mock())
         expected_hashes = query.dossier_params_hashes("XIST:LILAK", {})
         missing = service._missing_datasets(bundle, {}, now, False, expected_hashes)
         self.assertIn("profile", missing)
@@ -387,7 +447,7 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
         key = "XIST:LILAK"
         worker_db = Mock()
         worker_db.connect = lambda: _ConnectionContext()
-        wiki = WikiService(worker_db, workspace_id=uuid4(), user_id=uuid4(), enable_istfin=False)
+        wiki = WikiService(worker_db, enable_istfin=False)
         locked = False
         profile_started = False
         profile_cancelled = False
@@ -476,7 +536,7 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
         }
         worker_db = Mock()
         worker_db.connect = lambda: _ConnectionContext()
-        service = WikiService(worker_db, workspace_id=uuid4(), user_id=uuid4(), enable_istfin=False)
+        service = WikiService(worker_db, enable_istfin=False)
         with (
             patch.object(query, "resolve_entity_key", AsyncMock(return_value=(key, entity))),
             patch.object(query, "read_entity_cache_bundle", AsyncMock(return_value={})),
@@ -515,7 +575,7 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
 
         worker_db = Mock()
         worker_db.connect = lambda: _ConnectionContext()
-        wiki = WikiService(worker_db, workspace_id=uuid4(), user_id=uuid4())
+        wiki = WikiService(worker_db)
         persist = AsyncMock()
         with (
             patch.object(query, "resolve_entity_key", AsyncMock(return_value=(key, entity))),
@@ -550,7 +610,7 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
 
         worker_db = Mock()
         worker_db.connect = lambda: _ConnectionContext()
-        wiki = WikiService(worker_db, workspace_id=uuid4(), user_id=uuid4())
+        wiki = WikiService(worker_db)
         persist = AsyncMock()
         with (
             patch.object(query, "resolve_entity_key", AsyncMock(return_value=(key, entity))),
@@ -614,7 +674,7 @@ class IstfinPacingTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(jobs._retry_after_seconds(ToolError("rate limited")), 1.1)
 
-    async def test_istfin_refresh_does_not_retry_before_a_long_retry_after(self) -> None:
+    async def _run_refresh(self, family: str, responses: list) -> tuple:
         registered = {}
 
         def register(**options):
@@ -624,55 +684,105 @@ class IstfinPacingTests(unittest.IsolatedAsyncioTestCase):
 
             return decorate
 
-        refresh = AsyncMock(
-            side_effect=ToolError("IstFin rate limit reached. Retry after 9 seconds.")
-        )
-        sources = Mock(refresh_subject=refresh)
+        @asynccontextmanager
+        async def lock(_self, _key, _deadline):
+            yield Mock(begin=_ConnectionContext)
+
+        fetch = AsyncMock(side_effect=responses)
+        record = AsyncMock()
+        ingest = AsyncMock()
         database = Mock(dispose=AsyncMock())
+        fetch_name = "fetch_news" if family == "kap_disclosures" else "fetch_ratios"
         with (
             patch.object(jobs.DBOS, "step", side_effect=register),
             patch.object(jobs.DBOS, "workflow", side_effect=register),
             patch.object(jobs, "create_hosted_async_engine", return_value=database),
-            patch.object(jobs, "SourceRefresher", return_value=sources),
+            patch.object(service.SourceRefresher, "refresh_lock", lock),
+            patch.object(service.SourceRefresher, "coverage", AsyncMock(return_value={})),
+            patch.object(service.IngestionService, "ingest_batch", ingest),
+            patch.object(service.IngestionService, "record_coverage_failure", record),
+            patch.object(query, "resolve_entity_key", AsyncMock(return_value=("XIST:TEST", None))),
+            patch.object(istfin, fetch_name, fetch),
             patch.object(jobs, "_refresh_material_bodies", AsyncMock(return_value=0)),
             patch.object(jobs.asyncio, "sleep", AsyncMock()) as sleep,
         ):
-            jobs.register_refresh_workflow(HostedConfig(database_url="postgresql://test"))
-            with self.assertRaisesRegex(ToolError, "Retry after 9 seconds"):
-                await registered["qua_wiki_refresh_sources"](["XIST:TEST"], "kap_disclosures")
-
-        self.assertEqual(refresh.await_count, 1)
-        sleep.assert_not_awaited()
+            jobs.register_refresh_workflow(
+                HostedConfig(database_url="postgresql://test", enable_istfin=True)
+            )
+            count = await registered["qua_wiki_refresh_sources"](["XIST:TEST"], family)
         database.dispose.assert_awaited_once()
+        return count, fetch, sleep, record, ingest
 
-    async def test_istfin_refresh_paces_calls_and_retries_once_on_rate_limit(self) -> None:
-        registered = {}
+    @staticmethod
+    def _kap_page(disclosure_id: int, next_cursor: int | None) -> istfin.NewsOutput:
+        return istfin.NewsOutput(
+            items=[
+                istfin.Disclosure(
+                    id=disclosure_id,
+                    title="Company disclosure",
+                    type="ODA",
+                    published_at="2026-12-02",
+                    symbols=["XIST:TEST"],
+                    is_update=False,
+                    is_correction=False,
+                )
+            ],
+            next_cursor=next_cursor,
+            coverage=istfin.Coverage(narrowed=False),
+        )
 
-        def register(**options):
-            def decorate(function):
-                registered[options["name"]] = function
-                return function
-
-            return decorate
-
-        refresh = AsyncMock(side_effect=[ToolError("rate", code="istfin_rate_limit"), None])
-        sources = Mock(refresh_subject=refresh)
-        database = Mock(dispose=AsyncMock())
-        with (
-            patch.object(jobs.DBOS, "step", side_effect=register),
-            patch.object(jobs.DBOS, "workflow", side_effect=register),
-            patch.object(jobs, "create_hosted_async_engine", return_value=database),
-            patch.object(jobs, "SourceRefresher", return_value=sources),
-            patch.object(jobs, "_refresh_material_bodies", AsyncMock(return_value=0)),
-            patch.object(jobs.asyncio, "sleep", AsyncMock()) as sleep,
-        ):
-            jobs.register_refresh_workflow(HostedConfig(database_url="postgresql://test"))
-            count = await registered["qua_wiki_refresh_sources"](["XIST:TEST"], "kap_disclosures")
+    async def test_istfin_retries_the_rate_limited_kap_page_with_its_cursor(self) -> None:
+        rate_limit = ToolError("Retry after 2 seconds.", code="istfin_rate_limit")
+        count, fetch, sleep, record, ingest = await self._run_refresh(
+            "kap_disclosures", [self._kap_page(101, 10), rate_limit, self._kap_page(102, None)]
+        )
 
         self.assertEqual(count, 1)
-        self.assertEqual(refresh.await_count, 2)
-        sleep.assert_any_await(1.1)
-        database.dispose.assert_awaited_once()
+        self.assertEqual([call.args[0].cursor for call in fetch.await_args_list], [None, 10, 10])
+        self.assertEqual(sleep.await_count, 2)
+        self.assertAlmostEqual(sleep.await_args_list[0].args[0], 1.1, delta=0.1)
+        self.assertAlmostEqual(sleep.await_args_list[1].args[0], 2.0, delta=0.1)
+        record.assert_not_awaited()
+        ingest.assert_awaited_once()
+        batch = ingest.await_args.args[1]
+        self.assertEqual({r.external_id for r in batch.source_revisions}, {"101", "102"})
+        self.assertIsNone(batch.coverage.error_code)
+
+    async def test_istfin_keeps_partial_kap_pages_when_a_rate_limit_cannot_be_retried(self) -> None:
+        rate_limit = ToolError("Retry after 9 seconds.", code="istfin_rate_limit")
+        count, fetch, sleep, record, ingest = await self._run_refresh(
+            "kap_disclosures", [self._kap_page(101, 10), rate_limit]
+        )
+
+        self.assertEqual(count, 0)
+        self.assertEqual([call.args[0].cursor for call in fetch.await_args_list], [None, 10])
+        sleep.assert_awaited_once()  # Pacing between pages, without a rate-limit retry.
+        record.assert_not_awaited()
+        ingest.assert_awaited_once()
+        batch = ingest.await_args.args[1]
+        self.assertEqual([r.external_id for r in batch.source_revisions], ["101"])
+        self.assertEqual(batch.coverage.cursor_state["next_cursor"], 10)
+        self.assertEqual(batch.coverage.error_code, "istfin_rate_limit")
+
+    async def test_istfin_persists_final_ratios_failure_once(self) -> None:
+        for code, message, attempts in (
+            ("istfin_rate_limit", "Retry after 9 seconds.", 1),
+            ("istfin_quota", "Retry after 2 seconds.", 1),
+            ("istfin_rate_limit", "Rate limited.", 2),
+        ):
+            with self.subTest(code=code, message=message):
+                count, fetch, sleep, record, ingest = await self._run_refresh(
+                    "daily_ratios", [ToolError(message, code=code) for _ in range(attempts)]
+                )
+
+                self.assertEqual(count, 0)
+                self.assertEqual(fetch.await_count, attempts)
+                self.assertEqual(sleep.await_count, attempts - 1)
+                if attempts > 1:
+                    self.assertAlmostEqual(sleep.await_args.args[0], 1.1, delta=0.1)
+                record.assert_awaited_once()
+                self.assertEqual(record.await_args.kwargs["error_code"], code)
+                ingest.assert_not_awaited()
 
     def test_hosted_config_accepts_retired_wiki_keys(self) -> None:
         cfg = HostedConfig.from_env(

@@ -47,6 +47,7 @@ class DossierOutput(Output):
     balance_sheet: list[Row]
     cash_flow: list[Row]
     corporate_actions: list[Row]
+    corporate_action_notes: list[str] = Field(default_factory=list)
     holders: list[Row]
     events: Annotated[list[Row], hint(rows=12)]
     source_revisions: list[Row]

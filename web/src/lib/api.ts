@@ -151,9 +151,13 @@ export async function listWorkspaces(): Promise<Workspace[]> {
   return data.workspaces;
 }
 
-export async function listSessions(workspaceId: string): Promise<SessionSummary[]> {
+export async function listSessions(
+  workspaceId: string,
+  signal?: AbortSignal,
+): Promise<SessionSummary[]> {
   const data = await apiJson<{ sessions: SessionSummary[] }>(
     `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/sessions?limit=50`,
+    { signal },
   );
   return data.sessions;
 }

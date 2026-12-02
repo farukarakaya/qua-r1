@@ -3,12 +3,14 @@
 Launch an invite-only web workspace for small BIST research teams. An analyst asks a company research question, follows the run live, and returns to a saved report with citations. Each team has its own workspace. FastAPI handles identity and workspace access, PostgreSQL stores the research record, and DBOS runs research in a separate Python worker.
 
 - [Data model and entity relationship diagram](data-model.md)
-- [Stock research wiki design](stock-wiki-design.md)
-- [Stock research wiki technical spec](stock-wiki-spec.md)
+- [Hosted BIST research and Catalyst Radar](../../MANUAL.md#hosted-bist-research)
 - [Custom analyst, reader and wiki model profiles](../custom-model-endpoints.md#separate-hosted-analyst-and-wiki-models)
 - [Interactive workspace preview](workspace-preview.html)
 - [System architecture](#3-system-architecture)
 - [Request, execution, and replay](#5-request-execution-and-replay)
+
+Historical Stock Wiki references include the [design](stock-wiki-design.md),
+[technical spec](stock-wiki-spec.md), and [architecture diagram](stock-wiki-architecture.html).
 
 ## 1. Pilot experience and scope
 

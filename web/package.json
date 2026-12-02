@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "check": "tsc --noEmit",
-    "test": "node --test src/lib/markdown.test.ts src/lib/api.test.ts src/lib/router.test.ts src/lib/i18n.test.ts src/lib/attachments.test.ts src/lib/feedback.test.ts"
+    "test": "node --test src/lib/markdown.test.ts src/lib/api.test.ts src/lib/router.test.ts src/lib/i18n.test.ts src/lib/attachments.test.ts src/lib/feedback.test.ts src/lib/session-list.test.ts"
   },
   "dependencies": {
     "firebase": "^13.4.0",

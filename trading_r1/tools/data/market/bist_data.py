@@ -309,6 +309,28 @@ def _fetch(bp: Any, req: BistDataRequest, ticker: str | None) -> tuple[list[dict
     return _rows({"isin": data} if dataset == "isin" else data, req.limit), source
 
 
+async def fetch_bist_data(req: BistDataRequest, *, ticker: str | None, subject: str) -> Result:
+    """Fetch a resolved BIST request from its provider."""
+    dataset = req.dataset
+    notes = []
+    if dataset == "corporate_actions":
+        rows, notes = await bist.run(subject, dataset, lambda _: _fetch_actions(ticker))
+        rows, source = rows[: req.limit], _IS
+    else:
+        rows, source = await bist.run(subject, dataset, lambda bp: _fetch(bp, req, ticker))
+    if not rows and not notes:
+        raise ToolError(f"No {dataset} available from {source} for {subject}.")
+    return Result(
+        BistDataOutput(
+            dataset=dataset,
+            symbol=subject if ticker else None,
+            rows=rows,
+            notes=_dataset_notes(dataset, notes),
+        ),
+        Provenance(source=source, subject=subject, view=dataset),
+    )
+
+
 async def _handler(req: BistDataRequest) -> Result:
     dataset = req.dataset
     allowed = {"dataset"}
@@ -336,7 +358,6 @@ async def _handler(req: BistDataRequest) -> Result:
     subject = f"XIST:{ticker}" if ticker else "BIST"
     if dataset == "disclosure":
         subject = f"KAP {req.disclosure_id}"
-    notes = []
     port = current_wiki_port()
     if port is not None and dataset in _CACHEABLE_DATASETS and req.symbol:
         cached = await port.read_cached_fetch("data.market.bist", req.model_dump(mode="json"))
@@ -345,18 +366,7 @@ async def _handler(req: BistDataRequest) -> Result:
                 BistDataOutput.model_validate(cached),
                 Provenance(source=_source_label(dataset), subject=subject, view=dataset),
             )
-    if dataset == "corporate_actions":
-        rows, notes = await bist.run(subject, dataset, lambda _: _fetch_actions(ticker))
-        rows, source = rows[: req.limit], _IS
-    else:
-        rows, source = await bist.run(subject, dataset, lambda bp: _fetch(bp, req, ticker))
-    if not rows and not notes:
-        raise ToolError(f"No {dataset} available from {source} for {subject}.")
-    notes = _dataset_notes(dataset, notes)
-    result = Result(
-        BistDataOutput(dataset=dataset, symbol=subject if ticker else None, rows=rows, notes=notes),
-        Provenance(source=source, subject=subject, view=dataset),
-    )
+    result = await fetch_bist_data(req, ticker=ticker, subject=subject)
     if port is not None:
         await port.record_tool_fetch(
             "data.market.bist", req.model_dump(mode="json"), result.payload
