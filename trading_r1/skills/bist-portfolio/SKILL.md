@@ -51,10 +51,9 @@ requires_tools:
      Test hard-currency or offshore earners (e.g. ENKAI, CCOLA, or refiners in XKMYA) and exporters
      with FX revenues and predominantly TRY costs. Check margins, FX debt, and pricing power
      before applying these hypotheses.
-   - When `data_market_news_radar` is available, call it during macro framing for stored sector
-     and policy catalysts before running open web searches. Explicitly flag sharp FX reserve
-     drops or funding-rate shifts from `data_macro_turkey` when calling the regime. Use news
-     radar for dated leads, then verify the underlying source.
+   - A single `data_market_news_radar` call during macro framing can surface recent policy
+     shocks. Verify the underlying sources for any leads you use. Flag sharp FX reserve drops
+     or funding-rate shifts from `data_macro_turkey` when calling the regime.
    - Compare expected annualized USD equity returns at current valuations with the closest
      Turkish USD Eurobond yield and US Treasury yield. Check the real TRY deposit rate separately
      as a local ex-post hurdle, not as a USD return. Explain what would change the sector weights.
@@ -63,9 +62,11 @@ requires_tools:
    the mandate (roughly 10x to 20x one position's USD size, e.g. $0.15m to $0.25m/day for a
    $100k sleeve; do not impose an arbitrary $1m/day floor that drops smaller compounders). Set a
    positive P/E or EV/EBITDA floor for profitable-stock screens. Do not rely only on
-   `sort_by="market_cap_usd"`, which ranks smaller names last. Follow `next_cursor` if unseen
-   matches could change the shortlist. Distinguish matched, returned and examined names; unseen
-   matches are not rejects.
+   `sort_by="market_cap_usd"`, which ranks smaller names last. On universe screens, follow
+   `next_cursor` until `unseen=0` unless the mandate explicitly bounds coverage. Include a
+   `matched / returned / examined` coverage line for each screen. For each screen used to build
+   the shortlist, rank every returned name, explicitly reject it with a reason, or list it as
+   unexamined.
    - Run a dedicated **small/mid-cap operating-company screen** (e.g. `market_cap_usd_min=30`,
      `market_cap_usd_max=750`, positive `ev_ebitda_min`/`ev_ebitda_max`, `roe_min`, `pe_min`)
      **without** forecast-only filters (`net_margin_min`, `net_income_growth_min`,
@@ -80,7 +81,8 @@ requires_tools:
      company fundamentals. Do not exclude a sector just because it lagged historically.
 4. **Verify the shortlist (keep research lean).** Narrow the shortlist before pulling filings.
    If `data_market_bist_dossier` is available in the session, start with it before calling
-   individual `data_market_bist` datasets.
+   individual `data_market_bist` datasets. `data_market_news_radar` is optional when the dossier's
+   KAP and news events already cover recent company catalysts.
    If `search_docs` is available, search for candidates and metrics, then `read_doc` and cite the
    relevant pages. Verify dates and
    primary figures with `data_market_bist` financial statements (`income_statement` and
@@ -117,9 +119,10 @@ requires_tools:
      in the compute calls. Never pass the FX pair, index or benchmark returns as holdings.
    - Call `compute_risk_correlation` with USD closes by holding and report the key pairwise
      USD correlations (highest and lowest pairs, or domestic TRY vs hard-currency clusters).
-     Run `compute_risk_drawdown` on each USD price path (with the shared dates) and on the
-     proposed portfolio's returns (passing the same aligned `dates` directly for peak/trough
-     dates).
+     Run `compute_risk_drawdown` on every ranked name's USD price path with the shared dates.
+     Fill every drawdown cell with the result or flag the data gap and explain the failed check.
+     Run it on the proposed portfolio's returns too, passing the aligned `dates` for peak and
+     trough dates.
    - Run `compute_portfolio_optimization` with `method="risk_parity"` (or another justified
      long-only baseline) on the USD stock series. For proposed, equal-weight and risk-budgeted
      weights, use `compute_portfolio_decomposition` with the same prices and the aligned
@@ -127,16 +130,21 @@ requires_tools:
    - Feed each decomposition's `returns` (and `returns(wealth)` for a buy-and-hold USD wealth
      path so buy-and-hold volatility is also computed) to `compute_portfolio_performance`, with
      the USD `benchmark_returns` and same `periods_per_year`. Use a consistent USD risk-free
-     assumption and label it. Compare cumulative return, annualized return/volatility and max
-     drawdown. Also report XU100 USD price performance on the same dates and check a recent
+     assumption and label it. Quote per-name historical returns as point-to-point `cagr` using
+     the first and last USD levels and elapsed years. If you include `annual_return`, label it
+     as an arithmetic annualized mean. Compare cumulative return, annualized return/volatility
+     and max drawdown. Also report XU100 USD price performance on the same dates and check a recent
      sub-window (e.g. 1 to 2 years). Explicitly note hindsight and survivorship bias on
      multi-year backtests: these are fixed-weight historical estimates, not forecasts. If
      alignment or USD math fails, state the gap and do not present untested weights as
      quantitatively sized.
 6. **Check Turkey-specific adjustments before publishing.**
-   - **TMS 29 vs BRSA:** Separate nominal BRSA bank statements (`financial_group="UFRS"`)
-     from industrial/retail statements that apply TMS 29. Check the actual reporting period
-     and basis; do not rank their raw ROE or P/E together without explaining the gap.
+   - **TMS 29 vs BRSA:** Exclude BRSA-nominal banks from TMS 29 industrial and commercial
+     rankings. Explain the comparability gap between nominal bank figures and industrial and
+     commercial figures adjusted to period-end purchasing power. Rank banks in a separate nominal
+     section only when the user explicitly asks about banks. Check the reporting period and basis.
+   - **Red flags:** State which audit opinions, related-party disclosures, and KAP/SPK sanctions
+     checks were verified and which are missing.
    - **Dividends:** Do not cite `data_market_bist_screen`'s `dividend_yield` as current yield
      (it is prior reported-year yield and stale vs current price). Use `ttm_dividend_yield` from
      `data_market_bist_dossier` or call `data_market_bist` with `dataset="corporate_actions"` for
@@ -160,6 +168,7 @@ requires_tools:
 
 In the final report, show which sectors you over- or underweight and why, citing the REER trend,
 sector FX betas, and the Turkish USD Eurobond hurdle used in that decision. Flag any unavailable
-inputs. Close with the measured USD portfolio and benchmark window, a portfolio table showing
-reference TRY quotes, the USD/TRY rate, target weights, USD sizes (use `calc`) and risk shares,
-key USD correlations, concentration and downside tradeoffs, and evidence that would change sizing.
+inputs. Keep the ranked list central. Show the measured USD and benchmark window, key USD
+correlations, concentration and downside tradeoffs. Reserve full dollar allocation tables for
+explicit sizing requests. For those requests, show reference TRY quotes, the USD/TRY rate,
+target weights, USD sizes (use `calc`), risk shares, and evidence that would change sizing.

@@ -35,9 +35,13 @@ _DESCRIPTION = (
     "Return and risk decomposition of a fixed-weight portfolio. Pass prices as a map of "
     "name to price series (`closes` per holding) and "
     "weights as a map of name to weight (scaled to unit gross exposure; negative = short). Returns "
-    "the portfolio's annualized return and volatility, each holding's contribution to return "
-    "and to risk, the diversification ratio, and the portfolio return series (`returns`) to "
-    "chain into performance, var or drawdown." + ALIGNMENT_NOTE
+    "arithmetic annualized return, CAGR, cumulative return, volatility, each holding's "
+    "contribution to return and risk, the diversification ratio, and the portfolio return "
+    "series (`returns`) to chain into performance, var or drawdown." + ALIGNMENT_NOTE
+)
+_ANNUAL_RETURN_DESCRIPTION = (
+    "Annualized arithmetic mean. Volatility can make this exceed CAGR by roughly half the "
+    "annualized variance. Use CAGR when quoting compound annual return."
 )
 
 
@@ -62,14 +66,19 @@ class DecompositionRequest(BaseModel):
 class Holding(BaseModel):
     name: Code
     weight: Fraction
-    annual_return: Fraction
+    annual_return: Fraction = Field(description=_ANNUAL_RETURN_DESCRIPTION)
+    cagr: Fraction = Field(description="Geometric annualized return over the aligned periods.")
+    cumulative_return: Fraction = Field(description="Compound return over the aligned periods.")
     annual_volatility: Fraction
     return_contribution: Fraction
     risk_contribution: Fraction = None  # undefined for a riskless book
 
 
 class DecompositionOutput(Output):
-    annual_return: Fraction
+    annual_return: Fraction = Field(description=_ANNUAL_RETURN_DESCRIPTION)
+    cagr: Fraction = Field(description="Geometric annualized return over the aligned periods.")
+    cumulative_return: Fraction = Field(description="Compound return over the aligned periods.")
+    rebalancing: Code = "daily_fixed_weight"
     annual_volatility: Fraction
     weighted_avg_volatility: Fraction
     diversification_ratio: Number = None  # long-only books
@@ -77,6 +86,13 @@ class DecompositionOutput(Output):
     returns: Annotated[list[Fraction], hint(hidden=True)]
     periods_per_year: Number
     n_periods: Count
+
+
+def _compound_returns(returns: np.ndarray, periods_per_year: float) -> dict[str, float]:
+    with np.errstate(over="ignore", invalid="ignore"):
+        growth = np.prod(1 + returns)
+        cagr = growth ** (periods_per_year / returns.size) - 1 if growth > 0 else -1.0
+    return {"cagr": float(cagr), "cumulative_return": float(growth - 1)}
 
 
 def compute_decomposition(req: DecompositionRequest) -> dict[str, Any]:
@@ -91,6 +107,7 @@ def compute_decomposition(req: DecompositionRequest) -> dict[str, Any]:
     weighted_vol = float(w @ vols)
     return {
         "annual_return": float(w @ mu),
+        **_compound_returns(port, req.periods_per_year),
         "annual_volatility": port_vol,
         "weighted_avg_volatility": weighted_vol,
         "diversification_ratio": (weighted_vol / port_vol if port_vol and (w >= 0).all() else None),
@@ -99,6 +116,7 @@ def compute_decomposition(req: DecompositionRequest) -> dict[str, Any]:
                 "name": k,
                 "weight": float(w[i]),
                 "annual_return": float(mu[i]),
+                **_compound_returns(r[i], req.periods_per_year),
                 "annual_volatility": float(vols[i]),
                 "return_contribution": float(w[i] * mu[i]),
                 "risk_contribution": None if rc is None else float(rc[i]),

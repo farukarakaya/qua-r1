@@ -111,6 +111,29 @@ class BistPortfolioTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("300 values", result.text)
         self.assertLess(len(result.text), 400)
 
+    async def test_decomposition_distinguishes_arithmetic_and_compound_returns(self):
+        result = await dispatch(
+            "compute_portfolio_decomposition",
+            {
+                "prices": {"A": [100, 180, 90], "B": [100, 150, 90]},
+                "weights": {"A": 1, "B": 1},
+                "periods_per_year": 4,
+            },
+            registry=catalog_tool_registry(),
+        )
+        self.assertTrue(result.ok, result.text)
+        portfolio = result.payload
+        self.assertEqual(portfolio["rebalancing"], "daily_fixed_weight")
+        holdings = {holding["name"]: holding for holding in portfolio["holdings"]}
+        for output, arithmetic, growth in (
+            (portfolio, 0.4, 1.65 * 0.55),
+            (holdings["A"], 0.6, 0.9),
+            (holdings["B"], 0.2, 0.9),
+        ):
+            self.assertAlmostEqual(output["annual_return"], arithmetic)
+            self.assertAlmostEqual(output["cagr"], growth**2 - 1)
+            self.assertAlmostEqual(output["cumulative_return"], growth - 1)
+
     async def test_usd_calculation_chains_aligned_prices_to_risk_and_benchmark(self):
         registry = catalog_tool_registry()
         session = ToolSessionState()

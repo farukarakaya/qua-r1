@@ -84,7 +84,7 @@ class BistScreenRequest(BaseModel):
             "sort high to low. Missing values last."
         ),
     )
-    limit: int = Field(25, ge=1, le=50)
+    limit: int = Field(25, ge=1, le=100)
     cursor: str | None = Field(
         None, max_length=64, description="Use a non-null next_cursor from this turn on its own."
     )
@@ -131,7 +131,7 @@ class BistScreenOutput(Output):
     unseen: Count = Field(description="Matched rows not returned yet.")
     truncated: bool = Field(description="Whether matched rows remain unseen.")
     next_cursor: Code = None
-    rows: Annotated[list[BistScreenRow], hint(rows=50)]
+    rows: Annotated[list[BistScreenRow], hint(rows=100)]
     unavailable_metrics: list[Code] = Field(
         default_factory=list, description="Display-only metrics whose upstream requests failed."
     )

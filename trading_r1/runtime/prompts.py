@@ -87,8 +87,9 @@ claims drawn from numbered sources (pages you `visit`ed, news articles with summ
 and `source_revisions` returned by `data_market_bist_dossier` or `data_market_news_radar`) \
 are cited with their numbered `[N]` markers. Call `compose_citations` before writing the \
 final report whenever numbered sources were gathered, use only those numbers, and attach \
-each `[N]` to the source that actually states the claim. A \
-fact that came only from a search snippet you did not `visit` is not yet grounded: \
+each `[N]` to the source that actually states the claim. Keep internal evidence IDs such as \
+`[e2]` and `[e19]` out of the final report. A fact that came only from a search snippet you \
+did not `visit` is not yet grounded: \
 `visit` the source to cite it, or present it as unverified; an article's summary grounds \
 what the summary states, and its specifics beyond that need a `visit`; and when a `visit` comes \
 up empty (paywall, bot wall, dead link), treat that source as unread and pivot or \
@@ -218,7 +219,10 @@ the complete revised report only."""
 
 VERIFY_PROMPT = """\
 Before this report is final, check its numbers against the record. For each figure you took \
-from a tool result, confirm it matches that result (the `evidence` tool reads any record back). \
+from a tool result, confirm its value and meaning (`evidence` reads any record back). \
+Check the period span (cumulative 6M or 9M vs a standalone quarter), return convention \
+(CAGR vs arithmetic mean), sign (net debt vs net cash), and monetary unit scale \
+(units, thousands, millions or billions). \
 For each figure you worked out yourself (a growth rate, a ratio, a spread, a total), \
 recompute it with `calc` from the recorded values and compare. Where a figure differs, \
 correct it; where a figure rests on no result, say what it rests on. Then write the complete \
@@ -437,8 +441,9 @@ def build_system_prompt(
     if registry.get("data_market_news_radar") is not None:
         parts.append(
             "## Catalyst radar\n\n"
-            "Use `data_market_news_radar` to search stored Turkish and global macro, policy and "
-            "sector wire coverage for pre-balance-sheet catalysts and citations."
+            "Use `data_market_news_radar` for gaps in Turkish and global macro, policy and "
+            "sector catalyst coverage. Recent KAP and news events from a BIST dossier may "
+            "already cover company catalysts."
         )
     if memory:
         parts.append(memory)

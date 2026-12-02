@@ -305,6 +305,16 @@ class BistScreenPaginationTests(unittest.IsolatedAsyncioTestCase):
             patch.object(bist_screen.bist, "screen_stocks", return_value=(self.rows, ["roe"]))
         )
 
+    async def test_one_page_can_return_and_render_100_rows(self):
+        self.rows.extend({**self.rows[0], "symbol": f"XIST:T{i:03}"} for i in range(64, 101))
+        result = await SPEC.handler(BistScreenRequest(limit=100))
+
+        self.assertEqual(result.payload["returned"], 100)
+        self.assertEqual(result.payload["unseen"], 1)
+        self.assertIn("XIST:T099", result.text)
+        with self.assertRaises(ValidationError):
+            BistScreenRequest(limit=101)
+
     async def test_one_run_pages_frozen_rows_and_does_not_count_retries_twice(self):
         self.fetch.side_effect = [(self.rows, ["roe"]), ToolError("Provider went offline.")]
         requests = [

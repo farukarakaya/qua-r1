@@ -4,6 +4,8 @@
 """Stock wiki tools for hosted research."""
 
 import datetime as dt
+import math
+import re
 from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -23,10 +25,9 @@ _METRIC_DROP_KEYS = frozenset(
         "derived_from",
         "published_at",
         "superseded_by",
-        "period_start",
     }
 )
-_PROFILE_MONETARY_KEYS = ("marketCap", "netDebt")
+_STATEMENT_PERIOD = re.compile(r"\d{4}(?:Q[1-4])?")
 
 
 def _try_float(value: Any) -> float | None:
@@ -36,7 +37,7 @@ def _try_float(value: Any) -> float | None:
         num = float(value)
     except (TypeError, ValueError):
         return None
-    return num if num == num else None
+    return num if math.isfinite(num) else None
 
 
 def _format_try(value: float) -> str | None:
@@ -57,6 +58,17 @@ def _parse_iso_date(value: Any) -> dt.date | None:
         return None
 
 
+def _period_label(start: dt.date, end: dt.date) -> str:
+    if start.year == end.year:
+        if (start.month, start.day) == (1, 1):
+            label = {(3, 31): "3M", (6, 30): "6M", (9, 30): "9M", (12, 31): "FY"}
+            if prefix := label.get((end.month, end.day)):
+                return f"{prefix}{end.year}"
+        if (start.month, start.day, end.month, end.day) == (10, 1, 12, 31):
+            return f"Q4 {end.year}"
+    return f"{start} to {end}"
+
+
 def _clean_key_metrics(metrics: list[Row]) -> list[Row]:
     cleaned: list[Row] = []
     for row in metrics:
@@ -65,6 +77,10 @@ def _clean_key_metrics(metrics: list[Row]) -> list[Row]:
             item.pop("inapplicable_reason", None)
         if item.get("currency") is None:
             item.pop("currency", None)
+        start = _parse_iso_date(item.get("period_start"))
+        end = _parse_iso_date(item.get("period_end"))
+        if start is not None and end is not None and start <= end:
+            item["period_label"] = _period_label(start, end)
         if item.get("unit") == "TRY":
             num = _try_float(item.get("value_numeric"))
             if num is not None and (display := _format_try(num)) is not None:
@@ -103,11 +119,103 @@ def _format_profile(profile: Row | None) -> Row | None:
     if not isinstance(profile, dict):
         return profile
     out = dict(profile)
-    for key in _PROFILE_MONETARY_KEYS:
-        num = _try_float(out.get(key))
-        if num is not None and (display := _format_try(num)) is not None:
-            out[f"{key}Display"] = display
+    out.pop("netDebt", None)
+    out.pop("netDebtDisplay", None)
+    num = _try_float(out.get("marketCap"))
+    if num is not None and (display := _format_try(num)) is not None:
+        out["marketCapDisplay"] = display
     return out
+
+
+def _compute_net_debt(rows: list[Row]) -> Row | None:
+    period = max(
+        (
+            key
+            for row in rows
+            for key, value in row.items()
+            if value is not None and _STATEMENT_PERIOD.fullmatch(key)
+        ),
+        key=lambda key: key if "Q" in key else f"{key}Q4",
+        default=None,
+    )
+    if period is None:
+        return None
+
+    cash = None
+    short_investments = None
+    borrowings: dict[str, float] = {}
+    section = ""
+    for row in rows:
+        label = " ".join(str(row.get("Item", "")).casefold().split())
+        if label in (
+            "dönen varlıklar",
+            "duran varlıklar",
+            "kısa vadeli yükümlülükler",
+            "uzun vadeli yükümlülükler",
+        ):
+            section = label
+        value = _try_float(row.get(period))
+        if value is None:
+            continue
+        if label == "nakit ve nakit benzerleri":
+            cash = value
+        elif label == "kısa vadeli finansal yatırımlar":
+            short_investments = value
+        elif label == "finansal yatırımlar" and section in ("", "dönen varlıklar"):
+            if short_investments is None:
+                short_investments = value
+        elif label in ("kısa vadeli borçlanmalar", "kısa vadeli finansal borçlar"):
+            borrowings["short"] = value
+        elif label in ("uzun vadeli borçlanmalar", "uzun vadeli finansal borçlar"):
+            borrowings["long"] = value
+        elif label == "finansal borçlar":
+            maturity = "long" if section == "uzun vadeli yükümlülükler" else "short"
+            borrowings.setdefault(maturity, value)
+
+    if cash is None or not borrowings:
+        return None
+    cash += short_investments or 0.0
+    total_borrowings = sum(borrowings.values())
+    net_debt = total_borrowings - cash
+
+    def display(value: float) -> str:
+        return _format_try(value) or f"{value:,.2f} TRY"
+
+    return {
+        "net_debt_try": net_debt,
+        "net_debt_display": display(net_debt),
+        "position": "net_cash" if net_debt < 0 else "net_debt",
+        "period": period,
+        "cash_display": display(cash),
+        "borrowings_display": display(total_borrowings),
+    }
+
+
+def _filing_lag_note(key_metrics: list[Row], events: list[Row]) -> str | None:
+    statement_end = max(
+        (
+            end
+            for row in key_metrics
+            if row.get("period_type") in ("quarter", "annual")
+            and (end := _parse_iso_date(row.get("period_end"))) is not None
+        ),
+        default=None,
+    )
+    filing_date = max(
+        (
+            day
+            for event in events
+            if any("Finansal Rapor" in str(event.get(key)) for key in ("title", "headline"))
+            and (day := _parse_iso_date(event.get("event_at") or event.get("date"))) is not None
+        ),
+        default=None,
+    )
+    if statement_end and filing_date and (filing_date - statement_end).days > 75:
+        return (
+            f"KAP published a financial report on {filing_date}, more than 75 days after "
+            f"the latest statement period end ({statement_end})."
+        )
+    return None
 
 
 def _compute_ttm_dividend_yield(
@@ -144,21 +252,30 @@ def _compute_ttm_dividend_yield(
 
     total_dps = round(sum(amount for _, amount in dividends), 4)
     gross_yield_pct = round((total_dps / price) * 100, 2)
+    payout_dates = sorted((day for day, _ in dividends), reverse=True)
     result: Row = {
         "gross_yield_pct": gross_yield_pct,
         "ttm_dividend_per_share_try": total_dps,
         "price_try": price,
         "price_as_of": as_of.isoformat(),
         "payout_count": len(dividends),
-        "payout_dates": [d.isoformat() for d, _ in sorted(dividends, reverse=True)],
+        "payout_dates": [day.isoformat() for day in payout_dates],
     }
-    if dividends:
-        earliest_div = min(d for d, _ in dividends)
-        if any(cc > earliest_div for cc in capital_changes):
-            result["note"] = (
-                "A capital change occurred after a trailing dividend; verify split adjustment "
-                "before relying on the per-share sum."
-            )
+    notes = []
+    if payout_dates and any(day > payout_dates[-1] for day in capital_changes):
+        notes.append(
+            "A capital change occurred after a trailing dividend. Verify split adjustment "
+            "before relying on the per-share sum."
+        )
+    if len(payout_dates) >= 3 or (
+        len(payout_dates) >= 2 and (payout_dates[0] - payout_dates[-1]).days >= 330
+    ):
+        notes.append(
+            "Calendar-date drift may have captured an extra dividend cycle in the 365-day "
+            "window. Check the annual run-rate payout."
+        )
+    if notes:
+        result["note"] = " ".join(notes)
     return result
 
 
@@ -191,6 +308,7 @@ class DossierOutput(Output):
     profile: Row | None
     key_metrics: list[Row]
     ttm_dividend_yield: Row | None = None
+    net_debt_summary: Row | None = None
     income_statement: list[Row]
     balance_sheet: list[Row]
     cash_flow: list[Row]
@@ -198,6 +316,7 @@ class DossierOutput(Output):
     corporate_action_notes: list[str] = Field(default_factory=list)
     holders: list[Row]
     events: Annotated[list[Row], hint(rows=12)]
+    filing_lag_note: str | None = None
     source_revisions: list[Row]
     freshness: dict[str, Row]
     refresh_errors: dict[str, str]
@@ -221,10 +340,16 @@ async def _dossier(req: DossierRequest) -> Result:
             "profile": _format_profile(view.profile),
             "key_metrics": _clean_key_metrics(view.key_metrics),
             "ttm_dividend_yield": ttm_yield,
+            "net_debt_summary": (
+                _compute_net_debt(view.balance_sheet)
+                if view.entity.get("financial_group") != "UFRS"
+                else None
+            ),
             "income_statement": _format_statement_rows(view.income_statement),
             "balance_sheet": _format_statement_rows(view.balance_sheet),
             "cash_flow": _format_statement_rows(view.cash_flow),
             "corporate_actions": _format_corporate_actions(view.corporate_actions),
+            "filing_lag_note": _filing_lag_note(view.key_metrics, view.events),
         }
     )
     _cite_revisions(view.source_revisions)

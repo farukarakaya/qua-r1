@@ -432,10 +432,11 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_dossier_tool_formats_try_scale_and_computes_ttm_dividend_yield(self) -> None:
         view = {
-            "entity": {"canonical_key": "XIST:TUPRS", "name": "TUPRAS"},
+            "entity": {"canonical_key": "XIST:TUPRS", "name": "TUPRAS", "financial_group": "XI_29"},
             "profile": {
                 "marketCap": 668_000_000_000.0,
                 "netDebt": 14_555_600_000.0,
+                "netDebtDisplay": "14.56B TRY",
                 "last": 346.75,
             },
             "key_metrics": [
@@ -444,6 +445,7 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
                     "entity_id": str(uuid4()),
                     "commit_seq": 100,
                     "metric_key": "close_price_adj",
+                    "period_type": "instant",
                     "period_end": "2026-12-01",
                     "status": "available",
                     "value_numeric": "346.75",
@@ -457,6 +459,8 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
                     "entity_id": str(uuid4()),
                     "commit_seq": 101,
                     "metric_key": "net_income",
+                    "period_type": "quarter",
+                    "period_start": "2026-01-01",
                     "period_end": "2026-09-30",
                     "status": "available",
                     "value_numeric": "121300937000.0",
@@ -469,6 +473,8 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
                     "entity_id": str(uuid4()),
                     "commit_seq": 102,
                     "metric_key": "operating_cash_flow",
+                    "period_type": "annual",
+                    "period_start": "2025-01-01",
                     "period_end": "2025-12-31",
                     "status": "available",
                     "value_numeric": "-620000000.0",
@@ -481,6 +487,7 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
                     "entity_id": str(uuid4()),
                     "commit_seq": 103,
                     "metric_key": "operating_margin",
+                    "period_type": "quarter",
                     "period_end": "2026-06-30",
                     "status": "inapplicable",
                     "value_numeric": None,
@@ -492,7 +499,17 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
             "income_statement": [
                 {"Item": "Satis Gelirleri", "2025": 1_032_275_630_748.0, "2024": 890_000_000.0}
             ],
-            "balance_sheet": [],
+            "balance_sheet": [
+                {"Item": "Dönen Varlıklar", "2024": 9e9, "2025": 15e9},
+                {"Item": "  Nakit ve Nakit Benzerleri", "2024": 1e9, "2025": 10e9},
+                {"Item": "  Finansal Yatırımlar", "2024": 0, "2025": 2e9},
+                {"Item": "Duran Varlıklar", "2024": 5e9, "2025": 7e9},
+                {"Item": "  Finansal Yatırımlar", "2024": 3e9, "2025": 4e9},
+                {"Item": "Kısa Vadeli Yükümlülükler", "2024": 4e9, "2025": 6e9},
+                {"Item": "  Finansal Borçlar", "2024": 2e9, "2025": 3e9},
+                {"Item": "Uzun Vadeli Yükümlülükler", "2024": 6e9, "2025": 8e9},
+                {"Item": "  Finansal Borçlar", "2024": 4e9, "2025": 5e9},
+            ],
             "cash_flow": [{"Item": "Isletme Nakit Akisi", "2025": -6_200_000_000.0}],
             "corporate_actions": [
                 {
@@ -520,7 +537,10 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
                 },
             ],
             "holders": [],
-            "events": [],
+            "events": [
+                {"title": "Genel Kurul Bilgilendirme", "event_at": "2026-12-01"},
+                {"title": "Finansal Rapor", "event_at": "2027-02-15T09:00:00+03:00"},
+            ],
             "source_revisions": [],
             "freshness": {},
             "refresh_errors": {},
@@ -533,13 +553,18 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
 
         payload = result.payload
         self.assertEqual(payload["profile"]["marketCapDisplay"], "668.00B TRY")
-        self.assertEqual(payload["profile"]["netDebtDisplay"], "14.56B TRY")
+        self.assertNotIn("netDebt", payload["profile"])
+        self.assertNotIn("netDebtDisplay", payload["profile"])
         metrics = {m["metric_key"]: m for m in payload["key_metrics"]}
         self.assertNotIn("id", metrics["close_price_adj"])
         self.assertNotIn("commit_seq", metrics["close_price_adj"])
         self.assertNotIn("display", metrics["close_price_adj"])
+        self.assertNotIn("period_label", metrics["close_price_adj"])
         self.assertEqual(metrics["net_income"]["display"], "121.30B TRY")
+        self.assertEqual(metrics["net_income"]["period_start"], "2026-01-01")
+        self.assertEqual(metrics["net_income"]["period_label"], "9M2026")
         self.assertEqual(metrics["operating_cash_flow"]["display"], "-620.00M TRY")
+        self.assertEqual(metrics["operating_cash_flow"]["period_label"], "FY2025")
         self.assertEqual(
             metrics["operating_margin"]["inapplicable_reason"], "UFRS financial institution"
         )
@@ -547,21 +572,103 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["income_statement"][0]["2024"], "890.00M TRY")
         self.assertEqual(payload["cash_flow"][0]["2025"], "-6.20B TRY")
         self.assertEqual(payload["corporate_actions"][0]["TotalDividendDisplay"], "13.00B TRY")
+        self.assertEqual(
+            payload["net_debt_summary"],
+            {
+                "net_debt_try": -4e9,
+                "net_debt_display": "-4.00B TRY",
+                "position": "net_cash",
+                "period": "2025",
+                "cash_display": "12.00B TRY",
+                "borrowings_display": "8.00B TRY",
+            },
+        )
+        self.assertIn("2027-02-15", payload["filing_lag_note"])
+        self.assertIn("2026-09-30", payload["filing_lag_note"])
 
         ttm = payload["ttm_dividend_yield"]
         self.assertEqual(ttm["payout_count"], 2)
         self.assertEqual(ttm["ttm_dividend_per_share_try"], 17.1269)
         self.assertEqual(ttm["gross_yield_pct"], 4.94)
         self.assertIn("capital change", ttm["note"])
+        self.assertNotIn("extra dividend cycle", ttm["note"])
 
         # Corporate actions refresh error suppresses TTM yield instead of reporting 0%.
         port.read_bist_dossier.return_value = {
             **view,
+            "entity": {**view["entity"], "financial_group": "UFRS"},
             "refresh_errors": {"corporate_actions": "timeout"},
         }
         with wiki_scope(port), source_scope(_Bibliography()):
             errored = await handler(wiki.DossierRequest(symbol="TUPRS"))
         self.assertIsNone(errored.payload["ttm_dividend_yield"])
+        self.assertIsNone(errored.payload["net_debt_summary"])
+
+    def test_period_labels_distinguish_cumulative_and_standalone_quarters(self) -> None:
+        for start, end, label in (
+            ("2026-01-01", "2026-03-31", "3M2026"),
+            ("2026-01-01", "2026-06-30", "6M2026"),
+            ("2025-10-01", "2025-12-31", "Q4 2025"),
+        ):
+            with self.subTest(label=label):
+                (metric,) = wiki._clean_key_metrics([{"period_start": start, "period_end": end}])
+                self.assertEqual(metric["period_start"], start)
+                self.assertEqual(metric["period_label"], label)
+
+    def test_net_debt_uses_only_cash_and_borrowings_from_the_latest_period(self) -> None:
+        rows = [
+            {"Item": "Nakit ve Nakit Benzerleri", "2026Q2": 10e9, "2026Q3": 1e9},
+            {"Item": "Kısa Vadeli Borçlanmalar", "2026Q2": 1e9, "2026Q3": 2e9},
+            {"Item": "Uzun Vadeli Finansal Borçlar", "2026Q2": 1e9, "2026Q3": 3e9},
+        ]
+        self.assertEqual(
+            wiki._compute_net_debt(rows),
+            {
+                "net_debt_try": 4e9,
+                "net_debt_display": "4.00B TRY",
+                "position": "net_debt",
+                "period": "2026Q3",
+                "cash_display": "1.00B TRY",
+                "borrowings_display": "5.00B TRY",
+            },
+        )
+        for row in rows[1:]:
+            row["2026Q3"] = None
+        self.assertIsNone(wiki._compute_net_debt(rows))
+
+    def test_dividend_calendar_shift_warns_for_three_payouts_or_a_330_day_span(self) -> None:
+        metrics = [
+            {
+                "metric_key": "close_price_adj",
+                "period_end": "2026-12-01",
+                "status": "available",
+                "value_numeric": 100,
+            },
+        ]
+        for payout_dates in (
+            ("2025-12-16", "2026-04-24", "2026-10-30"),
+            ("2026-01-04", "2026-11-30"),
+        ):
+            with self.subTest(payout_dates=payout_dates):
+                actions = [{"Date": day, "action": "dividend", "Amount": 5} for day in payout_dates]
+                actions.append({"Date": "2026-06-01", "action": "capital_change"})
+                result = wiki._compute_ttm_dividend_yield(metrics, actions, {})
+                self.assertEqual(result["payout_count"], len(payout_dates))
+                self.assertIn("extra dividend cycle", result["note"])
+                self.assertIn("annual run-rate payout", result["note"])
+                self.assertIn("capital change", result["note"])
+
+    def test_filing_lag_requires_more_than_75_days_after_the_latest_statement(self) -> None:
+        metrics = [
+            {"period_type": "quarter", "period_end": "2026-06-30"},
+            {"period_type": "quarter", "period_end": "2026-09-30"},
+            {"period_type": "instant", "period_end": "2026-12-15", "metric_key": "pe"},
+        ]
+        # Normal Q3 publication (~35 days after period_end) should not flag a lag.
+        events = [{"headline": "3Q26 Finansal Rapor", "date": "2026-11-04"}]
+        self.assertIsNone(wiki._filing_lag_note(metrics, events))
+        events[0]["date"] = "2026-12-15"
+        self.assertIn("2026-12-15", wiki._filing_lag_note(metrics, events))
 
     def test_missing_datasets_include_core_and_enabled_istfin_families(self) -> None:
         now = datetime(2026, 12, 2, tzinfo=UTC)
