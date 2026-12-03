@@ -10,7 +10,7 @@ from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from trading_r1.contract.spec import Output, Provenance, Result, ToolError, ToolSpec, hint
+from trading_r1.contract.spec import Output, Provenance, Result, ToolError, ToolSpec, hint, rendered
 from trading_r1.runtime.sources import cite_source
 from trading_r1.tools.data.common import Symbol
 from trading_r1.tools.data.market.bist_data import (
@@ -381,21 +381,75 @@ class NewsRadarOutput(Output):
 
 
 class DossierOutput(Output):
-    entity: Row
-    profile: Row | None
-    key_metrics: list[Row]
+    model_config = rendered(
+        then="Full dossier data is available by evidence path. Read income_statement, "
+        "balance_sheet, cash_flow, corporate_actions, events, or source_revisions as needed."
+    )
+
+    entity: Annotated[
+        Row,
+        hint(fields=("canonical_key", "name", "ticker", "sector", "financial_group", "currency")),
+    ]
+    profile: Annotated[
+        Row | None,
+        hint(
+            fields=(
+                "sector",
+                "industry",
+                "longBusinessSummary",
+                "last",
+                "timestamp",
+                "prev_close",
+                "marketCapDisplay",
+                "trailingPE",
+                "priceToBook",
+                "enterpriseToEbitda",
+                "floatShares",
+                "foreignRatio",
+                "heldPercentInsiders",
+                "heldPercentInstitutions",
+            )
+        ),
+    ]
+    key_metrics: list[
+        Annotated[
+            Row,
+            hint(
+                fields=(
+                    "metric_key",
+                    "value_numeric",
+                    "display",
+                    "unit",
+                    "currency",
+                    "period_type",
+                    "period_start",
+                    "period_end",
+                    "period_label",
+                    "reporting_basis",
+                    "status",
+                    "inapplicable_reason",
+                    "citation",
+                )
+            ),
+        ]
+    ]
     ttm_dividend_yield: Row | None = None
     net_debt_summary: Row | None = None
-    income_statement: list[Row]
-    balance_sheet: list[Row]
-    cash_flow: list[Row]
-    corporate_actions: list[Row]
+    income_statement: Annotated[list[Row], hint(hidden=True)]
+    balance_sheet: Annotated[list[Row], hint(hidden=True)]
+    cash_flow: Annotated[list[Row], hint(hidden=True)]
+    corporate_actions: Annotated[list[Row], hint(hidden=True)]
     corporate_action_notes: list[str] = Field(default_factory=list)
     holders: list[Row]
-    events: Annotated[list[Row], hint(rows=12)]
+    events: Annotated[
+        list[
+            Annotated[Row, hint(fields=("title", "summary", "event_at", "event_kind", "citation"))]
+        ],
+        hint(rows=8),
+    ]
     filing_lag_note: str | None = None
     red_flag_signals: list[str] = Field(default_factory=list)
-    source_revisions: list[Row]
+    source_revisions: Annotated[list[Row], hint(hidden=True)]
     freshness: dict[str, Row]
     refresh_errors: dict[str, str]
 
@@ -499,7 +553,8 @@ WIKI_SPECS = (
         description="Read a BIST company dossier with profile, financial statements, cash flow, "
         "corporate actions, trailing 12-month dividend yield, holders, valuation ratios and "
         "recent KAP events. It resolves BIST tickers and refreshes missing or stale datasets "
-        "within a bounded wait. Use it before separate data.market.bist or IstFin calls.",
+        "within a bounded wait. The result shows key facts; read detailed rows by evidence path. "
+        "Use it before separate data.market.bist or IstFin calls.",
         request_schema=DossierRequest,
         output=DossierOutput,
         handler=_dossier,

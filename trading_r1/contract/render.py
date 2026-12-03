@@ -23,6 +23,7 @@ payload, which is what ``prev:<id>.<path>`` chains.
   across the top;
 - ``x-hidden`` fields stay out of the text; a hidden array is named with its size, so the
   model knows the path exists;
+- ``x-fields`` selects the keys shown for an object;
 - a required measurement that is missing reads ``n/a``; an optional field, a label, an empty
   list or an absent section is left out;
 - ``x-then``, the next step the tool suggests, closes the text.
@@ -140,7 +141,7 @@ class _Walker:
 
     def kind(self, schema: dict[str, Any]) -> str:
         n = self.node(schema)
-        if "properties" in n or isinstance(n.get("additionalProperties"), dict):
+        if "properties" in n or "x-fields" in n or isinstance(n.get("additionalProperties"), dict):
             return "object"
         return "array" if n.get("type") == "array" else "scalar"
 
@@ -225,6 +226,8 @@ class _Walker:
         fields a unit known only with the value (``field`` or ``field.sub``): those inherited,
         and a ``units`` mapping of the object's own."""
         n = self.node(schema)
+        if (fields := n.get("x-fields")) is not None:
+            v = {key: v[key] for key in fields if key in v}
         own = v.get("units") if isinstance(v.get("units"), dict) else {}
         units = {**(units or {}), **{k: u for k, u in own.items() if isinstance(u, str)}}
         props: dict[str, Any] = n.get("properties", {})
