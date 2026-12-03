@@ -13,6 +13,11 @@ from pydantic import BaseModel, ConfigDict, Field
 from trading_r1.contract.spec import Output, Provenance, Result, ToolError, ToolSpec, hint
 from trading_r1.runtime.sources import cite_source
 from trading_r1.tools.data.common import Symbol
+from trading_r1.tools.data.market.bist_data import (
+    NET_INCOME_LABELS,
+    OPERATING_CASH_FLOW_LABELS,
+    normalize_statement_label,
+)
 from trading_r1.tools.data.wiki_port import WikiPort, current_wiki_port
 
 type Row = dict[str, Any]
@@ -28,6 +33,11 @@ _METRIC_DROP_KEYS = frozenset(
     }
 )
 _STATEMENT_PERIOD = re.compile(r"\d{4}(?:Q[1-4])?")
+_QUARTER_ENDS = ("03-31", "06-30", "09-30", "12-31")
+_KAP_RED_FLAGS = re.compile(
+    r"devre kesici|idari para cezası|istifa|görevden|ertelen|temerrüt",
+    re.IGNORECASE,
+)
 
 
 def _try_float(value: Any) -> float | None:
@@ -127,7 +137,7 @@ def _format_profile(profile: Row | None) -> Row | None:
     return out
 
 
-def _compute_net_debt(rows: list[Row]) -> Row | None:
+def _compute_net_debt(rows: list[Row], statement_end: dt.date | None = None) -> Row | None:
     period = max(
         (
             key
@@ -181,7 +191,7 @@ def _compute_net_debt(rows: list[Row]) -> Row | None:
     def display(value: float) -> str:
         return _format_try(value) or f"{value:,.2f} TRY"
 
-    return {
+    summary = {
         "net_debt_try": net_debt,
         "net_debt_display": display(net_debt),
         "position": "net_cash" if net_debt < 0 else "net_debt",
@@ -189,10 +199,18 @@ def _compute_net_debt(rows: list[Row]) -> Row | None:
         "cash_display": display(cash),
         "borrowings_display": display(total_borrowings),
     }
+    year, _, quarter = period.partition("Q")
+    period_end = _parse_iso_date(f"{year}-{_QUARTER_ENDS[int(quarter or '4') - 1]}")
+    if period_end and statement_end and period_end < statement_end:
+        summary["lag_note"] = (
+            f"Balance sheet net debt is from {period} ({period_end}), older than the latest "
+            f"statement period ({statement_end}). State the balance sheet date when citing."
+        )
+    return summary
 
 
-def _filing_lag_note(key_metrics: list[Row], events: list[Row]) -> str | None:
-    statement_end = max(
+def _latest_statement_end(key_metrics: list[Row]) -> dt.date | None:
+    return max(
         (
             end
             for row in key_metrics
@@ -201,6 +219,9 @@ def _filing_lag_note(key_metrics: list[Row], events: list[Row]) -> str | None:
         ),
         default=None,
     )
+
+
+def _filing_lag_note(statement_end: dt.date | None, events: list[Row]) -> str | None:
     filing_date = max(
         (
             day
@@ -216,6 +237,62 @@ def _filing_lag_note(key_metrics: list[Row], events: list[Row]) -> str | None:
             f"the latest statement period end ({statement_end})."
         )
     return None
+
+
+def _annual_statement_values(rows: list[Row], labels: tuple[str, ...]) -> dict[dt.date, float]:
+    labeled_rows = [(normalize_statement_label(str(row.get("Item", ""))), row) for row in rows]
+    values: dict[dt.date, float] = {}
+    for label in labels:
+        for row_label, row in labeled_rows:
+            if row_label != label:
+                continue
+            for period, raw in row.items():
+                if (
+                    re.fullmatch(r"\d{4}", period)
+                    and (end := _parse_iso_date(f"{period}-12-31")) is not None
+                    and (value := _try_float(raw)) is not None
+                ):
+                    values.setdefault(end, value)
+    return values
+
+
+def _cash_conversion_flag(
+    key_metrics: list[Row], income_statement: list[Row], cash_flow: list[Row]
+) -> str | None:
+    income = _annual_statement_values(income_statement, NET_INCOME_LABELS)
+    ocf = _annual_statement_values(cash_flow, OPERATING_CASH_FLOW_LABELS)
+    by_metric = {"net_income": income, "operating_cash_flow": ocf}
+    for row in key_metrics:
+        if (
+            row.get("period_type") == "annual"
+            and (values := by_metric.get(row.get("metric_key"))) is not None
+            and (end := _parse_iso_date(row.get("period_end"))) is not None
+            and (value := _try_float(row.get("value_numeric"))) is not None
+        ):
+            values[end] = value
+
+    end = max(income.keys() | ocf.keys(), default=None)
+    if end is not None and end in income and end in ocf and income[end] > 0:
+        ratio = ocf[end] / income[end]
+        if ratio < 0.5:
+            return f"Low cash conversion in FY{end.year} (OCF / net income = {ratio:.2f}x)."
+    return None
+
+
+def _kap_event_flags(events: list[Row]) -> list[str]:
+    signals: list[str] = []
+    for event in events:
+        for key in ("title", "headline"):
+            title = " ".join(str(event.get(key) or "").split())
+            if _KAP_RED_FLAGS.search(title):
+                day = _parse_iso_date(event.get("event_at") or event.get("date"))
+                citation = event.get("citation")
+                marker = f" [{citation}]" if citation is not None else ""
+                signals.append(f"{day or 'Date unavailable'} - {title}{marker}")
+                break
+        if len(signals) == 5:
+            break
+    return signals
 
 
 def _compute_ttm_dividend_yield(
@@ -317,6 +394,7 @@ class DossierOutput(Output):
     holders: list[Row]
     events: Annotated[list[Row], hint(rows=12)]
     filing_lag_note: str | None = None
+    red_flag_signals: list[str] = Field(default_factory=list)
     source_revisions: list[Row]
     freshness: dict[str, Row]
     refresh_errors: dict[str, str]
@@ -332,16 +410,45 @@ def _port() -> WikiPort:
 async def _dossier(req: DossierRequest) -> Result:
     raw = await _port().read_bist_dossier(req.symbol, force_refresh=req.force_refresh)
     view = DossierOutput.model_validate(raw)
+    _cite_revisions(view.source_revisions)
+    citations = {
+        str(rev["id"]): rev["citation"]
+        for rev in view.source_revisions
+        if rev.get("id") is not None and rev.get("citation") is not None
+    }
+    key_metrics = _clean_key_metrics(view.key_metrics)
+    events = [dict(event) for event in view.events]
+    for row in (*key_metrics, *events):
+        ids = [row.get("source_revision_id")]
+        if isinstance(linked := row.get("source_revision_ids"), list):
+            ids.extend(linked)
+        for revision_id in ids:
+            if (citation := citations.get(str(revision_id))) is not None:
+                row["citation"] = citation
+                break
+
+    statement_end = _latest_statement_end(view.key_metrics)
+    red_flags = []
+    if cash_conversion := _cash_conversion_flag(
+        view.key_metrics, view.income_statement, view.cash_flow
+    ):
+        red_flags.append(cash_conversion)
+    float_shares = _try_float((view.profile or {}).get("floatShares"))
+    if float_shares is not None and 0 < float_shares < 15:
+        red_flags.append(f"Low free float ({float_shares:g}%).")
+    red_flags.extend(_kap_event_flags(events))
+
     ttm_yield = _compute_ttm_dividend_yield(
         view.key_metrics, view.corporate_actions, view.refresh_errors
     )
     view = view.model_copy(
         update={
             "profile": _format_profile(view.profile),
-            "key_metrics": _clean_key_metrics(view.key_metrics),
+            "key_metrics": key_metrics,
+            "events": events,
             "ttm_dividend_yield": ttm_yield,
             "net_debt_summary": (
-                _compute_net_debt(view.balance_sheet)
+                _compute_net_debt(view.balance_sheet, statement_end)
                 if view.entity.get("financial_group") != "UFRS"
                 else None
             ),
@@ -349,10 +456,10 @@ async def _dossier(req: DossierRequest) -> Result:
             "balance_sheet": _format_statement_rows(view.balance_sheet),
             "cash_flow": _format_statement_rows(view.cash_flow),
             "corporate_actions": _format_corporate_actions(view.corporate_actions),
-            "filing_lag_note": _filing_lag_note(view.key_metrics, view.events),
+            "filing_lag_note": _filing_lag_note(statement_end, events),
+            "red_flag_signals": red_flags,
         }
     )
-    _cite_revisions(view.source_revisions)
     return Result(view, Provenance(source="BIST dossier", subject=view.entity["canonical_key"]))
 
 

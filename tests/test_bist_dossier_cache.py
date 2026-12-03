@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import unittest
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
@@ -399,24 +399,43 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
     async def test_dossier_tool_pins_citations_and_resolves_bare_tickers(self) -> None:
         self.assertEqual(adapters.bist_key("LILAK"), "XIST:LILAK")
         self.assertEqual(adapters.bist_key("LILAK.IS"), "XIST:LILAK")
+        financial_revision = uuid4()
+        event_revision = str(uuid4())
+        revisions = [
+            {
+                "id": str(financial_revision),
+                "url": "https://www.kap.org.tr/tr/Bildirim/1",
+                "title": "Financial report",
+                "revision_key": "2026-11-01",
+            },
+            {
+                "id": event_revision,
+                "url": "https://www.kap.org.tr/tr/Bildirim/2",
+                "title": "KAP disclosure",
+            },
+        ]
         view = {
             "entity": {"canonical_key": "XIST:LILAK", "name": "Lila Kağıt"},
             "profile": {"longName": "Lila Kağıt"},
-            "key_metrics": [],
+            "key_metrics": [{"metric_key": "revenue", "source_revision_id": financial_revision}],
             "income_statement": [],
             "balance_sheet": [],
             "cash_flow": [],
             "corporate_actions": [],
             "holders": [],
-            "events": [],
-            "source_revisions": [
+            "events": [
                 {
-                    "id": str(uuid4()),
-                    "url": "https://www.kap.org.tr/tr/Bildirim/1",
-                    "title": "Financial report",
-                    "revision_key": "2026-11-01",
-                }
+                    "title": "Finansal Rapor",
+                    "source_revision_id": str(financial_revision),
+                    "source_revision_ids": [event_revision],
+                },
+                {
+                    "title": "Özel Durum Açıklaması",
+                    "source_revision_ids": [str(uuid4()), event_revision, str(financial_revision)],
+                },
+                {"title": "Genel Kurul", "source_revision_id": str(uuid4())},
             ],
+            "source_revisions": revisions,
             "freshness": {},
             "refresh_errors": {},
         }
@@ -428,7 +447,92 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
 
         port.read_bist_dossier.assert_awaited_once_with("LILAK", force_refresh=False)
         self.assertEqual(result.provenance.subject, "XIST:LILAK")
-        self.assertIsNotNone(result.payload["source_revisions"][0]["citation"])
+        payload = result.payload
+        self.assertEqual(
+            payload["source_revisions"],
+            [{**revision, "citation": i} for i, revision in enumerate(revisions, 1)],
+        )
+        self.assertEqual(payload["key_metrics"][0]["citation"], 1)
+        self.assertEqual([event.get("citation") for event in payload["events"]], [1, 2, None])
+        self.assertEqual(payload["red_flag_signals"], [])
+
+    async def test_dossier_tool_flags_cash_conversion_free_float_and_kap_events(self) -> None:
+        revision = str(uuid4())
+        view = {
+            "entity": {"canonical_key": "XIST:LILAK"},
+            "profile": {"floatShares": 10.1},
+            "key_metrics": [
+                {
+                    "metric_key": key,
+                    "period_type": "annual",
+                    "period_end": "2025-12-31",
+                    "value_numeric": value,
+                }
+                for key, value in (("net_income", 100), ("operating_cash_flow", 32))
+            ],
+            "income_statement": [],
+            "balance_sheet": [],
+            "cash_flow": [],
+            "corporate_actions": [],
+            "holders": [],
+            "events": [
+                {"title": "Finansal Rapor", "event_at": "2026-11-29"},
+                {
+                    "title": "Özel Durum Açıklaması",
+                    "headline": "Yönetim Kurulu Üyesinin İSTİFASI",
+                    "event_at": "2026-11-28T14:00:00+03:00",
+                    "source_revision_ids": [revision],
+                },
+                {"title": "İDARİ PARA CEZASI", "date": "2026-11-27"},
+                {"title": "GÖREVDEN ALMA", "event_at": "2026-11-26"},
+                {"title": "Toplantı Ertelendi", "event_at": "2026-11-25"},
+                {"title": "Devre Kesici Uygulaması", "event_at": "2026-11-24"},
+                {"title": "Temerrüt Açıklaması", "event_at": "2026-11-23"},
+            ],
+            "source_revisions": [
+                {"id": revision, "url": "https://www.kap.org.tr/tr/Bildirim/1"},
+            ],
+            "freshness": {},
+            "refresh_errors": {},
+        }
+        port = AsyncMock(spec=WikiPort)
+        port.read_bist_dossier.return_value = view
+        handler = wiki.WIKI_SPECS[0].handler
+        with wiki_scope(port), source_scope(_Bibliography()):
+            result = await handler(wiki.DossierRequest(symbol="LILAK"))
+
+        self.assertEqual(
+            result.payload["red_flag_signals"],
+            [
+                "Low cash conversion in FY2025 (OCF / net income = 0.32x).",
+                "Low free float (10.1%).",
+                "2026-11-28 - Yönetim Kurulu Üyesinin İSTİFASI [1]",
+                "2026-11-27 - İDARİ PARA CEZASI",
+                "2026-11-26 - GÖREVDEN ALMA",
+                "2026-11-25 - Toplantı Ertelendi",
+                "2026-11-24 - Devre Kesici Uygulaması",
+            ],
+        )
+
+        view["key_metrics"][0]["period_end"] = "2024-12-31"
+        view["profile"]["floatShares"] = 15
+        view["events"] = view["events"][-1:]
+        with wiki_scope(port):
+            result = await handler(wiki.DossierRequest(symbol="LILAK"))
+        self.assertEqual(result.payload["red_flag_signals"], ["2026-11-23 - Temerrüt Açıklaması"])
+
+    def test_cash_conversion_uses_matching_annual_statement_rows(self) -> None:
+        income_statement = [{"Item": "Net Dönem Kârı (Zararı)", "2025": 200, "2026Q3": 1000}]
+        cash_flow = [{"Item": "İşletme Faaliyetlerinden Nakit Akışları", "2025": -50}]
+        self.assertEqual(
+            wiki._cash_conversion_flag([], income_statement, cash_flow),
+            "Low cash conversion in FY2025 (OCF / net income = -0.25x).",
+        )
+        for income, ocf in ((0, -50), (-200, -50), (200, 100)):
+            with self.subTest(income=income, ocf=ocf):
+                income_statement[0]["2025"] = income
+                cash_flow[0]["2025"] = ocf
+                self.assertIsNone(wiki._cash_conversion_flag([], income_statement, cash_flow))
 
     async def test_dossier_tool_formats_try_scale_and_computes_ttm_dividend_yield(self) -> None:
         view = {
@@ -581,6 +685,10 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
                 "period": "2025",
                 "cash_display": "12.00B TRY",
                 "borrowings_display": "8.00B TRY",
+                "lag_note": (
+                    "Balance sheet net debt is from 2025 (2025-12-31), older than the latest "
+                    "statement period (2026-09-30). State the balance sheet date when citing."
+                ),
             },
         )
         self.assertIn("2027-02-15", payload["filing_lag_note"])
@@ -622,7 +730,7 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
             {"Item": "Uzun Vadeli Finansal Borçlar", "2026Q2": 1e9, "2026Q3": 3e9},
         ]
         self.assertEqual(
-            wiki._compute_net_debt(rows),
+            wiki._compute_net_debt(rows, date(2026, 9, 30)),
             {
                 "net_debt_try": 4e9,
                 "net_debt_display": "4.00B TRY",
@@ -635,6 +743,9 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
         for row in rows[1:]:
             row["2026Q3"] = None
         self.assertIsNone(wiki._compute_net_debt(rows))
+        rows = [{key: value for key, value in row.items() if key != "2026Q3"} for row in rows]
+        summary = wiki._compute_net_debt(rows, date(2026, 9, 30))
+        self.assertIn("2026Q2 (2026-06-30)", summary["lag_note"])
 
     def test_dividend_calendar_shift_warns_for_three_payouts_or_a_330_day_span(self) -> None:
         metrics = [
@@ -664,11 +775,13 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
             {"period_type": "quarter", "period_end": "2026-09-30"},
             {"period_type": "instant", "period_end": "2026-12-15", "metric_key": "pe"},
         ]
-        # Normal Q3 publication (~35 days after period_end) should not flag a lag.
+        statement_end = wiki._latest_statement_end(metrics)
         events = [{"headline": "3Q26 Finansal Rapor", "date": "2026-11-04"}]
-        self.assertIsNone(wiki._filing_lag_note(metrics, events))
+        self.assertIsNone(wiki._filing_lag_note(statement_end, events))
+        events[0]["date"] = "2026-12-14"
+        self.assertIsNone(wiki._filing_lag_note(statement_end, events))
         events[0]["date"] = "2026-12-15"
-        self.assertIn("2026-12-15", wiki._filing_lag_note(metrics, events))
+        self.assertIn("2026-12-15", wiki._filing_lag_note(statement_end, events))
 
     def test_missing_datasets_include_core_and_enabled_istfin_families(self) -> None:
         now = datetime(2026, 12, 2, tzinfo=UTC)

@@ -53,7 +53,8 @@ _HOW_YOU_WORK_WITH_FIGURES = """\
 coming events from the data tools rather than recalling them: they return the company's \
 actual reported numbers.
 - **Compute with the tools.** Figures you work out are exact when run through the computation \
-tools, which leaves the reasoning and interpretation to you.
+tools, which leaves the reasoning and interpretation to you. Batch independent `calc` and \
+`compute_risk_drawdown` calls in a single turn.
 - **Stand behind one reading.** When a run gives more than one result or source for the \
 same thing, say which you rely on and why, keep the figures around it consistent with that \
 choice, and state the assumptions that drive it.
@@ -225,8 +226,9 @@ Check the period span (cumulative 6M or 9M vs a standalone quarter), return conv
 (units, thousands, millions or billions). \
 For each figure you worked out yourself (a growth rate, a ratio, a spread, a total), \
 recompute it with `calc` from the recorded values and compare. Where a figure differs, \
-correct it; where a figure rests on no result, say what it rests on. Then write the complete \
-report again with those corrections and nothing else changed."""
+correct it; where a figure rests on no result, say what it rests on. Whenever cited sources \
+exist, confirm `compose_citations` was called and material claims carry numbered `[N]` citations. \
+Then write the complete report again with those corrections and nothing else changed."""
 
 
 CHAINING_PROMPT_BLOCK = """\

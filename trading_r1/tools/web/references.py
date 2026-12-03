@@ -31,12 +31,14 @@ _REF_LINE_RE = re.compile(
 )
 _HEADING_RE = re.compile(r"^(#{1,6})\s", flags=re.MULTILINE)
 _PARAGRAPH_RE = re.compile(r"\S(?:.|\n(?![ \t]*\n))*")
-# A code span (kept as written), or a `[N]` / `[N, M]` marker that is not a link's text; a longer
-# number in brackets, such as `[2023]`, is the writer's text.
+# Longer standalone numbers such as [2023] are report text.
+_CITATION_RANGE_SEP = r"[-\u2013]"
+_CITATION_PART = rf"\d{{1,3}}(?:\s*{_CITATION_RANGE_SEP}\s*\d{{1,3}})?"
 _BRACKET_RE = re.compile(
-    r"(?P<code>`[^`\n]*`)"
-    # numbers, perhaps with a note on the data beside them (`[13, data: fundamentals]`), or the note
-    r"|(?P<lead>\s*)\[(?:(?P<digits>\d{1,3}(?:\s*,\s*\d{1,3})*)(?:\s*[,;]\s*)?)?"
+    r"(?P<code>(?<!`)(?P<ticks>`+)(?!`).*?(?<!`)(?P=ticks)(?!`))"
+    # Citations may include a data note, as in [13, data: fundamentals].
+    rf"|(?P<lead>\s*)\[(?:(?P<digits>{_CITATION_PART}(?:\s*,\s*{_CITATION_PART})*)"
+    r"(?:\s*[,;]\s*)?)?"
     r"(?:data:[^\]\n]*)?\](?!\()"
 )
 
@@ -122,13 +124,18 @@ def validate_and_append_references(text: str, citations: list[Any]) -> tuple[str
         digits = match.group("digits")
         if digits is None and match.group(0).strip() == "[]":  # empty brackets are the writer's
             return match.group(0)
-        nums = [int(d) for d in (digits or "").replace(" ", "").split(",") if d]
-        kept = [n for n in nums if n in by_index]
+        nums: set[int] = set()
+        for part in digits.split(",") if digits else ():
+            start, *end = map(int, re.split(_CITATION_RANGE_SEP, part))
+            stop = end[0] if end else start
+            if 0 <= stop - start <= 50:
+                nums.update(range(start, stop + 1))
+        kept = nums.intersection(by_index)
         cited.update(kept)
-        orphans.update(n for n in nums if n not in by_index)
+        orphans.update(nums.difference(by_index))
         if not kept:
             return ""
-        return f"{match.group('lead')}[{', '.join(map(str, sorted(set(kept))))}]"
+        return f"{match.group('lead')}[{', '.join(map(str, sorted(kept)))}]"
 
     body = _BRACKET_RE.sub(_check, body)
     stats = {

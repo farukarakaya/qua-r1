@@ -64,9 +64,9 @@ requires_tools:
    positive P/E or EV/EBITDA floor for profitable-stock screens. Do not rely only on
    `sort_by="market_cap_usd"`, which ranks smaller names last. On universe screens, follow
    `next_cursor` until `unseen=0` unless the mandate explicitly bounds coverage. Include a
-   `matched / returned / examined` coverage line for each screen. For each screen used to build
-   the shortlist, rank every returned name, explicitly reject it with a reason, or list it as
-   unexamined.
+   `matched / returned / examined` coverage line for each screen. Every screened name with
+   `market_cap_usd > 1000` or `avg_volume_3m_usd > 10` must be ranked, explicitly rejected with
+   a reason, or listed as unexamined. Both fields are in USD millions.
    - Run a dedicated **small/mid-cap operating-company screen** (e.g. `market_cap_usd_min=30`,
      `market_cap_usd_max=750`, positive `ev_ebitda_min`/`ev_ebitda_max`, `roe_min`, `pe_min`)
      **without** forecast-only filters (`net_margin_min`, `net_income_growth_min`,
@@ -119,7 +119,8 @@ requires_tools:
      in the compute calls. Never pass the FX pair, index or benchmark returns as holdings.
    - Call `compute_risk_correlation` with USD closes by holding and report the key pairwise
      USD correlations (highest and lowest pairs, or domestic TRY vs hard-currency clusters).
-     Run `compute_risk_drawdown` on every ranked name's USD price path with the shared dates.
+     Run `compute_risk_drawdown` on the USD price paths for every ranked name and XU100 with
+     the shared dates.
      Fill every drawdown cell with the result or flag the data gap and explain the failed check.
      Run it on the proposed portfolio's returns too, passing the aligned `dates` for peak and
      trough dates.
@@ -133,18 +134,22 @@ requires_tools:
      assumption and label it. Quote per-name historical returns as point-to-point `cagr` using
      the first and last USD levels and elapsed years. If you include `annual_return`, label it
      as an arithmetic annualized mean. Compare cumulative return, annualized return/volatility
-     and max drawdown. Also report XU100 USD price performance on the same dates and check a recent
-     sub-window (e.g. 1 to 2 years). Explicitly note hindsight and survivorship bias on
-     multi-year backtests: these are fixed-weight historical estimates, not forecasts. If
-     alignment or USD math fails, state the gap and do not present untested weights as
-     quantitatively sized.
+     and max drawdown. Report XU100 USD price performance on the same dates and show its USD max
+     drawdown alongside the ranked names. Check a recent sub-window and report every computed
+     1-year or 2-year sub-window in the final output, including negative results. Note hindsight
+     and survivorship bias on multi-year backtests: these are fixed-weight historical estimates,
+     not forecasts. If alignment or USD math fails, state the gap and do not present untested
+     weights as quantitatively sized.
 6. **Check Turkey-specific adjustments before publishing.**
    - **TMS 29 vs BRSA:** Exclude BRSA-nominal banks from TMS 29 industrial and commercial
      rankings. Explain the comparability gap between nominal bank figures and industrial and
      commercial figures adjusted to period-end purchasing power. Rank banks in a separate nominal
      section only when the user explicitly asks about banks. Check the reporting period and basis.
-   - **Red flags:** State which audit opinions, related-party disclosures, and KAP/SPK sanctions
-     checks were verified and which are missing.
+   - **Finalist governance:** The dossier's `events` list caps at 20 recent items. For each
+     finalist, search a dated range with `data_market_istfin_news` and read relevant filings with
+     `data_market_istfin_disclosure`. Use KAP or web search when IstFin is unavailable. Check
+     audit opinions, related-party transactions, and material legal, customs, or regulatory
+     disputes. Report the dates checked and any coverage gaps.
    - **Dividends:** Do not cite `data_market_bist_screen`'s `dividend_yield` as current yield
      (it is prior reported-year yield and stale vs current price). Use `ttm_dividend_yield` from
      `data_market_bist_dossier` or call `data_market_bist` with `dataset="corporate_actions"` for
@@ -165,6 +170,9 @@ requires_tools:
      share-sale gains and 15% withholding at cash dividend distribution; check exceptions,
      filing requirements and treaty treatment. State any assumed FX conversion spread and
      commissions separately. Don't present gross estimates as after-tax.
+
+Whenever cited sources exist, call `compose_citations` before writing the report and attach
+numbered `[N]` markers to material claims.
 
 In the final report, show which sectors you over- or underweight and why, citing the REER trend,
 sector FX betas, and the Turkish USD Eurobond hurdle used in that decision. Flag any unavailable

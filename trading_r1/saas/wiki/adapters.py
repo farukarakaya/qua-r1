@@ -9,7 +9,6 @@ import asyncio
 import calendar
 import logging
 import re
-import unicodedata
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import replace
@@ -50,24 +49,14 @@ _FINANCIAL_REASON = "UFRS financial institution: industrial operating margin ina
 _STATEMENT_LABELS = {
     "revenue": ("hasilat", "satis gelirleri", "net satislar", "revenue"),
     "operating_profit": ("esas faaliyet kari zarari", "faaliyet kari zarari", "operating profit"),
-    "net_income": (
-        "ana ortaklik paylari",
-        "ana ortakliga ait net donem kari zarari",
-        "net donem kari zarari",
-        "donem net kari zarari",
-        "net income",
-    ),
+    "net_income": bist_data.NET_INCOME_LABELS,
     "ebitda": ("favok", "ebitda"),
     "net_debt": ("net borc", "net finansal borc", "net debt"),
     "cash": ("nakit ve nakit benzerleri", "cash and cash equivalents"),
     "short_debt": ("kisa vadeli borclanmalar", "short term borrowings"),
     "current_long_debt": ("uzun vadeli borclanmalarin kisa vadeli kisimlari",),
     "long_debt": ("uzun vadeli borclanmalar", "long term borrowings"),
-    "operating_cash_flow": (
-        "isletme faaliyetlerinden kaynaklanan net nakit",
-        "isletme faaliyetlerinden nakit akislari",
-        "operating cash flow",
-    ),
+    "operating_cash_flow": bist_data.OPERATING_CASH_FLOW_LABELS,
     "capex": (
         "maddi duran varlik alimlari",
         "maddi ve maddi olmayan duran varlik alimlari",
@@ -422,15 +411,6 @@ def normalize_istfin_ratios(
     )
 
 
-def _label(value: str) -> str:
-    ascii_text = (
-        unicodedata.normalize("NFKD", value.casefold().replace("ı", "i"))
-        .encode("ascii", "ignore")
-        .decode()
-    )
-    return " ".join(re.findall(r"[a-z0-9]+", ascii_text))
-
-
 _FINANCIAL_SECTOR_RE = re.compile(
     r"\b(?:bank\w*|sigorta\w*|insur\w*|finans\w*|financ\w*|leasing|"
     r"faktoring|yatirim ortak\w*|menkul\w*|araci kurum\w*|emeklilik|mali kurulus\w*)\b"
@@ -439,7 +419,7 @@ _FLOW_METRICS = ("revenue", "operating_profit", "net_income", "ebitda")
 
 
 def _financial_sector(sector: str | None) -> bool:
-    return bool(sector and _FINANCIAL_SECTOR_RE.search(_label(sector)))
+    return bool(sector and _FINANCIAL_SECTOR_RE.search(bist_data.normalize_statement_label(sector)))
 
 
 def resolve_bist_reporting_group(
@@ -531,7 +511,9 @@ def _statement_values(rows: Sequence[Row]) -> dict[date, dict[str, Decimal]]:
                 if _PERIOD.fullmatch(column):
                     day = _period_end(column)
                     by_period.setdefault(day, {})
-                    if value is not None and (field := labels.get(_label(item))):
+                    if value is not None and (
+                        field := labels.get(bist_data.normalize_statement_label(item))
+                    ):
                         add(day, *field, value)
         elif period := row.get("period_end") or row.get("period") or row.get("date"):
             day = _period_end(period)

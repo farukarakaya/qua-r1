@@ -8,6 +8,7 @@ import datetime as dt
 import json
 import math
 import re
+import unicodedata
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat
@@ -22,6 +23,18 @@ _STATEMENTS = {
     "income_statement": "get_income_stmt",
     "cash_flow": "get_cashflow",
 }
+NET_INCOME_LABELS = (
+    "ana ortaklik paylari",
+    "ana ortakliga ait net donem kari zarari",
+    "net donem kari zarari",
+    "donem net kari zarari",
+    "net income",
+)
+OPERATING_CASH_FLOW_LABELS = (
+    "isletme faaliyetlerinden kaynaklanan net nakit",
+    "isletme faaliyetlerinden nakit akislari",
+    "operating cash flow",
+)
 _CACHEABLE_DATASETS = frozenset(
     {
         "profile",
@@ -112,6 +125,15 @@ class BistDataOutput(Output):
     symbol: str | None = None
     rows: Annotated[list[_Row], hint(rows=24)]
     notes: list[str] = []
+
+
+def normalize_statement_label(value: str) -> str:
+    ascii_text = (
+        unicodedata.normalize("NFKD", value.casefold().replace("ı", "i"))
+        .encode("ascii", "ignore")
+        .decode()
+    )
+    return " ".join(re.findall(r"[a-z0-9]+", ascii_text))
 
 
 def _rows(data: Any, limit: int | None = None) -> list[dict[str, Any]]:
