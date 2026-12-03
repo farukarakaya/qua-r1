@@ -84,12 +84,17 @@ def schema_of(model: type[BaseModel]) -> dict[str, Any]:
 
 
 def hint(
-    *, hidden: bool = False, rows: int | None = None, axes: tuple[str, str] | None = None
+    *,
+    hidden: bool = False,
+    rows: int | None = None,
+    axes: tuple[str, str] | None = None,
+    fields: tuple[str, ...] | None = None,
 ) -> FieldInfo:
     """Rendering hints for a field, as data in its schema: ``hidden`` keeps it out of the text
     (it stays in the payload and chains); ``rows`` sets how many rows of a table are shown;
     ``axes`` names the sibling lists a matrix (a list of rows) is laid out against, rows then
-    columns: one labelled table, the axes not repeated."""
+    columns: one labelled table, the axes not repeated. ``fields`` selects keys to show for
+    an object without changing its payload."""
     extra: dict[str, Any] = {}
     if hidden:
         extra["x-hidden"] = True
@@ -97,6 +102,8 @@ def hint(
         extra["x-rows"] = rows
     if axes is not None:
         extra["x-axes"] = list(axes)
+    if fields is not None:
+        extra["x-fields"] = list(fields)
     return Field(json_schema_extra=extra)
 
 

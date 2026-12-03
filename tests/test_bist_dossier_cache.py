@@ -13,12 +13,15 @@ from sqlalchemy.dialects import postgresql
 
 from trading_r1.assembly import catalog_tool_registry
 from trading_r1.contract.spec import ToolError
+from trading_r1.runtime.dispatch import dispatch
 from trading_r1.runtime.prompts import build_system_prompt
 from trading_r1.runtime.sources import source_scope
+from trading_r1.runtime.tool_registry import ToolRegistry, ToolSessionState
 from trading_r1.saas.config import HostedConfig
 from trading_r1.saas.wiki import adapters, ingestion, jobs, query, service
 from trading_r1.saas.wiki.freshness import is_coverage_fresh
 from trading_r1.saas.wiki.service import WikiService
+from trading_r1.tools.core.evidence import build_evidence_spec
 from trading_r1.tools.data.market import bist_data, istfin, wiki
 from trading_r1.tools.data.wiki_port import WikiPort, wiki_scope
 
@@ -416,10 +419,10 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
         ]
         view = {
             "entity": {"canonical_key": "XIST:LILAK", "name": "Lila Kağıt"},
-            "profile": {"longName": "Lila Kağıt"},
+            "profile": {"longName": "Lila Kağıt", "industry": "Paper", "ask_size": 1234},
             "key_metrics": [{"metric_key": "revenue", "source_revision_id": financial_revision}],
             "income_statement": [],
-            "balance_sheet": [],
+            "balance_sheet": [{"Item": "Nakit ve nakit benzerleri", "2025": 125000000}],
             "cash_flow": [],
             "corporate_actions": [],
             "holders": [],
@@ -434,6 +437,8 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
                     "source_revision_ids": [str(uuid4()), event_revision, str(financial_revision)],
                 },
                 {"title": "Genel Kurul", "source_revision_id": str(uuid4())},
+                *[{"title": "Pay Alım Satım Bildirimi"}] * 5,
+                {"title": "Previous filing"},
             ],
             "source_revisions": revisions,
             "freshness": {},
@@ -441,20 +446,48 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
         }
         port = AsyncMock(spec=WikiPort)
         port.read_bist_dossier.return_value = view
-        handler = wiki.WIKI_SPECS[0].handler
+        spec = wiki.WIKI_SPECS[0]
+        registry = ToolRegistry()
+        state = ToolSessionState()
+        registry.register(spec)
+        registry.register(build_evidence_spec(state.evidence))
         with wiki_scope(port), source_scope(_Bibliography()):
-            result = await handler(wiki.DossierRequest(symbol="LILAK"))
+            result = await dispatch(
+                spec.name, {"symbol": "LILAK"}, registry=registry, session_state=state
+            )
 
+        self.assertTrue(result.ok, result.text)
         port.read_bist_dossier.assert_awaited_once_with("LILAK", force_refresh=False)
-        self.assertEqual(result.provenance.subject, "XIST:LILAK")
+        self.assertEqual(result.meta["subject"], "XIST:LILAK")
         payload = result.payload
         self.assertEqual(
             payload["source_revisions"],
             [{**revision, "citation": i} for i, revision in enumerate(revisions, 1)],
         )
         self.assertEqual(payload["key_metrics"][0]["citation"], 1)
-        self.assertEqual([event.get("citation") for event in payload["events"]], [1, 2, None])
+        self.assertEqual(
+            [event.get("citation") for event in payload["events"]], [1, 2] + [None] * 7
+        )
         self.assertEqual(payload["red_flag_signals"], [])
+        self.assertIn("industry=Paper", result.text)
+        self.assertIn("metric_key=revenue | citation=1", result.text)
+        self.assertIn("title=Finansal Rapor | citation=1", result.text)
+        self.assertIn("balance_sheet: 1 items, not shown", result.text)
+        self.assertNotIn("source_revision_id", result.text)
+        self.assertNotIn("ask_size", result.text)
+        self.assertNotIn("Nakit ve nakit benzerleri", result.text)
+        self.assertNotIn("Previous filing", result.text)
+        self.assertEqual(payload["profile"]["ask_size"], 1234)
+        self.assertEqual(payload["events"][0]["source_revision_ids"], [event_revision])
+        self.assertEqual(payload["events"][8]["title"], "Previous filing")
+        lookup = await dispatch(
+            "evidence",
+            {"id": result.evidence_id, "path": "balance_sheet[0].2025"},
+            registry=registry,
+            session_state=state,
+        )
+        self.assertTrue(lookup.ok, lookup.text)
+        self.assertEqual(lookup.payload["value"], '"125.00M TRY"')
 
     async def test_dossier_tool_flags_cash_conversion_free_float_and_kap_events(self) -> None:
         revision = str(uuid4())
