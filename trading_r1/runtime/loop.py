@@ -411,8 +411,9 @@ class Run:
             else Termination.TIMEOUT
         )
         self.send(events.Phase(label="report"))
-        prompt = harness_note(WRAP_UP_PROMPT)
         try:
+            context = await self.agent.wrap_up_context() if self.agent.wrap_up_context else ""
+            prompt = harness_note(f"{WRAP_UP_PROMPT}\n\n{context}" if context else WRAP_UP_PROMPT)
             response = await self.agent.caller.turn(
                 [*self.model_messages(), prompt], None, purpose=Purpose.FINAL, keep_recent=0
             )
