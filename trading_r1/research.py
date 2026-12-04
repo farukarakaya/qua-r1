@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from trading_r1.assembly import build_tool_registry, default_skill_registry, run_binder
-from trading_r1.providers import ModelProfile, get_profile
+from trading_r1.providers import ModelProfile, get_profile, provider_for
 from trading_r1.providers.client import conversation_scope
 from trading_r1.providers.discovery import with_context_window
 from trading_r1.providers.health import ensure_local_ready
@@ -26,13 +26,16 @@ from trading_r1.runtime.agent import Agent
 from trading_r1.runtime.elicitation import WaitForAnswers
 from trading_r1.runtime.evidence import EvidenceStore
 from trading_r1.runtime.memory import MemoryStore
+from trading_r1.runtime.model_call import ModelCaller
 from trading_r1.runtime.modes import get_mode, resolve_mode
-from trading_r1.runtime.run_state import RunPolicy, Termination
+from trading_r1.runtime.run_state import RunContext, RunPolicy, Termination
 from trading_r1.runtime.session import recorder
 from trading_r1.runtime.session.store import SessionStore, TurnRecorder
 from trading_r1.runtime.skill_registry import SkillRegistry
 from trading_r1.runtime.sources import source_scope
+from trading_r1.runtime.tool_registry import ToolRegistry
 from trading_r1.state.runtime_config import RuntimeConfig, load_runtime_config
+from trading_r1.tools.core.bist_governance import GovernanceReviewer
 from trading_r1.tools.data.market.bist_screen import screen_capture_scope
 from trading_r1.tools.web import FetchCache, citation_finalizer
 from trading_r1.tools.web.cache import Citation
@@ -108,6 +111,7 @@ async def run_research(
     allow_istfin_unattended: bool = False,
     attachments: list[dict[str, Any]] | None = None,
     conversation_id: str | None = None,
+    use_bist_governance: bool = False,
 ) -> dict[str, Any]:
     """Run a deep-research trajectory end-to-end and return it (with citations).
 
@@ -143,6 +147,37 @@ async def run_research(
         skills = skill_registry if skill_registry is not None else default_skill_registry()
         if policy is not RunPolicy.INTERACTIVE:
             document_context = ""
+        reviewer: GovernanceReviewer | None = None
+        bind_tools = run_binder(skills)
+        finalize_citations = citation_finalizer(cache)
+
+        def bind(base: ToolRegistry, run: RunContext) -> ToolRegistry:
+            nonlocal reviewer
+            registry = bind_tools(base, run)
+            if use_bist_governance:
+                review_config = config.model_copy(
+                    update={
+                        "generation": config.generation.model_copy(
+                            update={"max_tokens": min(8192, config.generation.max_tokens)}
+                        ),
+                    }
+                )
+                reviewer = GovernanceReviewer(
+                    registry,
+                    run,
+                    ModelCaller(provider_for(profile, client), profile, review_config),
+                )
+                registry.register(reviewer.spec())
+            return registry
+
+        def finalize(text: str) -> tuple[str, dict[str, Any]]:
+            if reviewer is not None and (note := reviewer.report_note()):
+                text += f"\n\n{note}"
+            return finalize_citations(text)
+
+        async def wrap_up_context() -> str:
+            return await reviewer.wrap_up_context() if reviewer is not None else ""
+
         agent = Agent(
             profile=profile,
             registry=build_tool_registry(
@@ -160,8 +195,9 @@ async def run_research(
             ),
             config=config,
             client=client,
-            finalize=citation_finalizer(cache),
-            bind=run_binder(skills),
+            finalize=finalize,
+            wrap_up_context=wrap_up_context if use_bist_governance else None,
+            bind=bind,
             skill_registry=skills,
             stream_tokens=stream_tokens,
             # One backbone pass over the draft, when the user turned it on: the model rereads
@@ -176,13 +212,17 @@ async def run_research(
             delivery=delivery,
         )
         with source_scope(cache), screen_capture_scope():
-            traj = await agent.run(
-                question,
-                on_event=on_event,
-                history=history,
-                reference_data="\n\n".join(filter(None, (turn_guidance, document_context))),
-                attachments=attachments,
-            )
+            try:
+                traj = await agent.run(
+                    question,
+                    on_event=on_event,
+                    history=history,
+                    reference_data="\n\n".join(filter(None, (turn_guidance, document_context))),
+                    attachments=attachments,
+                )
+            finally:
+                if reviewer is not None:
+                    await reviewer.close()
     traj["citations"] = [c.to_dict() for c in cache.citations]
     return traj
 

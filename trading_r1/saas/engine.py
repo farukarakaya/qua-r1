@@ -510,6 +510,7 @@ class HostedResearchEngine:
                     turn_guidance=turn_guidance,
                     use_istfin=req.enable_istfin,
                     use_wiki=use_wiki,
+                    use_bist_governance=True,
                     allow_istfin_unattended=req.enable_istfin,
                     allowed_tools=req.allowed_tools,
                     skill_registry=builtin_skill_registry(),
