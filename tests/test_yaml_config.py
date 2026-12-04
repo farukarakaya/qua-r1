@@ -331,7 +331,6 @@ class YamlConfigurationTests(unittest.IsolatedAsyncioTestCase):
         with patch("trading_r1.saas.engine.run_research", research):
             result = await HostedResearchEngine().execute(request, lambda *_: None)
         self.assertEqual(result.status, "completed")
-        self.assertTrue(research.await_args.kwargs["use_bist_governance"])
         runtime = research.await_args.kwargs["config"]
         self.assertEqual(runtime.reader.char_budget, 18000)
         self.assertEqual(runtime.limits.max_rounds, 12)

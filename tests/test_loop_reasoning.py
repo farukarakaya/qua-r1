@@ -39,7 +39,6 @@ def _run(state: RunState, content: str) -> Run:
         caller=_Caller(AssistantTurn(content=content, reasoning="why", native=_NATIVE)),
         grounding_review=False,
         stream_tokens=False,
-        wrap_up_context=None,
     )
     session_state = SimpleNamespace(visible_schemas=lambda registry: [])
     return Run(agent, state, object(), session_state, lambda *args: None)
@@ -62,14 +61,7 @@ class LoopReasoningTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_wrap_up_keeps_native_reasoning_on_the_report(self):
         state = _state()
-
-        async def context():
-            return "The diligence review found a material issue."
-
-        run = _run(state, "Budget report.")
-        run.agent.wrap_up_context = context
-        await run.wrap_up()
+        await _run(state, "Budget report.").wrap_up()
         self.assertEqual(state.termination, Termination.BUDGET_REPORT)
         self.assertEqual(state.messages[-1]["content"], "Budget report.")
         self.assertEqual(state.messages[-1]["_native"], _NATIVE)
-        self.assertIn("The diligence review found a material issue.", state.messages[-2]["content"])

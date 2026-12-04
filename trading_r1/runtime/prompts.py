@@ -419,14 +419,6 @@ def build_system_prompt(
             "`bist-portfolio` before selecting names or weights. Screen the full BIST, verify "
             "shortlist fundamentals, and compute portfolio risk in USD against XU100."
         )
-    if registry.get("review_bist_governance") is not None:
-        parts.append(
-            "For a ranked BIST stock list, start `review_bist_governance` on the full shortlist "
-            "before USD risk analysis. Let the reviewer handle filing searches while you handle "
-            "valuation and USD risk. If valuation and risk data are ready, collect immediately. "
-            "Use your own filing tools only after collecting and only for material gaps. "
-            "Disclose unreviewed names and incomplete governance checks."
-        )
     if registry.get("read_doc") is not None:
         parts.append(
             "## Imported reports\n\n"

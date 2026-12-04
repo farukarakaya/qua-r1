@@ -96,9 +96,7 @@ requires_tools:
    duplicate CBRT/TÜİK data from `data_macro_turkey`. Use 3 to 6
    plain keywords per query without `site:` operators; add dates only when needed. Distinguish
    reported numbers from forecasts and targets.
-5. **Compute USD risk before sizing (required for portfolios and ranked BIST lists).** On ranked
-   lists, if `review_bist_governance` is available, call `start` once with the whole finalist list
-   before computing risk. Include the intended as-of date for a historical ranking. Then use
+5. **Compute USD risk before sizing (required for portfolios and ranked BIST lists).** Use
    `data_market_aligned_prices` for all candidates, `USDTRY=X` and `XIST:XU100` in one request
    (3 to 5 years of daily bars preferred; use weekly only on genuinely shared closes). Check the
    actual dates, bars dropped and price bases.
@@ -147,12 +145,8 @@ requires_tools:
      rankings. Explain the comparability gap between nominal bank figures and industrial and
      commercial figures adjusted to period-end purchasing power. Rank banks in a separate nominal
      section only when the user explicitly asks about banks. Check the reporting period and basis.
-   - **Finalist governance:** If you started `review_bist_governance`, let it search filings while
-     you handle valuation and risk. Call `collect` before any separate filing diligence or writing
-     the ranking. Incorporate its findings and source citations. Treat unchecked or
-     subsequently added names as unreviewed unless you verify them directly. Otherwise, the
-     dossier's `events` list caps at 20 recent items. For each finalist, search a dated range
-     with `data_market_istfin_news` and read relevant filings with
+   - **Finalist governance:** The dossier's `events` list caps at 20 recent items. For each
+     finalist, search a dated range with `data_market_istfin_news` and read relevant filings with
      `data_market_istfin_disclosure`. Use KAP or web search when IstFin is unavailable. Check
      audit opinions, related-party transactions, and material legal, customs, or regulatory
      disputes. Report the dates checked and any coverage gaps.

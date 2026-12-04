@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from typing import Any
 
 from trading_r1.contract import events
@@ -91,7 +91,6 @@ class Agent:
         client: Any | None = None,
         bind: Bind | None = None,
         finalize: Callable[[str], tuple[str, dict[str, Any]]] | None = None,
-        wrap_up_context: Callable[[], Awaitable[str]] | None = None,
         skill_registry: SkillRegistry | None = None,
         stream_tokens: bool = False,
         grounding_review: bool = False,
@@ -110,7 +109,6 @@ class Agent:
         self.provider = provider_for(profile, client)
         self.caller = ModelCaller(self.provider, profile, self.config)
         self._bind = bind
-        self.wrap_up_context = wrap_up_context
         self.skill_registry = skill_registry
         # When True, model calls stream and their content deltas are surfaced as ``token``
         # events (the report fills live). Off by default, so a non-streaming request issues one
@@ -178,7 +176,6 @@ class Agent:
             memory=self._memory,
             policy=self._policy,
             ask_questions=ask_questions if wait_for_answers is not None else None,
-            wrap_up_at=wrap_up_at,
         )
         registry = self._bind(self.registry, context) if self._bind else self.registry
         system_prompt = build_system_prompt(

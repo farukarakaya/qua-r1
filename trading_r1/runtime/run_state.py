@@ -99,7 +99,6 @@ class RunContext:
     memory: MemoryStore | None = None
     policy: RunPolicy = RunPolicy.INTERACTIVE
     ask_questions: AskQuestions | None = None
-    wrap_up_at: float = float("inf")
 
 
 @dataclass
