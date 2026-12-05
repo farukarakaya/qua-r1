@@ -327,7 +327,7 @@ class IdeaRequest(BaseModel):
 
 class CreateSessionRequest(BaseModel):
     title: str | None = Field(None, max_length=160)
-    question: str | None = Field(None, min_length=1, max_length=4000)
+    question: str | None = Field(None, min_length=1)
     request_key: str | None = Field(None, min_length=1, max_length=128)
     mode: str | None = Field(None, max_length=32)
     attachment_ids: list[UUID] = Field(default_factory=list, max_length=MAX_ATTACHMENTS_PER_TURN)
@@ -348,7 +348,7 @@ class RenameSessionRequest(BaseModel):
 
 
 class CreateRunRequest(BaseModel):
-    question: str = Field(..., min_length=1, max_length=4000)
+    question: str = Field(..., min_length=1)
     request_key: str = Field(..., min_length=1, max_length=128)
     mode: str | None = Field(None, max_length=32)
     attachment_ids: list[UUID] = Field(default_factory=list, max_length=MAX_ATTACHMENTS_PER_TURN)

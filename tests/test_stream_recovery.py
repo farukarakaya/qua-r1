@@ -5,22 +5,31 @@ import json
 import unittest
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import httpx
 from openai import APIError, AuthenticationError
 
 from trading_r1.assembly import catalog_tool_registry
+from trading_r1.providers.base import AssistantTurn, ToolCall
 from trading_r1.providers.openai import OpenAIProvider, _turn_from_response
 from trading_r1.providers.profiles import ModelProfile
 from trading_r1.runtime.agent import Agent
 from trading_r1.runtime.recovery import BACKOFF, FATAL, classify_model_error
+from trading_r1.runtime.tool_registry import ToolRegistry
 from trading_r1.state.runtime_config import BackoffConfig, LimitsConfig, RuntimeConfig
+from trading_r1.tools.compute.arithmetic import SPEC as CALC_SPEC
 
 _PROFILE = ModelProfile(name="fixture", model="fixture", provider="openai-responses")
 _REQUEST = httpx.Request("POST", "https://example.test/v1/responses")
 _BROKEN = (
     "stream error: stream disconnected before completion: stream closed before response.completed"
+)
+_RAW_TOOL_REPLY = "<tool_call>compose_citations<arg_key>citations</arg_key></tool_call>"
+_SUFFIXED_TOOL_REPLY = (
+    "<tool_calls:6124c78e><tool_call:6124c78e>load_tool"
+    '<arg_value:6124c78e>["compose_citations"]</arg_value:6124c78e>'
+    "</tool_call:6124c78e></tool_calls:6124c78e>"
 )
 
 
@@ -95,6 +104,55 @@ class StreamRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await agent.run("Report", on_event=lambda k, d: events.append((k, d)))
         self.assertEqual([d["content"] for k, d in events if k == "last_message"], ["Final."])
         self.assertEqual(create.await_count, 2)
+
+    async def run_wrap_up(self, first_reply, retry_reply):
+        research = AssistantTurn(
+            tool_calls=[ToolCall(id="call_once", name="calc", arguments='{"expression":"2+2"}')]
+        )
+        generate = AsyncMock(side_effect=[research, first_reply, retry_reply])
+        registry = ToolRegistry()
+        registry.register(CALC_SPEC)
+        config = RuntimeConfig(limits=LimitsConfig(max_tool_calls=1, max_regenerate_retries=1))
+        events = []
+        with patch(
+            "trading_r1.runtime.agent.provider_for", return_value=SimpleNamespace(generate=generate)
+        ):
+            agent = Agent(profile=_PROFILE, registry=registry, config=config)
+            result = await agent.run(
+                "Calculate twice two.", on_event=lambda kind, data: events.append((kind, data))
+            )
+        self.assertEqual(generate.await_count, 3)
+        self.assertEqual([c.kwargs["tools"] for c in generate.await_args_list[1:]], [None, None])
+        self.assertEqual([d["name"] for k, d in events if k == "tool_call"], ["calc"])
+        self.assertEqual(len(result["evidence"]), 1)
+        self.assertNotRegex(json.dumps(result["messages"]), r"<tool_calls?[:>]")
+        return result, events
+
+    async def test_wrap_up_retries_text_tool_commands(self):
+        for command in (_RAW_TOOL_REPLY, _SUFFIXED_TOOL_REPLY):
+            with self.subTest(command=command):
+                result, events = await self.run_wrap_up(
+                    AssistantTurn(content=command), AssistantTurn(content="The answer is four.")
+                )
+                self.assertEqual(result["termination"], "budget_report")
+                self.assertEqual(result["text"], "The answer is four.")
+                self.assertEqual(
+                    [d["content"] for k, d in events if k == "last_message"],
+                    ["The answer is four."],
+                )
+
+    async def test_wrap_up_cannot_publish_a_tool_command_after_retries(self):
+        result, events = await self.run_wrap_up(
+            AssistantTurn(content=_SUFFIXED_TOOL_REPLY),
+            AssistantTurn(
+                content="Preparing citations.",
+                tool_calls=[ToolCall(id="blocked", name="compose_citations", arguments="{}")],
+            ),
+        )
+        self.assertEqual(result["termination"], "max_rounds")
+        self.assertEqual(result["text"], "")
+        self.assertIn("tool command instead of an answer", result["error"])
+        self.assertFalse(any(k == "last_message" for k, _ in events))
 
     async def run_fixture(self, failures):
         tool = SimpleNamespace(

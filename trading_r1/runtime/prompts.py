@@ -197,10 +197,10 @@ SYSTEM_PROMPT_ANALYTICAL = "\n\n".join(
     ]
 )
 
-# The no-tools turn at the end of a run's time (runtime/agent.py ``_wrap_up``).
+# The no-tools turn at the run's budget or deadline.
 WRAP_UP_PROMPT = (
-    "The time for this run is nearly up. Stop researching and write your answer now from what "
-    "you have, and say briefly what you did not get to."
+    "Research is finished and tools are unavailable. Write the report in Markdown now using "
+    "the evidence already collected. Cite existing sources inline and briefly state any gaps."
 )
 
 PROMPT_VARIANTS = {

@@ -56,6 +56,7 @@ class LimitsConfig(_Section):
     run_timeout_s: int = 2700  # 45 min: hard ceiling on the whole run
     max_rounds: int = 100
     max_tool_calls: int | None = Field(None, ge=1)
+    tool_concurrency: int = Field(8, ge=1)
     max_transient_retries: int = 10
     max_truncation_escalations: int = 3
     max_regenerate_retries: int = 3

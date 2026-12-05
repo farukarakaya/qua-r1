@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
@@ -32,10 +33,12 @@ from trading_r1.runtime.context_budget import (
     window_of,
 )
 from trading_r1.runtime.retry import backoff_delay, retry_after_s
+from trading_r1.runtime.run_state import harness_note
 from trading_r1.runtime.session import recorder
 from trading_r1.state.runtime_config import RuntimeConfig
 
 _LOG = logging.getLogger(__name__)
+_RAW_TOOL_CALL = re.compile(r"<tool_calls?(?::[\w-]+)?\s*>", re.IGNORECASE)
 
 CONTEXT_FULL = (
     "The model's context window is full, so the run stopped before answering. If earlier turns "
@@ -102,8 +105,7 @@ class Budget:
         return Step("stop")
 
     def after_blank(self) -> bool:
-        """Whether to re-ask a turn with neither tool calls nor content (a failed generation,
-        not an answer), under the same bound as a malformed generation."""
+        """Whether to re-ask a turn without usable output."""
         if self.regenerated >= self.cfg.limits.max_regenerate_retries:
             return False
         self.regenerated += 1
@@ -298,10 +300,25 @@ class ModelCaller:
                 if nxt is not None:
                     max_tokens = nxt
                     continue
-            if not response.is_actionable:
+            has_tool_markup = _RAW_TOOL_CALL.match((response.content or "").lstrip()) is not None
+            invalid_tool_reply = bool(response.tool_calls and not tools) or (
+                not response.tool_calls and has_tool_markup
+            )
+            if invalid_tool_reply or not response.is_actionable:
                 if purpose is not Purpose.OPTIONAL and budget.after_blank():
+                    if invalid_tool_reply and not tools:
+                        reminder = harness_note(
+                            "Write the report in Markdown using existing evidence and citations. "
+                            "Tools are unavailable in this step."
+                        )
+                        if work[-1:] != [reminder]:
+                            work = [*work, reminder]
                     continue
-                self.last_failure = "the model returned an empty reply"
+                self.last_failure = (
+                    "The model returned a tool command instead of an answer."
+                    if invalid_tool_reply
+                    else "the model returned an empty reply"
+                )
                 return None
             return response
 

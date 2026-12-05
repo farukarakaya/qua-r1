@@ -22,8 +22,10 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from trading_r1.contract import events
-from trading_r1.providers.base import AssistantTurn, tool_arguments
+from trading_r1.providers.base import AssistantTurn, ToolCall, tool_arguments
 from trading_r1.providers.usage import TokenBudgetExceeded
+from trading_r1.runtime.arg_coercion import coerce_args
+from trading_r1.runtime.chaining import embed_references, referenced_ids
 from trading_r1.runtime.checkpoint import DecisionCheckpoint, DecisionNotes
 from trading_r1.runtime.context_budget import estimate_tokens, schema_tokens
 from trading_r1.runtime.dispatch import DispatchResult, dispatch_json_args
@@ -41,6 +43,17 @@ _LOG = logging.getLogger(__name__)
 _UI_RESULT_BUDGET = 600  # chars of a data/compute result surfaced to the UI trace
 # The argument that names what a data call is about, in the order the tools use them.
 _SUBJECT_ARGS = ("symbol", "symbols", "series", "category", "query", "date")
+_TOOL_BARRIERS = {
+    "load_tool",
+    "load_skill",
+    "update_plan",
+    "ask_user",
+    "remember",
+    "forget",
+    "core_record_discovery",
+    "evidence",
+    "compose_citations",
+}
 
 
 def _ui_tool_result(result: DispatchResult) -> str | None:
@@ -108,6 +121,10 @@ class Run:
         self.recording = recorder.current()
         self.checkpoint = self.recording.load_checkpoint() if self.recording else None
 
+    def _tool_limit_reached(self) -> bool:
+        limit = self.cfg.limits.max_tool_calls
+        return limit is not None and len(self.state.tool_log) >= limit
+
     def model_messages(self) -> list[dict[str, Any]]:
         if self.checkpoint is None:
             return self.state.messages
@@ -127,10 +144,7 @@ class Run:
             # from what it has rather than ending with none.
             if state.rounds and (
                 state.rounds >= limits.max_rounds
-                or (
-                    limits.max_tool_calls is not None
-                    and len(state.tool_log) >= limits.max_tool_calls
-                )
+                or self._tool_limit_reached()
                 or asyncio.get_running_loop().time() >= state.wrap_up_at
             ):
                 await self.wrap_up()
@@ -227,25 +241,22 @@ class Run:
         return turn
 
     async def tool_step(self, turn: AssistantTurn) -> None:
-        """Dispatch the message's calls and append their results."""
+        """Dispatch independent calls together and append results in model order."""
         state = self.state
         max_calls = self.cfg.limits.max_tool_calls
+        allowed = (
+            len(turn.tool_calls) if max_calls is None else max(0, max_calls - len(state.tool_log))
+        )
+        work = turn.tool_calls[:allowed]
+        concurrency = self.cfg.limits.tool_concurrency
+        # Same-turn references depend on evidence being assigned in call order.
+        parallel = concurrency > 1 and not any(self._has_unresolved_refs(tc) for tc in work)
+        slots = asyncio.Semaphore(concurrency)
         notes: DecisionNotes | None = None
         checkpoint_call_id = ""
-        for tc in turn.tool_calls:
-            if max_calls is not None and len(state.tool_log) >= max_calls:
-                state.messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tc.id,
-                        "content": "Error: per-run tool call limit reached.",
-                    }
-                )
-                state.tool_log.append(
-                    {"name": tc.name, "args": {}, "ok": False, "error": "tool_limit_reached"}
-                )
-                continue
-            result = await self._execute(tc)
+
+        def append_result(tc: ToolCall, result: DispatchResult) -> None:
+            nonlocal notes, checkpoint_call_id
             message = result.to_message(tc.id)
             if result.ok and result.name == "update_plan":
                 decision = getattr(result.validated_args, "decision", None)
@@ -257,6 +268,46 @@ class Run:
                 message["_pointer"] = f"[Evidence read: {id_}{'.' + path if path else ''}]"
             state.messages.append(message)
             state.tool_log.append(result.to_log())
+
+        async def execute_bounded(tc: ToolCall) -> DispatchResult:
+            async with slots:
+                return await self._execute(tc)
+
+        batch: list[ToolCall] = []
+
+        async def flush() -> None:
+            if not batch:
+                return
+            tasks: list[asyncio.Task[DispatchResult]] = []
+            try:
+                async with asyncio.TaskGroup() as group:
+                    tasks = [group.create_task(execute_bounded(tc)) for tc in batch]
+            finally:
+                # Keep completed results if the run timed out during this batch.
+                for tc, task in zip(batch, tasks, strict=True):
+                    if not task.cancelled() and task.exception() is None:
+                        append_result(tc, task.result())
+                batch.clear()
+
+        for tc in work:
+            spec = self.registry.get(tc.name)
+            if not parallel or (spec is not None and spec.name in _TOOL_BARRIERS):
+                await flush()
+                append_result(tc, await self._execute(tc))
+            else:
+                batch.append(tc)
+        await flush()
+        for tc in turn.tool_calls[allowed:]:
+            state.messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tc.id,
+                    "content": "Error: per-run tool call limit reached.",
+                }
+            )
+            state.tool_log.append(
+                {"name": tc.name, "args": {}, "ok": False, "error": "tool_limit_reached"}
+            )
         if notes is not None:
             self.checkpoint = DecisionCheckpoint.commit(
                 notes,
@@ -268,7 +319,16 @@ class Run:
             if self.recording is not None:
                 self.recording.save_checkpoint(self.checkpoint)
 
-    async def _execute(self, tc: Any) -> DispatchResult:
+    def _has_unresolved_refs(self, tc: ToolCall) -> bool:
+        spec = self.registry.get(tc.name)
+        if spec is None:
+            return False
+        args = coerce_args(tool_arguments(tc.arguments), spec.args)
+        if spec.inline_refs:
+            args, _ = embed_references(args, *spec.inline_refs)
+        return any(self.session_state.evidence.get(id_) is None for id_ in referenced_ids(args))
+
+    async def _execute(self, tc: ToolCall) -> DispatchResult:
         """Dispatch one tool call, with its call and result events."""
         round_no = self.state.rounds
         args = tool_arguments(tc.arguments)
@@ -403,11 +463,7 @@ class Run:
         state = self.state
         at = (
             Termination.MAX_ROUNDS
-            if state.rounds >= self.cfg.limits.max_rounds
-            or (
-                self.cfg.limits.max_tool_calls is not None
-                and len(state.tool_log) >= self.cfg.limits.max_tool_calls
-            )
+            if state.rounds >= self.cfg.limits.max_rounds or self._tool_limit_reached()
             else Termination.TIMEOUT
         )
         self.send(events.Phase(label="report"))
@@ -426,6 +482,7 @@ class Run:
         if not report:
             _LOG.warning("wrap-up returned no content; the run ends at its %s", at.value)
             state.termination = at
+            state.error = self.agent.caller.last_failure
             return
         state.messages += [prompt, _rewritten(response, report)]
         state.termination = Termination.BUDGET_REPORT

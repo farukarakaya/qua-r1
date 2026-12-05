@@ -222,10 +222,11 @@ class Agent:
 
         # A run that hit a budget (time or steps) having written nothing says why, and what to try
         # (usually a smaller model not converging). It is the outcome, not something it said.
-        if state.termination in (
-            Termination.TIMEOUT,
-            Termination.MAX_ROUNDS,
-        ) and not last_text(state.messages[state.turn_from :]):
+        if (
+            state.termination in (Termination.TIMEOUT, Termination.MAX_ROUNDS)
+            and not state.error
+            and not last_text(state.messages[state.turn_from :])
+        ):
             budget = "time budget" if state.termination is Termination.TIMEOUT else "step budget"
             state.error = (
                 f"Stopped before answering: the run hit its {budget}. This can happen when a "

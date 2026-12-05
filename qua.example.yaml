@@ -111,6 +111,7 @@ runtime:
     run_timeout_s: 2700
     max_rounds: 100
     max_tool_calls: null
+    tool_concurrency: 8
     max_transient_retries: 10
     max_truncation_escalations: 3
     max_regenerate_retries: 3
