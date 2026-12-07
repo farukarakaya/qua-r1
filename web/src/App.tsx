@@ -79,6 +79,8 @@ export function App() {
     dev_auth_enabled: false,
   });
   const [user, setUser] = createSignal<User | null>(null);
+  const [councilAvailable, setCouncilAvailable] = createSignal(false);
+  const [council, setCouncil] = createSignal(false);
   const [booting, setBooting] = createSignal(true);
   const [pendingInviteToken, setPendingInviteToken] = createSignal<string | null>(null);
 
@@ -580,6 +582,7 @@ export function App() {
         setAuthConfig(cfg);
         const me = await getMe();
         setUser(me.user);
+        setCouncilAvailable(!!me.council_available);
         try {
           await refreshWorkspacesAndLand();
         } catch (err) {
@@ -634,6 +637,12 @@ export function App() {
 
   async function onAuthenticated(auth: AuthResponse) {
     setUser(auth.user);
+    if (auth.council_available !== undefined) {
+      setCouncilAvailable(!!auth.council_available);
+    } else {
+      const me = await getMe().catch(() => null);
+      setCouncilAvailable(!!me?.council_available);
+    }
     await refreshWorkspacesAndLand();
   }
 
@@ -834,7 +843,8 @@ export function App() {
     const mode = newMode();
     const attachmentIds = newAttachments().map((a) => a.id);
     const selectedIdeaId = ideaId();
-    const input = JSON.stringify([w.id, q, mode, attachmentIds, selectedIdeaId]);
+    const useCouncil = councilAvailable() && council();
+    const input = JSON.stringify([w.id, q, mode, attachmentIds, selectedIdeaId, useCouncil]);
     if (pendingSubmission?.input !== input) {
       pendingSubmission = { input, key: makeRequestKey() };
     }
@@ -845,6 +855,7 @@ export function App() {
         mode,
         attachment_ids: attachmentIds.length > 0 ? attachmentIds : undefined,
         idea_id: selectedIdeaId ?? undefined,
+        council: useCouncil || undefined,
       });
       pendingSubmission = undefined;
       if (scope && sidebarScope() === scope) {
@@ -879,7 +890,8 @@ export function App() {
     const mode = followMode();
     const attachmentIds = followAttachments().map((a) => a.id);
     const selectedIdeaId = ideaId();
-    const input = JSON.stringify([w.id, s.id, q, mode, attachmentIds, selectedIdeaId]);
+    const useCouncil = councilAvailable() && council();
+    const input = JSON.stringify([w.id, s.id, q, mode, attachmentIds, selectedIdeaId, useCouncil]);
     if (pendingFollowUp?.input !== input) {
       pendingFollowUp = { input, key: makeRequestKey() };
     }
@@ -890,6 +902,7 @@ export function App() {
         mode,
         attachment_ids: attachmentIds.length > 0 ? attachmentIds : undefined,
         idea_id: selectedIdeaId ?? undefined,
+        council: useCouncil || undefined,
       });
       pendingFollowUp = undefined;
       if (sidebarScope() !== scope || activeSession()?.id !== s.id) {
@@ -1300,6 +1313,9 @@ export function App() {
                               ideaLibrary={ideaLibrary()}
                               ideaId={ideaId()}
                               onIdeaChange={setIdeaId}
+                              councilAvailable={councilAvailable()}
+                              council={council()}
+                              onCouncilChange={setCouncil}
                               attachments={newAttachments()}
                               uploadingFiles={uploadingTarget() === "new" ? uploadingFiles() : []}
                               uploadingAttachments={uploadingTarget() === "new"}
@@ -1337,6 +1353,9 @@ export function App() {
                                 ideaLibrary={ideaLibrary()}
                                 ideaId={ideaId()}
                                 onIdeaChange={setIdeaId}
+                                councilAvailable={councilAvailable()}
+                                council={council()}
+                                onCouncilChange={setCouncil}
                                 attachments={followAttachments()}
                                 uploadingFiles={uploadingTarget() === "follow" ? uploadingFiles() : []}
                                 uploadingAttachments={uploadingTarget() === "follow"}

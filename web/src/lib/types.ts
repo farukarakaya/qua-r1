@@ -21,6 +21,7 @@ export interface User {
 export interface AuthResponse {
   user: User;
   csrf_token: string;
+  council_available?: boolean;
 }
 
 export interface Workspace {

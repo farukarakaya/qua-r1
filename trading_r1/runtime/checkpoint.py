@@ -11,6 +11,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from trading_r1.runtime.evidence import EvidenceStore
+from trading_r1.runtime.ranking_gate import RankingContract
 
 Short = Annotated[str, Field(max_length=320)]
 EvidenceID = Annotated[str, Field(pattern=r"^e\d+$")]
@@ -37,6 +38,7 @@ class DecisionNotes(BaseModel):
     eligible_actions: list[Short] = Field(max_length=12)
     unresolved: list[Short] = Field(max_length=12)
     next_calculation: Short
+    ranking_contract: RankingContract | None = None
 
 
 class DecisionCheckpoint(BaseModel):

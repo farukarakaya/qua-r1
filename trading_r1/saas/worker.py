@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextlib
+import copy
 import dataclasses
 import logging
 import threading
@@ -640,6 +641,9 @@ async def _claim_or_recover(
             decision_checkpoint=sess_row["decision_checkpoint"],
             model_profile=str(profile_snap.get("profile") or config.model_profile),
             reader_profile=profile_snap.get("reader_profile") or config.reader_profile,
+            council=bool(profile_snap.get("council", False)),
+            council_reviewers=tuple(profile_snap.get("council_reviewers") or ()),
+            council_chairman=profile_snap.get("council_chairman"),
             enable_istfin=bool(profile_snap.get("enable_istfin", config.enable_istfin)),
             allowed_tools=tuple(profile_snap.get("allowed_tools") or config.allowed_tools),
             per_run_timeout_s=config.per_run_timeout_s,
@@ -884,17 +888,48 @@ async def _finalize_run(
                 .where(sessions.c.workspace_id == workspace_id, sessions.c.id == session_id)
                 .values(**sess_updates)
             )
+            run_updates: dict[str, Any] = {
+                "status": "completed",
+                "continuation_messages": outcome.continuation_messages,
+                "clarification": None,
+                "error_code": None,
+                "error_message": None,
+                "finished_at": now,
+            }
+            snap = dict(run_row["profile_snapshot"] or {})
+            if outcome.ranking_gate is not None:
+                gate = copy.deepcopy(outcome.ranking_gate)
+                for candidate in gate["candidates"]:
+                    for check in candidate["checks"]:
+                        if eid := check.get("evidence_id"):
+                            check["evidence_id"] = id_remap.get(eid, eid)
+                snap["ranking_gate"] = gate
+                run_updates["profile_snapshot"] = snap
+            if outcome.council_trace is not None:
+                trace = dict(outcome.council_trace)
+                if trace.get("verified_evidence_ids"):
+                    trace["verified_evidence_ids"] = [
+                        id_remap.get(str(eid), str(eid)) for eid in trace["verified_evidence_ids"]
+                    ]
+                if trace.get("follow_up_outcomes"):
+                    trace["follow_up_outcomes"] = [
+                        {
+                            **item,
+                            "evidence_id": (
+                                id_remap.get(str(item["evidence_id"]), str(item["evidence_id"]))
+                                if item.get("evidence_id")
+                                else None
+                            ),
+                        }
+                        for item in trace["follow_up_outcomes"]
+                        if isinstance(item, dict)
+                    ]
+                snap["council_trace"] = trace
+                run_updates["profile_snapshot"] = snap
             await conn.execute(
                 sa.update(runs)
                 .where(runs.c.workspace_id == workspace_id, runs.c.id == run_id)
-                .values(
-                    status="completed",
-                    continuation_messages=outcome.continuation_messages,
-                    clarification=None,
-                    error_code=None,
-                    error_message=None,
-                    finished_at=now,
-                )
+                .values(**run_updates)
             )
         else:
             await conn.execute(

@@ -178,6 +178,9 @@ type ComposerIdeas = {
   ideaLibrary: IdeaLibrary;
   ideaId: string | null;
   onIdeaChange: (id: string | null) => void;
+  councilAvailable?: boolean;
+  council?: boolean;
+  onCouncilChange?: (enabled: boolean) => void;
 };
 
 function PromptComposer(props: ComposerIdeas & {
@@ -324,6 +327,19 @@ function PromptComposer(props: ComposerIdeas & {
             onSelect={props.onIdeaChange}
             disabled={!!props.disabled || props.submitting}
           />
+          <Show when={props.councilAvailable}>
+            <button
+              type="button"
+              class="qua-action"
+              classList={{ "qua-primary": !!props.council }}
+              aria-pressed={!!props.council}
+              title={t("composer.councilHint")}
+              disabled={props.disabled || props.submitting}
+              onClick={() => props.onCouncilChange?.(!props.council)}
+            >
+              {t("composer.council")}
+            </button>
+          </Show>
           <AttachFilesButton
             label={t(props.compact ? "composer.attach" : "composer.attachFiles")}
             uploading={props.uploadingAttachments}
@@ -406,6 +422,9 @@ export function NewResearchView(props: ComposerIdeas & {
         ideaLibrary={props.ideaLibrary}
         ideaId={props.ideaId}
         onIdeaChange={props.onIdeaChange}
+        councilAvailable={props.councilAvailable}
+        council={props.council}
+        onCouncilChange={props.onCouncilChange}
         attachments={props.attachments}
         uploadingFiles={props.uploadingFiles}
         uploadingAttachments={props.uploadingAttachments}
@@ -773,6 +792,9 @@ export function SessionView(props: ComposerIdeas & {
         ideaLibrary={props.ideaLibrary}
         ideaId={props.ideaId}
         onIdeaChange={props.onIdeaChange}
+        councilAvailable={props.councilAvailable}
+        council={props.council}
+        onCouncilChange={props.onCouncilChange}
         attachments={props.attachments}
         uploadingFiles={props.uploadingFiles}
         uploadingAttachments={props.uploadingAttachments}

@@ -31,6 +31,7 @@ from trading_r1.runtime.context_budget import estimate_tokens, schema_tokens
 from trading_r1.runtime.dispatch import DispatchResult, dispatch_json_args
 from trading_r1.runtime.model_call import CONTEXT_FULL, ContextFull, Purpose, Trimmed, WrapUpDue
 from trading_r1.runtime.prompts import GROUNDING_REVIEW_PROMPT, VERIFY_PROMPT, WRAP_UP_PROMPT
+from trading_r1.runtime.ranking_gate import evaluate_ranking_gate, merge_ranking_contract
 from trading_r1.runtime.run_state import EventCallback, RunState, Termination, harness_note
 from trading_r1.runtime.session import recorder
 from trading_r1.runtime.tool_registry import ToolRegistry, ToolSessionState
@@ -126,11 +127,23 @@ class Run:
         return limit is not None and len(self.state.tool_log) >= limit
 
     def model_messages(self) -> list[dict[str, Any]]:
-        if self.checkpoint is None:
-            return self.state.messages
-        return self.checkpoint.project(self.state.messages, current_run=self.session_state.run)
+        messages = self.state.messages
+        if self.checkpoint is not None:
+            messages = self.checkpoint.project(messages, current_run=self.session_state.run)
+        if self.state.ranking_contract is not None:
+            gate = evaluate_ranking_gate(self.state.ranking_contract, self.session_state.evidence)
+            system, *rest = messages
+            return [
+                {**system, "content": system["content"] + "\n\n" + gate.report_guidance()},
+                *rest,
+            ]
+        return messages
 
     def send(self, event: events.Event) -> None:
+        if self.state.ranking_contract is not None and isinstance(
+            event, (events.Token, events.LastMessage)
+        ):
+            return  # Final assembly publishes the checked ranking.
         events.send(self.emit, event)
 
     async def drive(self) -> None:
@@ -309,6 +322,12 @@ class Run:
                 {"name": tc.name, "args": {}, "ok": False, "error": "tool_limit_reached"}
             )
         if notes is not None:
+            if notes.ranking_contract is not None:
+                state.ranking_contract = merge_ranking_contract(
+                    state.ranking_contract, notes.ranking_contract
+                )
+            if state.ranking_contract is not None:
+                notes = notes.model_copy(update={"ranking_contract": state.ranking_contract})
             self.checkpoint = DecisionCheckpoint.commit(
                 notes,
                 self.session_state.evidence,
@@ -436,7 +455,11 @@ class Run:
         (the authoritative `answer` event carries the rewrite). Best-effort: any
         failure keeps the draft, and a rewrite replaces the draft in the transcript."""
         self.send(events.Phase(label="grounding"))
-        messages = self.state.messages
+        messages = (
+            self.model_messages()
+            if self.state.ranking_contract is not None
+            else self.state.messages
+        )
         review = f"{GROUNDING_REVIEW_PROMPT}\n\n---\n\n{draft}"
         try:
             response = await self.agent.caller.turn(
@@ -452,7 +475,7 @@ class Run:
         new = response.content.strip()
         if not new:
             return None
-        messages[:] = messages[:-1] + [_rewritten(response, new)]
+        self.state.messages[-1] = _rewritten(response, new)
         return new
 
     async def wrap_up(self) -> None:

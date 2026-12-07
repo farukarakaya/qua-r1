@@ -196,6 +196,7 @@ export async function createSession(
     mode?: string;
     attachment_ids?: string[];
     idea_id?: string;
+    council?: boolean;
   },
 ): Promise<{ session: SessionMeta; run: RunRecord | null }> {
   return apiJson(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/sessions`, {
@@ -282,6 +283,7 @@ export async function createRun(
     mode?: string;
     attachment_ids?: string[];
     idea_id?: string;
+    council?: boolean;
   },
 ): Promise<{ run: RunRecord; deduplicated: boolean }> {
   return apiJson(

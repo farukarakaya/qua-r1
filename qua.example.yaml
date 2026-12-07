@@ -145,6 +145,19 @@ runtime:
   grounding:
     enabled: false
 
+  # Optional shared-evidence multi-model council (opt-in per run; off by default).
+  council:
+    enabled: false
+    reviewers: []
+    chairman: null
+    min_reviewers: 1
+    max_evidence_chars: 80000
+    reviewer_max_tokens: 4096
+    chairman_max_tokens: 16384
+    timeout_s: 180.0
+    max_verify_rounds: 3
+    max_verify_tool_calls: 8
+
   # Local-model readiness probes.
   probe:
     timeout_s: 3.0
@@ -218,6 +231,8 @@ saas:
   engine_mode: research
   model_profile: gpt
   reader_profile: null
+  council_reviewers: []
+  council_chairman: null
   enable_istfin: false
   allowed_tools:
   - web.search
@@ -235,6 +250,7 @@ saas:
   - data.market.bist_sectors
   - data.market.istfin_news
   - data.market.istfin_disclosure
+  - data.market.istfin_filing_passage
   - data.market.istfin_ratios
   - data.market.bist_dossier
   - data.market.news_radar

@@ -88,6 +88,9 @@ class EngineRunRequest:
     requested_by: str | None = None
     wait_for_answers: WaitForAnswers | None = None
     idea_snapshot: dict[str, str] | None = None
+    council: bool = False
+    council_reviewers: tuple[str, ...] = ()
+    council_chairman: str | None = None
 
 
 _REPORT_SUMMARY_FIELDS = ("ticker", "rating", "confidence", "price", "as_of")
@@ -123,6 +126,8 @@ class EngineRunOutcome:
     token_usage: dict[str, dict[str, int]] = field(default_factory=dict)
     reported_tokens: int = 0
     decision_checkpoint: dict[str, Any] | None = None
+    ranking_gate: dict[str, Any] | None = None
+    council_trace: dict[str, Any] | None = None
     model: str = ""
     elapsed_s: float = 0.0
     error_code: str | None = None
@@ -288,6 +293,10 @@ class StubResearchEngine:
         )
         await asyncio.sleep(self.step_delay_s)
         events.send(on_event, events.Phase(label="drafting_report"))
+        if req.council:
+            events.send(on_event, events.Phase(label="council_review"))
+            await asyncio.sleep(self.step_delay_s)
+            events.send(on_event, events.Phase(label="council_synthesis"))
 
         raw_answer = (
             f"# Research brief\n\n"
@@ -490,6 +499,19 @@ class HostedResearchEngine:
                 ):
                     radar_prompt = await self._read_radar_prompt()
                 turn_guidance = "\n\n".join(filter(None, (radar_prompt, idea_guidance)))
+                council_reviewers = (
+                    tuple(
+                        get_profile(name, env=req.provider_credentials)
+                        for name in req.council_reviewers
+                    )
+                    if req.council and req.council_reviewers
+                    else None
+                )
+                council_chairman = (
+                    get_profile(req.council_chairman, env=req.provider_credentials)
+                    if req.council and req.council_chairman
+                    else None
+                )
                 traj = await run_research(
                     req.question,
                     profile=profile,
@@ -516,6 +538,9 @@ class HostedResearchEngine:
                     engine=self._search_engine,
                     fetcher=self._fetcher,
                     attachments=req.attachments or None,
+                    council=req.council,
+                    council_reviewers=council_reviewers,
+                    council_chairman=council_chairman,
                 )
         finally:
             stop_observe()
@@ -578,6 +603,8 @@ class HostedResearchEngine:
             decision_checkpoint=(
                 hosted_rec.checkpoint.model_dump() if hosted_rec.checkpoint else None
             ),
+            ranking_gate=traj.get("ranking_gate"),
+            council_trace=traj.get("council_trace"),
             model=str(traj.get("model") or profile.model),
             elapsed_s=float(traj.get("elapsed_s") or 0.0),
         )

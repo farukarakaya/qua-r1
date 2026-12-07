@@ -96,11 +96,17 @@ async def pair_status(
     return first, second
 
 
-async def ensure_local_ready(backbone: ModelProfile, reader: ModelProfile) -> None:
-    """Before a run: check each *local* endpoint of the pair (a cloud one is left unprobed)
-    and raise :class:`ModelServerUnreachableError` saying, per endpoint, what is wrong."""
-    pair = [backbone] if reader.name == backbone.name else [backbone, reader]
-    local = [p for p in pair if is_local(p)]
+async def ensure_local_ready(*profiles: ModelProfile) -> None:
+    """Before a run: check each *local* endpoint in ``profiles`` (cloud ones are left unprobed),
+    deduplicated by profile name, and raise :class:`ModelServerUnreachableError` saying, per
+    endpoint, what is wrong."""
+    unique: list[ModelProfile] = []
+    seen: set[str] = set()
+    for profile in profiles:
+        if profile.name not in seen:
+            seen.add(profile.name)
+            unique.append(profile)
+    local = [p for p in unique if is_local(p)]
     if not local:
         return
     probe = runtime_config().probe

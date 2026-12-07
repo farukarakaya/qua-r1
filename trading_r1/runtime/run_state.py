@@ -77,6 +77,20 @@ def last_text(messages: list[dict[str, Any]]) -> str:
     return ""
 
 
+def replace_last_text(messages: list[dict[str, Any]], start: int, new_text: str) -> None:
+    """Replace the last non-tool assistant message at or after ``start`` with ``new_text``."""
+    for idx in range(len(messages) - 1, start - 1, -1):
+        m = messages[idx]
+        content = m.get("content")
+        spoke = m.get("role") == "assistant" and isinstance(content, str) and content.strip()
+        if spoke and not m.get("tool_calls"):
+            updated = {k: v for k, v in m.items() if k != "_native"}
+            updated["content"] = new_text
+            messages[idx] = updated
+            return
+    messages.append({"role": "assistant", "content": new_text})
+
+
 class RunPolicy(StrEnum):
     """Who is behind a run. In an unattended run (a chat message from the paired owner) no one
     can answer while it works, so it cannot ask mid-run; the user can reply afterwards. A
@@ -117,3 +131,9 @@ class RunState:
     # text written since the research ended: the answer is the model's last message and the
     grounding_reviewed: bool = False
     verified: bool = False  # the verification stage ran and its report replaced the draft
+    council_used: bool = False
+    council_models: list[str] = field(default_factory=list)
+    council_chairman: str = ""
+    council_error: str = ""
+    council_trace: dict[str, Any] | None = None
+    ranking_contract: Any | None = None

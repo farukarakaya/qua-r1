@@ -23,6 +23,7 @@ from trading_r1.providers.client import conversation_scope
 from trading_r1.providers.discovery import with_context_window
 from trading_r1.providers.health import ensure_local_ready
 from trading_r1.runtime.agent import Agent
+from trading_r1.runtime.council import CouncilSpec
 from trading_r1.runtime.elicitation import WaitForAnswers
 from trading_r1.runtime.evidence import EvidenceStore
 from trading_r1.runtime.memory import MemoryStore
@@ -108,6 +109,9 @@ async def run_research(
     allow_istfin_unattended: bool = False,
     attachments: list[dict[str, Any]] | None = None,
     conversation_id: str | None = None,
+    council: bool | None = None,
+    council_reviewers: tuple[ModelProfile, ...] | None = None,
+    council_chairman: ModelProfile | None = None,
 ) -> dict[str, Any]:
     """Run a deep-research trajectory end-to-end and return it (with citations).
 
@@ -129,13 +133,39 @@ async def run_research(
         if not profile.reader_profile:
             raise ValueError(f"profile {profile.name!r} declares no reader_profile")
         reader_profile = get_profile(profile.reader_profile)
+    config = config or load_runtime_config()
+    council_spec: CouncilSpec | None = None
+    use_council = config.council.enabled if council is None else bool(council)
+    if use_council:
+        resolved_reviewers = (
+            tuple(council_reviewers)
+            if council_reviewers is not None
+            else tuple(get_profile(name) for name in config.council.reviewers)
+        )
+        if not resolved_reviewers:
+            raise ValueError("Council mode requires at least one reviewer profile.")
+        resolved_chairman = (
+            council_chairman
+            if council_chairman is not None
+            else get_profile(config.council.chairman)
+            if config.council.chairman
+            else profile
+        )
+        council_spec = CouncilSpec(
+            reviewers=resolved_reviewers,
+            chairman=resolved_chairman,
+            config=config.council,
+        )
     with conversation_scope(conversation_id):
         # A dead local backend (a dropped tunnel) fails here in seconds, not after the retry
         # budget. An injected client owns its transport, so the profile's URL isn't what it
         # would reach.
         if client is None:
-            await ensure_local_ready(profile, reader_profile)
-        config = config or load_runtime_config()
+            ready_profiles = [profile, reader_profile]
+            if council_spec is not None:
+                ready_profiles.extend(council_spec.reviewers)
+                ready_profiles.append(council_spec.chairman)
+            await ensure_local_ready(*ready_profiles)
         profile = await with_context_window(profile)  # ask the server for its window, if it says
         cache = FetchCache()
         # a conversation's numbers last
@@ -174,6 +204,8 @@ async def run_research(
             evidence=evidence,
             policy=policy,
             delivery=delivery,
+            council=council_spec,
+            citations_snapshot=lambda: [c.to_dict() for c in cache.citations],
         )
         with source_scope(cache), screen_capture_scope():
             traj = await agent.run(

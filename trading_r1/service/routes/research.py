@@ -157,6 +157,9 @@ class ResearchRequest(BaseModel):
         "auto-default; an unknown name is a 400.",
     )
     stream: bool = Field(False, description="Stream progress as Server-Sent Events.")
+    council: bool = Field(
+        False, description="Run the shared-evidence multi-model council after research."
+    )
     session_id: str | None = Field(
         None,
         pattern=f"^{SESSION_ID_PATTERN}$",
@@ -185,6 +188,8 @@ async def _run_turn(
     """Run one research turn. A session turn runs on the session's context and evidence and is
     recorded in its log as it goes: every event, then how it ended, also when it fails or is
     cancelled. A sessionless run records nothing."""
+    if req.council:
+        run_kw = {**run_kw, "council": True}
     if not req.session_id:
         return await run_research(
             req.question,

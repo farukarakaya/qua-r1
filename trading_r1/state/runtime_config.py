@@ -115,6 +115,23 @@ class GroundingConfig(_Section):
     enabled: bool = False
 
 
+class CouncilConfig(_Section):
+    """Shared-evidence multi-model council: after the primary analyst writes a draft report,
+    configured reviewer profiles critique it against the same evidence pack and a chairman profile
+    synthesizes the final report. Off by default; opt-in per run or via config."""
+
+    enabled: bool = False
+    reviewers: list[str] = Field(default_factory=list)
+    chairman: str | None = None
+    min_reviewers: int = Field(1, ge=1)
+    max_evidence_chars: int = Field(80_000, ge=4_000)
+    reviewer_max_tokens: int = Field(4_096, ge=512)
+    chairman_max_tokens: int = Field(16_384, ge=1_024)
+    timeout_s: float = Field(180.0, gt=0.0)
+    max_verify_rounds: int = Field(3, ge=0)
+    max_verify_tool_calls: int = Field(8, ge=1)
+
+
 class ProbeConfig(_Section):
     """The check of a local model server before a run. A busy server can miss one probe and be
     fine, so a run does not start or fail on a single miss."""
@@ -180,6 +197,7 @@ class RuntimeConfig(_Section):
     reader: ReaderConfig = ReaderConfig()
     verify: VerifyConfig = VerifyConfig()
     grounding: GroundingConfig = GroundingConfig()
+    council: CouncilConfig = CouncilConfig()
     probe: ProbeConfig = ProbeConfig()
     fetch: FetchConfig = FetchConfig()
     data: DataConfig = DataConfig()

@@ -60,14 +60,14 @@ _FETCH_HEADERS = {
 _RETRY_STATUS = frozenset({403, 408, 425, 429, 500, 502, 503, 504})
 
 
-async def _parse(fn: Callable[..., str], *args: object) -> str:
+async def _parse[T](fn: Callable[..., T], *args: object) -> T:
     """Run a native parser on the single parse worker. The parse's time limit starts when it
     starts, not while it waits behind other runs' parses (concurrent runs share the worker);
     the wait itself is bounded separately."""
     loop = asyncio.get_running_loop()
     started = asyncio.Event()
 
-    def run() -> str:
+    def run() -> T:
         loop.call_soon_threadsafe(started.set)
         return fn(*args)
 
@@ -80,14 +80,19 @@ async def _parse(fn: Callable[..., str], *args: object) -> str:
     return await asyncio.wait_for(job, timeout=_PARSE_TIMEOUT_S)
 
 
-def _extract_pdf(content: bytes) -> str:
+def extract_pdf_pages(content: bytes) -> list[tuple[int, str]]:
+    """Extract 1-indexed ``(pdf_page, text)`` pairs from raw PDF bytes."""
     import pdfplumber
 
-    parts: list[str] = []
+    pages: list[tuple[int, str]] = []
     with pdfplumber.open(io.BytesIO(content)) as pdf:
-        for page in pdf.pages:
-            parts.append(page.extract_text() or "")
-    return "\n".join(parts)
+        for idx, page in enumerate(pdf.pages, start=1):
+            pages.append((idx, page.extract_text() or ""))
+    return pages
+
+
+def _extract_pdf(content: bytes) -> str:
+    return "\n".join(text for _, text in extract_pdf_pages(content))
 
 
 class BlockedAddressError(Exception):
@@ -174,43 +179,85 @@ class _PublicTransport(httpx.AsyncBaseTransport):
         await self._transport.aclose()
 
 
+class ResponseTooLargeError(Exception):
+    """The streamed response exceeded the configured byte limit."""
+
+
+async def _stream_public_bytes(
+    url: str,
+    *,
+    timeout: float,
+    max_bytes: int = _MAX_BODY_BYTES,
+) -> tuple[int, bytes, str, str]:
+    """Stream one GET over the public-only transport, enforcing ``max_bytes`` incrementally."""
+    pinned = _pin_public_fetches.get()
+    async with asyncio.timeout(timeout):
+        async with (
+            httpx.AsyncClient(
+                follow_redirects=True,
+                timeout=timeout,
+                headers=_FETCH_HEADERS,
+                event_hooks=None if pinned else {"request": [_public_only]},
+                transport=_PublicTransport() if pinned else None,
+                trust_env=not pinned,
+            ) as client,
+            client.stream("GET", url) as resp,
+        ):
+            status = resp.status_code
+            ctype = resp.headers.get("content-type", "").lower()
+            encoding = resp.encoding or "utf-8"
+            if status in _RETRY_STATUS or status >= 400:
+                return status, b"", ctype, encoding
+            body = bytearray()
+            async for chunk in resp.aiter_bytes():
+                body += chunk
+                if len(body) > max_bytes:
+                    raise ResponseTooLargeError(
+                        f"Response exceeded maximum allowed size ({max_bytes} bytes)."
+                    )
+            return status, bytes(body), ctype, encoding
+
+
+async def fetch_pdf_pages(
+    url: str,
+    *,
+    timeout: float | None = None,
+    max_bytes: int = _MAX_BODY_BYTES,
+) -> list[tuple[int, str]]:
+    """Fetch a public PDF over the protected streaming path and parse pages on the parse worker."""
+    effective_timeout = timeout or runtime_config().fetch.timeout_s
+    status, content, _ctype, _encoding = await _stream_public_bytes(
+        url,
+        timeout=effective_timeout,
+        max_bytes=max_bytes,
+    )
+    if status != 200:
+        raise RuntimeError(f"HTTP {status}")
+    return await _parse(extract_pdf_pages, content)
+
+
 async def _fetch_once(url: str, timeout: float) -> FetchedPage:
     """One GET -> extracted text; retryable failures carry a ``retryable:`` prefix."""
     import trafilatura
 
-    pinned = _pin_public_fetches.get()
     try:
-        async with asyncio.timeout(timeout):
-            async with (
-                httpx.AsyncClient(
-                    follow_redirects=True,
-                    timeout=timeout,
-                    headers=_FETCH_HEADERS,
-                    event_hooks=None if pinned else {"request": [_public_only]},
-                    transport=_PublicTransport() if pinned else None,
-                    trust_env=not pinned,
-                ) as client,
-                client.stream("GET", url) as resp,
-            ):
-                if resp.status_code in _RETRY_STATUS:
-                    return FetchedPage(
-                        url=url, text="", ok=False, error=f"retryable:HTTP {resp.status_code}"
-                    )
-                body = bytearray()
-                async for chunk in resp.aiter_bytes():
-                    body += chunk
-                    if len(body) > _MAX_BODY_BYTES:
-                        return FetchedPage(url=url, text="", ok=False, error="page too large")
-                ctype = resp.headers.get("content-type", "").lower()
-                encoding = resp.encoding or "utf-8"
+        status, body, ctype, encoding = await _stream_public_bytes(
+            url, timeout=timeout, max_bytes=_MAX_BODY_BYTES
+        )
+        if status in _RETRY_STATUS:
+            return FetchedPage(url=url, text="", ok=False, error=f"retryable:HTTP {status}")
+        if status >= 400:
+            return FetchedPage(url=url, text="", ok=False, error=f"HTTP {status}")
         if "pdf" in ctype or url.lower().endswith(".pdf"):
-            text = await _parse(_extract_pdf, bytes(body))
+            text = await _parse(_extract_pdf, body)
         else:
             text = await _parse(trafilatura.extract, body.decode(encoding, errors="replace"))
         text = (text or "").strip()
         if not text:
             return FetchedPage(url=url, text="", ok=False, error="retryable:no extractable content")
         return FetchedPage(url=url, text=text, ok=True)
+    except ResponseTooLargeError:
+        return FetchedPage(url=url, text="", ok=False, error="page too large")
     except BlockedAddressError:
         return FetchedPage(url=url, text="", ok=False, error="not a public address")
     except Exception as exc:  # noqa: BLE001  # surfaced as a failed page, never raised

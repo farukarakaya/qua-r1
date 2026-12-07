@@ -35,6 +35,7 @@ DEFAULT_PILOT_TOOLS: tuple[str, ...] = (
     "data.market.bist_sectors",
     "data.market.istfin_news",
     "data.market.istfin_disclosure",
+    "data.market.istfin_filing_passage",
     "data.market.istfin_ratios",
     "data.market.bist_dossier",
     "data.market.news_radar",
@@ -173,6 +174,8 @@ class HostedConfig(BaseModel):
     engine_mode: Literal["research", "stub"] = "research"
     model_profile: str = "gpt"
     reader_profile: str | None = None
+    council_reviewers: tuple[str, ...] = ()
+    council_chairman: str | None = None
     enable_istfin: bool = False
     allowed_tools: tuple[str, ...] = DEFAULT_PILOT_TOOLS
 
@@ -261,7 +264,7 @@ class HostedConfig(BaseModel):
             env_name = aliases.get(name, f"QUA_SAAS_{name.upper()}")
             if (raw := src.get(env_name)) is None or not raw.strip():
                 continue
-            if name in {"allowed_tools", "wiki_news_feeds"}:
+            if name in {"allowed_tools", "wiki_news_feeds", "council_reviewers"}:
                 values[name] = [part.strip() for part in raw.split(",") if part.strip()]
             elif name == "static_dir":
                 values[name] = Path(raw.strip()).expanduser()
@@ -288,6 +291,21 @@ class HostedConfig(BaseModel):
             configured = cls.model_validate(values)
         except ValidationError as error:
             raise validation_error(error, "SaaS") from None
+        if configured.council_reviewers or configured.council_chairman:
+            with credentials.scoped(creds):
+                available_profiles = load_profiles(env=src)
+            missing = [
+                name
+                for name in (
+                    *configured.council_reviewers,
+                    *((configured.council_chairman,) if configured.council_chairman else ()),
+                )
+                if name not in available_profiles
+            ]
+            if missing:
+                raise ValueError(
+                    f"Unknown council profile(s) in SaaS configuration: {', '.join(missing)}."
+                )
         merged_creds = {
             **configured.provider_credentials,
             **{k: v for k, v in creds.items() if v},

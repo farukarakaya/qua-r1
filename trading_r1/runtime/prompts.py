@@ -417,7 +417,8 @@ def build_system_prompt(
         parts.append(
             "For Turkish stock portfolio construction or ranked BIST stock lists, load "
             "`bist-portfolio` before selecting names or weights. Screen the full BIST, verify "
-            "shortlist fundamentals, and compute portfolio risk in USD against XU100."
+            "finalist fundamentals and governance before ranking, and compare historical USD risk "
+            "against XU100. Evaluate portfolio risk and weights when a portfolio is requested."
         )
     if registry.get("read_doc") is not None:
         parts.append(

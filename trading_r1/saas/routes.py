@@ -99,6 +99,7 @@ def _fingerprint(
     title: str | None = None,
     attachment_ids: Sequence[UUID] | None = None,
     idea_id: UUID | str | None = None,
+    council: bool = False,
 ) -> str:
     payload = json.dumps(
         {
@@ -109,6 +110,7 @@ def _fingerprint(
             **({"title": title} if title is not None else {}),
             **({"attachment_ids": [str(a) for a in attachment_ids]} if attachment_ids else {}),
             **({"idea_id": str(idea_id)} if idea_id is not None else {}),
+            **({"council": True} if council else {}),
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -332,6 +334,7 @@ class CreateSessionRequest(BaseModel):
     mode: str | None = Field(None, max_length=32)
     attachment_ids: list[UUID] = Field(default_factory=list, max_length=MAX_ATTACHMENTS_PER_TURN)
     idea_id: UUID | None = None
+    council: bool = False
 
     _check_nonempty = field_validator("question", "request_key")(_strip_nonempty)
 
@@ -353,6 +356,7 @@ class CreateRunRequest(BaseModel):
     mode: str | None = Field(None, max_length=32)
     attachment_ids: list[UUID] = Field(default_factory=list, max_length=MAX_ATTACHMENTS_PER_TURN)
     idea_id: UUID | None = None
+    council: bool = False
 
     _check_nonempty = field_validator("question", "request_key")(_strip_nonempty)
 
@@ -439,6 +443,7 @@ async def _admit_run_in_tx(
     attachment_ids: Sequence[UUID] = (),
     idea_id: UUID | None = None,
     idea_snapshot: dict[str, str] | None = None,
+    council: bool = False,
 ) -> tuple[sa.RowMapping, bool]:
     """Check idempotency, reserve quota, insert ``qua.runs``, and enqueue in DBOS."""
     resolved_mode = resolve_mode(mode)
@@ -449,6 +454,7 @@ async def _admit_run_in_tx(
         retry_of_run_id=retry_of_run_id,
         attachment_ids=attachment_ids,
         idea_id=idea_id,
+        council=council,
     )
     await _lock_run_request(conn, workspace_id, user_id, request_key)
     existing = await _find_existing_run(
@@ -606,11 +612,25 @@ async def _admit_run_in_tx(
             .values(reserved=int(quota_row["reserved"]) + reserve_amt)
         )
 
+    if council and not config.council_reviewers:
+        raise _api_error(
+            422,
+            "council_unavailable",
+            "Council mode is not configured for this server.",
+        )
+
     profile_snap = {
         "profile": config.model_profile,
         "reader_profile": config.reader_profile,
         "enable_istfin": config.enable_istfin,
         "allowed_tools": list(config.allowed_tools),
+        **({"council": True} if council else {}),
+        **({"council_reviewers": list(config.council_reviewers)} if council else {}),
+        **(
+            {"council_chairman": config.council_chairman}
+            if council and config.council_chairman
+            else {}
+        ),
     }
     inserted = (
         (
@@ -791,6 +811,7 @@ async def firebase_login(
 @router.get("/api/v1/auth/me")
 async def auth_me(request: Request, actor: ActorDep) -> dict[str, Any]:
     engine: AsyncEngine = request.app.state.engine
+    config: HostedConfig = request.app.state.config
     async with actor_tx(engine, actor.user_id) as conn:
         row = (
             (
@@ -812,6 +833,7 @@ async def auth_me(request: Request, actor: ActorDep) -> dict[str, Any]:
             "email": row["email"],
         },
         "csrf_token": actor.csrf_token,
+        "council_available": bool(config.council_reviewers),
     }
 
 
@@ -986,6 +1008,8 @@ async def create_session(
         raise _api_error(422, "invalid_request", "question is required when attaching files.")
     if req.question is None and req.idea_id is not None:
         raise _api_error(422, "invalid_request", "A question is required when using an Idea.")
+    if req.question is None and req.council:
+        raise _api_error(422, "invalid_request", "A question is required when using Council mode.")
 
     engine: AsyncEngine = request.app.state.engine
     config: HostedConfig = request.app.state.config
@@ -1009,6 +1033,7 @@ async def create_session(
                 title=title,
                 attachment_ids=req.attachment_ids,
                 idea_id=req.idea_id,
+                council=req.council,
             )
             await _lock_run_request(conn, member.workspace_id, member.user_id, req.request_key)
             existing = await _find_existing_run(
@@ -1092,6 +1117,7 @@ async def create_session(
                     request_fingerprint=fingerprint,
                     attachment_ids=req.attachment_ids,
                     idea_id=req.idea_id,
+                    council=req.council,
                 )
                 att_map = await _run_attachments_map(conn, member.workspace_id, [run_row["id"]])
                 run_out = _run_payload(
@@ -1584,6 +1610,7 @@ async def create_run(
         retry_of_run_id=None,
         attachment_ids=req.attachment_ids,
         idea_id=req.idea_id,
+        council=req.council,
     )
     try:
         async with workspace_tx(engine, member.workspace_id, member.user_id) as conn:
@@ -1600,6 +1627,7 @@ async def create_run(
                 request_key=req.request_key,
                 attachment_ids=req.attachment_ids,
                 idea_id=req.idea_id,
+                council=req.council,
             )
             cursor = 1 if created else await _run_cursor(conn, member.workspace_id, run_row["id"])
             att_map = await _run_attachments_map(conn, member.workspace_id, [run_row["id"]])
@@ -2028,6 +2056,7 @@ async def retry_run(
                 .scalars()
                 .all()
             )
+            orig_council = bool((orig["profile_snapshot"] or {}).get("council", False))
             orig_fp = _fingerprint(
                 session_id=orig["session_id"],
                 question=str(orig["question"]),
@@ -2035,6 +2064,7 @@ async def retry_run(
                 retry_of_run_id=orig["id"],
                 attachment_ids=orig_atts,
                 idea_id=orig["idea_snapshot"]["id"] if orig["idea_snapshot"] else None,
+                council=orig_council,
             )
             run_row, created = await _admit_run_in_tx(
                 conn,
@@ -2051,6 +2081,7 @@ async def retry_run(
                 request_fingerprint=orig_fp,
                 attachment_ids=orig_atts,
                 idea_snapshot=orig["idea_snapshot"],
+                council=orig_council,
             )
             cursor = 1 if created else await _run_cursor(conn, member.workspace_id, run_row["id"])
             att_map = await _run_attachments_map(conn, member.workspace_id, [run_row["id"]])
