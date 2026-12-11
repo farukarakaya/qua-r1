@@ -228,6 +228,14 @@ def _audit_prices(
             args, errors = resolve_references(price_args, payloads)
             if not errors:
                 drawdowns.append(args)
+        elif record["tool"] == "compute_portfolio_compare":
+            args, errors = resolve_references(
+                {"prices": record.get("args", {}).get("prices")}, payloads
+            )
+            if not errors and isinstance(prices := args.get("prices"), dict):
+                drawdowns.extend(
+                    {"closes": closes} for closes in prices.values() if isinstance(closes, list)
+                )
 
     aligned = set()
     benchmarks = set()

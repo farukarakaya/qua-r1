@@ -36,7 +36,7 @@ brief rests on the realized record. For positions or strategies around the event
      of one standard deviation, so keep the two apart.
 5. **Context.** `data_market_prices` for recent realized volatility, and the reaction on past
    report dates if you pull daily bars around them; `data_equity_estimates` for the consensus
-   going into the print (price targets, rating spread, forward EPS); `data_equity_filings`
+   going into the print (rating spread and forward EPS); `data_equity_filings`
    (form 8-K) for the last results release to `visit`.
 
 ## Answer shape

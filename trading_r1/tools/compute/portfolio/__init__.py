@@ -4,6 +4,7 @@
 """Portfolio-compute tools: performance, comparison, decomposition, optimization, rebalancing."""
 
 from trading_r1.tools.compute.portfolio import (
+    backtest,
     compare,
     decomposition,
     optimization,
@@ -19,10 +20,12 @@ PORTFOLIO_SPECS = [
     optimization.SPEC,
     rebalance.SPEC,
     review.SPEC,
+    backtest.SPEC,
 ]
 
 __all__ = [
     "PORTFOLIO_SPECS",
+    "backtest",
     "compare",
     "decomposition",
     "optimization",

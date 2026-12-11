@@ -143,6 +143,13 @@ def params_hash(params: Row) -> str:
     return _payload_hash(normalized)
 
 
+def has_explicit_reporting_group(entity: Mapping[str, Any] | None) -> bool:
+    if not isinstance(entity, Mapping):
+        return False
+    metadata = entity.get("metadata")
+    return isinstance(metadata, Mapping) and bool(metadata.get("financial_group_override"))
+
+
 def dossier_dataset_request(
     canonical_key: str, dataset: str, entity: Row
 ) -> BistDataRequest | None:
@@ -152,6 +159,7 @@ def dossier_dataset_request(
             canonical_key,
             financial_group=entity.get("financial_group"),
             sector=entity.get("sector"),
+            explicit_group=has_explicit_reporting_group(entity),
         )
     if dataset == "cash_flow" and financial_group == "UFRS":
         return None

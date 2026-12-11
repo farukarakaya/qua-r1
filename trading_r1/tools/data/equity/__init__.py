@@ -39,9 +39,7 @@ EQUITY_DATA_SPECS = [
     _non_bist(fundamentals.SPEC, "Use data.market.bist for profile and financial statements."),
     _non_bist(ratios.SPEC, "Use data.market.bist for native financial statements and profile."),
     _non_bist(comps.SPEC, "Use data.market.bist with dataset=screener for BIST peers."),
-    _non_bist(
-        estimates.SPEC, "EPS estimates are unavailable; see data.market.bist analyst_targets."
-    ),
+    _non_bist(estimates.SPEC, "EPS estimates are unavailable for BIST."),
     _non_bist(earnings.SPEC, "Use data.market.bist filing_calendar for expected filing windows."),
     _non_bist(corporate_actions.SPEC, "Use data.market.bist dividends and capital_changes."),
     _non_bist(ownership.SPEC, "Use data.market.bist holders or etf_holders; no SEC holdings data."),

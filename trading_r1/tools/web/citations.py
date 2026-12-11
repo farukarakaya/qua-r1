@@ -19,15 +19,14 @@ from trading_r1.tools.web.cache import FetchCache
 from trading_r1.tools.web.references import format_references_block
 
 _DESCRIPTION = (
-    "Return the numbered list of sources so far: pages read with `visit` and articles the "
-    "news and digest tools returned (in the order they came, deduped). A source keeps its "
-    "number for the whole conversation. Inline [N] markers use these numbers; the harness "
-    "appends the matching References section automatically."
+    "Return the numbered sources registered so far, including pages read with `visit`, news "
+    "articles, and BIST dossier source revisions. A source keeps its number for the whole "
+    "conversation. The report's References list uses the inline [N] markers you write."
 )
 
 _WRITE_INSTRUCTION = (
-    "Inline [N] markers next to a claim drawn from a source use the numbers above. The harness "
-    "appends the References section from these sources."
+    "Place the matching [N] marker next to each claim this source list supports, including "
+    "figures from BIST dossiers. The harness builds References from the markers you use."
 )
 
 _EMPTY_INSTRUCTION = (

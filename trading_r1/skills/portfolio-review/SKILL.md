@@ -9,6 +9,7 @@ requires_tools:
   - compute_risk_var
   - compute_statistics_regression
   - compute_portfolio_review
+  - compute_portfolio_backtest
 ---
 
 # Portfolio review
@@ -54,6 +55,14 @@ track record is long enough to mean anything.
   reinvestment of future dividends separately, after receipt. Show opening cash, external cash,
   buys, sells, closing cash, fees and spreads. One-way turnover is half gross traded value over
   opening NAV. Do not count external cash as investment performance.
+- **Compare performance on the same basis.** When reporting TRY and USD returns, use the same
+  dates, starting weights, rebalancing, and dividend treatment. Use
+  `compute_portfolio_backtest` for dated holdings. Chain the aligned daily prices and metadata,
+  use the same independent expected session dates for every scenario, and supply weights, cash,
+  the rebalance rule, all requested windows, and FX where needed. Compare the first stage's
+  volatility and maximum drawdown with hold and the full target on the same window and in the
+  same currency before claiming that it reduces risk. The change in USD/TRY is
+  `end / start - 1`. The change in the lira's USD value is `start / end - 1`.
 - **Compare income on the same basis.** Separate historical paid cash, approved future
   entitlements, proposals and estimated recurring cash. For material payers cite cash flow
   after necessary capex, cash available at the holding company, or regulatory capital as
@@ -61,7 +70,9 @@ track record is long enough to mean anything.
   evidence is incomplete. Compare gross and illustrative after-withholding USD at the same
   FX assumptions, including a payout and FX stress. Do not convert unknown payouts to zero.
   Use a USD total-return comparison only if cash events, share adjustments, FX and benchmark
-  match; otherwise label it price-only. Do not present a hindsight test as account performance.
+  match. Disclose any provisional dividend inputs, incomplete trading calendars, and results
+  withheld by the backtest. A hindsight simulation represents a historical scenario, not
+  realized account performance.
 
 ## Principles
 

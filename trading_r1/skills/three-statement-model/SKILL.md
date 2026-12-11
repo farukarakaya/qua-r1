@@ -1,11 +1,10 @@
 ---
 name: three-statement-model
-description: "Project a company's income statement, cash flow and balance sheet five years forward from its latest statements and drivers anchored to history and consensus: the free-cash-flow schedules a DCF or LBO needs, the ending capital structure, and a transparent assumption table."
+description: "Project a company's income statement, cash flow and balance sheet five years forward using its reported results and company guidance. Show free-cash-flow schedules, the ending capital structure, and the assumptions."
 tags: [modeling, projection, three-statement, fcf, dcf, lbo]
 domain: modeling
 requires_tools:
   - data_equity_fundamentals
-  - data_equity_estimates
   - compute_modeling_three_statement
 ---
 
@@ -28,8 +27,8 @@ drivers from evidence and saying which are measured and which are assumed.
 
    Derive what isn't reported directly and say so. Year-0 EBITDA should then match the income
    statement's.
-2. **Drivers.** `data_equity_estimates` anchors growth (forward EPS against trailing, the next
-   report's revenue estimate); consensus for the first years, then a stated fade to a long-run rate. Margins, capex, D&A and working
+2. **Drivers.** Build near-term growth assumptions from reported operating trends and company
+   guidance. State how growth moves to a long-run rate. Margins, capex, D&A and working
    capital hold at their recent history unless there is a reason to move them; name it. Debt
    change and payout default to zero unless the question needs them.
 3. **Run.** `compute_modeling_three_statement` with the year-0 figures and the driver paths (a
@@ -42,11 +41,11 @@ drivers from evidence and saying which are measured and which are assumed.
 ## Answer shape
 
 The projected statements' key lines by year, the free-cash-flow schedules, the ending debt and
-cash, and an assumption table marking each driver measured (history, consensus) or assumed.
+cash, and an assumption table marking each driver measured (reported history) or assumed.
 
 ## Principles
 
-- Anchor drivers to history and consensus; an assumption without a stated reason is a guess.
+- Tie each material assumption to reported history or a specific operating driver.
 - Name the cash flow: FCFF pairs with WACC, FCFE with the cost of equity.
 - Chain the schedules into the valuation tools (`prev:<id>.fcff_schedule`) rather than
   retyping them.

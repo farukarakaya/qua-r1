@@ -43,7 +43,7 @@ from trading_r1.tools.web.references import validate_and_append_references
 from trading_r1.tools.web.visit_fetch import pin_public_fetches
 
 EventEmit = Callable[[str, dict[str, Any]], None]
-ASK_USER_TIMEOUT_S = 60.0
+ASK_USER_TIMEOUT_S = 300.0
 _LOG = logging.getLogger(__name__)
 
 

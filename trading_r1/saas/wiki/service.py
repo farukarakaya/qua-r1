@@ -228,6 +228,7 @@ class SourceRefresher:
                     key,
                     financial_group=entity.get("financial_group"),
                     sector=entity.get("sector"),
+                    explicit_group=wiki_query.has_explicit_reporting_group(entity),
                 )
         except TimeoutError:
             return ToolError("Source refresh timed out.", code="wiki_timeout")
@@ -437,7 +438,7 @@ class WikiService(WikiPort):
     async def read_bist_dossier(self, symbol: str, *, force_refresh: bool = False) -> Row:
         key = adapters.bist_key(symbol)
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + 12
+        deadline = loop.time() + 20
         errors: dict[str, str] = {}
         async with self.worker_db.connect() as conn:
             key, entity = await wiki_query.resolve_entity_key(conn, key)
@@ -450,7 +451,12 @@ class WikiService(WikiPort):
                 coverage = await self.sources.coverage(conn, key)
                 needs_refresh = bool(
                     self._missing_datasets(
-                        bundle, coverage, utc_now(), force_refresh, expected_hashes
+                        bundle,
+                        coverage,
+                        utc_now(),
+                        force_refresh,
+                        expected_hashes,
+                        entity=entity,
                     )
                 )
         if entity is None:
@@ -484,17 +490,60 @@ class WikiService(WikiPort):
                 else:
                     async with conn.begin():
                         key, latest_entity = await wiki_query.resolve_entity_key(conn, key)
-                        expected_hashes = wiki_query.dossier_params_hashes(
-                            key, latest_entity or entity
-                        )
+                        current_entity = latest_entity or entity
+                        expected_hashes = wiki_query.dossier_params_hashes(key, current_entity)
                         bundle = await wiki_query.read_entity_cache_bundle(
                             conn, key, expected_hashes=expected_hashes
                         )
                         coverage = await self.sources.coverage(conn, key)
                     now = utc_now()
                     pending = self._missing_datasets(
-                        bundle, coverage, now, force_refresh, expected_hashes
+                        bundle,
+                        coverage,
+                        now,
+                        force_refresh,
+                        expected_hashes,
+                        entity=current_entity,
                     )
+                    resolved_group, _ = adapters.resolve_bist_reporting_group(
+                        key,
+                        financial_group=current_entity.get("financial_group"),
+                        sector=current_entity.get("sector"),
+                        explicit_group=wiki_query.has_explicit_reporting_group(current_entity),
+                    )
+                    if "financial_statements" in pending and resolved_group is None:
+                        # Discover/revalidate the reporting group before annual statement jobs so
+                        # their cache keys match the final dossier read.
+                        try:
+                            await self._refresh_dataset(key, "financial_statements", deadline)
+                        except BaseException as exc:
+                            if isinstance(exc, asyncio.CancelledError):
+                                raise
+                            errors["financial_statements"] = (
+                                str(exc)
+                                if isinstance(exc, ToolError)
+                                else f"{type(exc).__name__}: refresh failed"
+                            )
+                        async with conn.begin():
+                            key, latest_entity = await wiki_query.resolve_entity_key(conn, key)
+                            current_entity = latest_entity or current_entity
+                            expected_hashes = wiki_query.dossier_params_hashes(key, current_entity)
+                            bundle = await wiki_query.read_entity_cache_bundle(
+                                conn, key, expected_hashes=expected_hashes
+                            )
+                            coverage = await self.sources.coverage(conn, key)
+                        pending = [
+                            dataset
+                            for dataset in self._missing_datasets(
+                                bundle,
+                                coverage,
+                                utc_now(),
+                                force_refresh,
+                                expected_hashes,
+                                entity=current_entity,
+                            )
+                            if dataset != "financial_statements"
+                        ]
                     results = await asyncio.gather(
                         *(self._refresh_dataset(key, dataset, deadline) for dataset in pending),
                         return_exceptions=True,
@@ -526,9 +575,17 @@ class WikiService(WikiPort):
             dataset: asdict(_cache_fresh(bundle.get(dataset), dataset, now))
             for dataset in expected_hashes
         }
+        view["freshness"]["financial_statements"] = asdict(
+            self.sources.fresh(
+                "financial_statements", coverage.get("financial_statements", {}), now
+            )
+        )
+        view["freshness"]["daily_prices"] = asdict(
+            is_coverage_usable("daily_prices", coverage.get("daily_prices", {}), now=now)
+        )
         if self.enable_istfin:
             view["freshness"]["daily_ratios"] = asdict(
-                self.sources.fresh("daily_ratios", coverage.get("daily_ratios", {}), now)
+                is_coverage_usable("daily_ratios", coverage.get("daily_ratios", {}), now=now)
             )
             view["freshness"]["kap_disclosures"] = asdict(
                 self.sources.fresh("kap_disclosures", coverage.get("kap_disclosures", {}), now)
@@ -576,22 +633,73 @@ class WikiService(WikiPort):
         now: datetime,
         force_refresh: bool,
         datasets: Collection[str],
+        *,
+        entity: Mapping[str, Any] | None = None,
     ) -> list[str]:
         missing = [
             dataset
             for dataset in datasets
             if not _cache_fresh(bundle.get(dataset), dataset, now, force=force_refresh).fresh
         ]
+        needs_group_revalidation = bool(
+            entity
+            and entity.get("financial_group") == "UFRS"
+            and adapters._ambiguous_financial_sector(entity.get("sector"))
+            and not wiki_query.has_explicit_reporting_group(entity)
+        )
+        if (
+            needs_group_revalidation
+            or not self.sources.fresh(
+                "financial_statements",
+                coverage.get("financial_statements", {}),
+                now,
+                force=force_refresh,
+            ).fresh
+        ):
+            missing.append("financial_statements")
+        if not is_coverage_usable(
+            "daily_prices",
+            coverage.get("daily_prices", {}),
+            now=now,
+            force_refresh=force_refresh,
+        ).fresh:
+            missing.append("daily_prices")
         if self.enable_istfin:
-            for family in ("daily_ratios", "kap_disclosures"):
-                if not self.sources.fresh(
-                    family, coverage.get(family, {}), now, force=force_refresh
-                ).fresh:
-                    missing.append(family)
+            if not is_coverage_usable(
+                "daily_ratios",
+                coverage.get("daily_ratios", {}),
+                now=now,
+                force_refresh=force_refresh,
+            ).fresh:
+                missing.append("daily_ratios")
+            if not self.sources.fresh(
+                "kap_disclosures",
+                coverage.get("kap_disclosures", {}),
+                now,
+                force=force_refresh,
+            ).fresh:
+                missing.append("kap_disclosures")
         return missing
 
     async def _refresh_dataset(self, key: str, dataset: str, deadline: float) -> None:
         async with asyncio.timeout_at(deadline):
+            if dataset == "financial_statements":
+                async with self.worker_db.connect() as conn:
+                    _, entity = await wiki_query.resolve_entity_key(conn, key)
+                batch = await adapters.fetch_bist_statements_batch(
+                    key,
+                    financial_group=entity.get("financial_group") if entity else None,
+                    sector=entity.get("sector") if entity else None,
+                    explicit_group=wiki_query.has_explicit_reporting_group(entity),
+                )
+                async with self.worker_db.begin() as conn:
+                    await self.sources.ingestion.ingest_batch(conn, batch)
+                return
+            if dataset == "daily_prices":
+                batch = await adapters.fetch_bist_prices_batch(key)
+                async with self.worker_db.begin() as conn:
+                    await self.sources.ingestion.ingest_batch(conn, batch)
+                return
             if dataset == "daily_ratios":
                 batch = await adapters.fetch_istfin_ratios_batch(key)
                 async with self.worker_db.begin() as conn:

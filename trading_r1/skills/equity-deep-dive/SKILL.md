@@ -39,19 +39,18 @@ the consensus view. Every claim has a source or a tool result.
    then `compute_valuation_dcf_sensitivity` for a bear/base/bull range.
 5. **Relative cross-check.** `data_equity_comps` against a peer group you choose:
    does the relative read agree with the DCF?
-6. **Consensus.** `data_equity_estimates` for price targets, forward EPS and the
+6. **Earnings expectations.** `data_equity_estimates` for forward EPS and the
    rating spread; `data_equity_earnings` for the reported record and the next report. Which
    way estimates are moving comes from the web, not the tools.
-7. **Synthesize.** A view that ties the qualitative story to intrinsic value,
-   relative value, and consensus, with the discount rate, key assumptions, the
-   valuation range, and the main risks stated.
+7. **Synthesize.** Base the valuation range on the DCF and peer multiples. State the discount
+   rate, key assumptions, and main risks. Use consensus earnings to explain expectations for
+   the next report.
 
 ## Principles
 
 - Read before you value: the web step sets the narrative the numbers must support;
   attribute web specifics to the page you read, mark anything unconfirmed as such.
-- Triangulate: when the DCF, comps, and consensus disagree, report the disagreement; do not average it
-  away.
+- Explain differences between the DCF and comps through the growth, risk, and margin assumptions.
 - Every figure from a tool; run the math through the tools so it stays exact and
   auditable. Mark forecasts and analyst estimates as expectations, not facts. State how much value rests on the
   terminal value.

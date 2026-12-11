@@ -413,8 +413,10 @@ def normalize_istfin_ratios(
 
 _FINANCIAL_SECTOR_RE = re.compile(
     r"\b(?:bank\w*|sigorta\w*|insur\w*|finans\w*|financ\w*|leasing|"
-    r"faktoring|yatirim ortak\w*|menkul\w*|araci kurum\w*|emeklilik|mali kurulus\w*)\b"
+    r"faktoring|yatirim ortak\w*|menkul\w*|araci kurum\w*|emeklilik)\b"
 )
+# KAP's umbrella "MALİ KURULUŞLAR" sector covers both UFRS banks/insurers and XI_29 GYOs/holdings.
+_AMBIGUOUS_FINANCIAL_SECTOR_RE = re.compile(r"\bmali kurulus\w*\b")
 _FLOW_METRICS = ("revenue", "operating_profit", "net_income", "ebitda")
 
 
@@ -422,17 +424,27 @@ def _financial_sector(sector: str | None) -> bool:
     return bool(sector and _FINANCIAL_SECTOR_RE.search(bist_data.normalize_statement_label(sector)))
 
 
+def _ambiguous_financial_sector(sector: str | None) -> bool:
+    return bool(
+        sector
+        and _AMBIGUOUS_FINANCIAL_SECTOR_RE.search(bist_data.normalize_statement_label(sector))
+    )
+
+
 def resolve_bist_reporting_group(
     ticker: str,
     *,
     financial_group: str | None = None,
     sector: str | None = None,
+    explicit_group: bool = False,
     get_info: Callable[[str], Mapping[str, Any]] | None = None,
     get_kap_details: Callable[[str], Mapping[str, Any]] | None = None,
     get_financial_index_members: Callable[[], Collection[str]] | None = None,
 ) -> tuple[str | None, str | None]:
     """Resolve BIST reporting group ('UFRS' vs 'XI_29') without guessing on missing metadata."""
-    if financial_group in ("XI_29", "UFRS"):
+    if financial_group in ("XI_29", "UFRS") and (
+        explicit_group or not (financial_group == "UFRS" and _ambiguous_financial_sector(sector))
+    ):
         return financial_group, sector
 
     code = ticker.strip().upper().removeprefix("XIST:").removesuffix(".IS")
@@ -476,6 +488,9 @@ def resolve_bist_reporting_group(
             index_lookup_failed = True
             _LOG.warning("Wiki financial index lookup failed for %s (%s)", code, type(exc).__name__)
 
+    if _ambiguous_financial_sector(combined):
+        return None, resolved_sector
+
     if resolved_sector and not index_lookup_failed:
         return "XI_29", resolved_sector
     return None, resolved_sector
@@ -505,20 +520,43 @@ def _statement_values(rows: Sequence[Row]) -> dict[date, dict[str, Decimal]]:
             values[field] = number
             ranks[day, field] = rank
 
+    section = ""
     for row in rows:
         if item := row.get("Item"):
+            normalized = bist_data.normalize_statement_label(item)
+            if normalized in (
+                "donen varliklar",
+                "duran varliklar",
+                "kisa vadeli yukumlulukler",
+                "uzun vadeli yukumlulukler",
+            ):
+                section = normalized
+            field = labels.get(normalized)
+            if field is None:
+                if normalized == "finansal borclar":
+                    field = (
+                        ("long_debt", len(labels) - 1)
+                        if section == "uzun vadeli yukumlulukler"
+                        else ("short_debt", len(labels) - 1)
+                    )
+                elif normalized == "kisa vadeli finansal borclar":
+                    field = ("short_debt", len(labels) - 1)
+                elif normalized == "uzun vadeli finansal borclar":
+                    field = ("long_debt", len(labels) - 1)
+                elif normalized == "kisa vadeli finansal yatirimlar" or (
+                    normalized == "finansal yatirimlar" and section in ("", "donen varliklar")
+                ):
+                    field = ("short_investments", 0)
             for column, value in row.items():
                 if _PERIOD.fullmatch(column):
                     day = _period_end(column)
                     by_period.setdefault(day, {})
-                    if value is not None and (
-                        field := labels.get(bist_data.normalize_statement_label(item))
-                    ):
+                    if value is not None and field is not None:
                         add(day, *field, value)
         elif period := row.get("period_end") or row.get("period") or row.get("date"):
             day = _period_end(period)
             by_period.setdefault(day, {})
-            for field in _STATEMENT_LABELS:
+            for field in (*_STATEMENT_LABELS, "short_investments"):
                 add(day, field, 0, row.get(field))
     return by_period
 
@@ -597,12 +635,20 @@ def normalize_bist_statements(
 
         if "net_debt" in values:
             curated["net_debt"] = values["net_debt"]
-        net_debt_inputs = ("short_debt", "current_long_debt", "long_debt", "cash")
-        if "net_debt" not in curated and all(field in values for field in net_debt_inputs):
-            curated["net_debt"] = (
-                sum(values[field] for field in net_debt_inputs[:3]) - values["cash"]
+        if "net_debt" not in curated and {"cash", "short_debt", "long_debt"} <= values.keys():
+            debt_fields = tuple(
+                field
+                for field in ("short_debt", "current_long_debt", "long_debt")
+                if field in values
             )
-            details["net_debt"] = {field: str(values[field]) for field in net_debt_inputs}
+            total_cash = values["cash"] + values.get("short_investments", Decimal(0))
+            total_borrowings = sum((values[field] for field in debt_fields), Decimal(0))
+            curated["net_debt"] = total_borrowings - total_cash
+            details["net_debt"] = {
+                **{field: str(values[field]) for field in debt_fields},
+                "cash": str(total_cash),
+                "borrowings": str(total_borrowings),
+            }
 
         if financial and (inc_values or cadence == "annual" or day.month != 12):
             curated["operating_margin"] = None
@@ -931,11 +977,15 @@ async def fetch_istfin_ratios_batch(
 
 
 async def _fetch_statements(
-    key: str, financial_group: str | None, sector: str | None
-) -> tuple[list[Row], list[Row], str | None, str | None]:
+    key: str,
+    financial_group: str | None,
+    sector: str | None,
+    *,
+    explicit_group: bool = False,
+) -> tuple[list[Row], list[Row], list[Row], str | None, str | None]:
     ticker = key.removeprefix("XIST:")
 
-    def load(bp: Any) -> tuple[list[Row], list[Row], str | None, str | None]:
+    def load(bp: Any) -> tuple[list[Row], list[Row], list[Row], str | None, str | None]:
         from borsapy._providers.isyatirim import get_isyatirim_provider
         from borsapy._providers.kap import get_kap_provider
 
@@ -952,6 +1002,7 @@ async def _fetch_statements(
             ticker,
             financial_group=financial_group,
             sector=sector,
+            explicit_group=explicit_group,
             get_info=lambda sym: bp.Ticker(sym).info.todict(),
             get_kap_details=lambda sym: get_kap_provider().get_company_details(sym),
             get_financial_index_members=financial_members,
@@ -959,8 +1010,13 @@ async def _fetch_statements(
         provider = get_isyatirim_provider()
         periods = provider._get_periods(utc_now().year, True, count=8)
 
-        def read_group(candidate: str) -> tuple[list[Row], list[Row]]:
-            income, balance = [], []
+        def read_group(candidate: str) -> tuple[list[Row], list[Row], list[Row]]:
+            income, balance, cash_flow = [], [], []
+            statement_types = (
+                (("income_stmt", income), ("balance_sheet", balance))
+                if candidate == "UFRS"
+                else (("income_stmt", income), ("balance_sheet", balance), ("cashflow", cash_flow))
+            )
             # Each request can hold four quarters. Include the prior-year comparison periods.
             for offset in range(0, len(periods), 4):
                 args = {
@@ -970,10 +1026,10 @@ async def _fetch_statements(
                     "quarterly": True,
                 }
                 # Direct requests recheck statements after filing invalidation.
-                for statement_type, rows in (("income_stmt", income), ("balance_sheet", balance)):
+                for statement_type, rows in statement_types:
                     frame = provider._fetch_financial_table(**args, statement_type=statement_type)
                     rows.extend(bist_data._rows(frame))
-            return income, balance
+            return income, balance, cash_flow
 
         if group is None:
             available = {}
@@ -991,10 +1047,10 @@ async def _fetch_statements(
                     f"Both reporting groups contain statements for {key}. Specify financial_group.",
                     code="wiki_ambiguous_reporting_group",
                 )
-            group, (income, balance) = available.popitem()
+            group, (income, balance, cash_flow) = available.popitem()
         else:
-            income, balance = read_group(group)
-        return income, balance, group, resolved_sector
+            income, balance, cash_flow = read_group(group)
+        return income, balance, cash_flow, group, resolved_sector
 
     return await bist.run(key, "financial statements", load)
 
@@ -1004,33 +1060,48 @@ async def fetch_bist_statements_batch(
     *,
     financial_group: str | None = None,
     sector: str | None = None,
+    explicit_group: bool = False,
     fetch: Callable[
         [str, str | None, str | None],
-        Awaitable[tuple[list[Row], list[Row], str | None, str | None]],
+        Awaitable[
+            tuple[list[Row], list[Row], list[Row], str | None, str | None]
+            | tuple[list[Row], list[Row], str | None, str | None]
+        ],
     ]
     | None = None,
 ) -> IngestBatch:
     checked_at = utc_now()
     key = bist_key(symbol)
-    fetch = fetch or _fetch_statements
     try:
-        income, balance, group, sector = await fetch(key, financial_group, sector)
+        fetched = (
+            await fetch(key, financial_group, sector)
+            if fetch is not None
+            else await _fetch_statements(
+                key, financial_group, sector, explicit_group=explicit_group
+            )
+        )
+        if len(fetched) == 5:
+            income, balance, cash_flow, group, sector = fetched
+        else:
+            income, balance, group, sector = fetched
+            cash_flow = []
         quarterly = normalize_bist_statements(
             key,
             financial_group=group,
             sector=sector,
             income_rows=income,
             balance_rows=balance,
+            cash_flow_rows=cash_flow,
             checked_at=checked_at,
         )
         # The provider's December statements contain full-year figures.
-        annual_income, annual_balance = (
+        annual_income, annual_balance, annual_cash_flow = (
             [
                 {"period_end": day, **values}
                 for day, values in _statement_values(rows).items()
                 if day.month == 12 and values
             ]
-            for rows in (income, balance)
+            for rows in (income, balance, cash_flow)
         )
         annual = normalize_bist_statements(
             key,
@@ -1038,6 +1109,7 @@ async def fetch_bist_statements_batch(
             sector=sector,
             income_rows=annual_income,
             balance_rows=annual_balance,
+            cash_flow_rows=annual_cash_flow,
             cadence="annual",
             checked_at=checked_at,
         )

@@ -40,11 +40,8 @@ finding.
 - **Stay current.** Prefer the most recent information and anchor time-sensitive \
 claims to their publication dates.
 - **Research until coverage.** Keep investigating while distinct facets remain unread, \
-until further searching stops yielding new facts. Where a point rests on a source you \
-read, mark it with `[N]` as you go \
-(`compose_citations` lists the numbers); a point resting only on a tool's figures has \
-nothing to cite. A point resting only on prior knowledge is not \
-yet grounded: verify it against a source or clearly qualify it."""
+until further searching stops yielding new facts. Verify claims drawn from prior knowledge \
+against evidence or clearly qualify them."""
 
 _HOW_YOU_WORK_WITH_FIGURES = """\
 ## How you work with figures
@@ -62,14 +59,24 @@ choice, and state the assumptions that drive it.
 currency units (for example, 10^9 is billion / milyar and 10^6 is million / mn); \
 double-check scale before publishing."""
 
+_INDEPENDENT_VALUATION = """\
+## Independent equity valuation
+
+Exclude third-party share-price targets and target-implied returns from screening, ranking, \
+valuation assumptions, and reports. This applies to data tools, web pages, imported reports, \
+and prior session evidence. Before ranking, rebuild any inherited shortlist selected using \
+those targets. When valuation or prospective returns matter, build your own scenarios from \
+reported fundamentals, company disclosures, and market prices. Use a \
+method suited to the business, such as DCF, peer trading multiples, or a return on equity \
+and book value model for banks. Use compute tools and show the dated market price, key \
+assumptions, implied value range, and return over the stated horizon. If material inputs \
+are missing, state the gap and leave the valuation or return unquantified."""
+
 _HOW_YOU_ANALYZE = """\
 ## How you analyze
 
 - **Read for context.** `visit` filings, releases, and commentary for the \
-qualitative picture around the numbers, and cite what you read.
-- **Mark what you read.** Mark what rests on a source you read with `[N]` as you go \
-(`compose_citations` lists the numbers); analysis that rests only on the tools' figures \
-needs no markers."""
+qualitative picture around the numbers."""
 
 _SUPPORTING_TOOLKIT = """\
 ## Supporting toolkit
@@ -81,20 +88,21 @@ calculations sharpen the answer: for example, pulling fundamentals into a valuat
 _GROUNDING = """\
 ## Grounding
 
-Every specific claim should trace to evidence you actually have: a source you read \
-or a tool you called. A figure pulled from a data tool or worked out with `calc` is \
-grounded by that call and carries no marker unless the tool registered numbered sources; \
-claims drawn from numbered sources (pages you `visit`ed, news articles with summaries, \
-and `source_revisions` returned by `data_market_bist_dossier` or `data_market_news_radar`) \
-are cited with their numbered `[N]` markers. Call `compose_citations` before writing the \
-final report whenever numbered sources were gathered, use only those numbers, and attach \
-each `[N]` to the source that actually states the claim. Keep internal evidence IDs such as \
-`[e2]` and `[e19]` out of the final report. A fact that came only from a search snippet you \
-did not `visit` is not yet grounded: \
-`visit` the source to cite it, or present it as unverified; an article's summary grounds \
-what the summary states, and its specifics beyond that need a `visit`; and when a `visit` comes \
-up empty (paywall, bot wall, dead link), treat that source as unread and pivot or \
-describe the gap rather than asserting its specifics.
+Ground every specific claim in evidence you gathered. Cite each material claim supported by a \
+numbered source with its inline `[N]` marker, including figures from data tools. A `citation` \
+field on a BIST dossier metric or event gives the source number to cite for that row. \
+Use the same rule for numbered news and pages you read with `visit`.
+
+When numbered sources are available, call `compose_citations` before drafting the report. \
+Put the matching markers beside the claims or table entries they support, such as `[3]` \
+or `[1, 4]`. A source keeps its number for the whole conversation. The harness builds \
+References from the markers you use. For tool results or calculations with no numbered source, \
+describe the basis in prose where it matters. Keep internal evidence IDs such as `[e2]` out of \
+the report.
+
+Verify search snippets with `visit` or label them unverified. An article summary supports \
+only what it states. Read the article for further details. When a page comes up empty, \
+seek another source or describe the gap.
 
 Separate what a source *reports* from what it *projects*: state reported figures \
 plainly, but mark forecasts, analyst estimates, and your own inferences as such \
@@ -407,7 +415,11 @@ def build_system_prompt(
     mode = mode or MODES["auto"]
     if base is None:
         base = PROMPT_VARIANTS.get(mode.prompt_variant, SYSTEM_PROMPT_AUTO)
-    parts = [base, f"Today's date is {today or datetime.date.today().isoformat()}."]
+    parts = [
+        base,
+        _INDEPENDENT_VALUATION,
+        f"Today's date is {today or datetime.date.today().isoformat()}.",
+    ]
     caps = render_capabilities(registry, skill_registry, mode)
     if caps:
         parts.append(caps)

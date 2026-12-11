@@ -31,7 +31,6 @@ _SortMetric = Literal[
     "net_margin",
     "net_income_growth",
     "dividend_yield",
-    "upside_potential",
 ]
 _LOWEST_FIRST = {"pe", "pb", "ev_ebitda"}
 _MAX_CAPTURES = 8
@@ -73,9 +72,6 @@ class BistScreenRequest(BaseModel):
             "Prior reported-year dividend yield in percent (stale vs current price and latest "
             "payouts)."
         ),
-    )
-    upside_potential_min: FiniteFloat | None = Field(
-        None, description="Analyst target upside in percent."
     )
     sort_by: _SortMetric = Field(
         "market_cap_usd",
@@ -119,7 +115,6 @@ class BistScreenRow(Output):
             "TTM payouts before citing)."
         ),
     )
-    upside_potential: Percent = None
 
 
 class BistScreenOutput(Output):
@@ -251,7 +246,14 @@ async def _screen(req: BistScreenRequest) -> Result:
             rows=rows,
             unavailable_metrics=capture.unavailable_metrics,
             note=(
-                "Market cap and 3-month average volume are in USD millions. Dividend yield is "
+                (
+                    f"Truncated: {unseen} matched rows remain unseen. Follow next_cursor to "
+                    "inspect remaining matches, or explicitly state the coverage bound before "
+                    "ranking. "
+                    if unseen
+                    else ""
+                )
+                + "Market cap and 3-month average volume are in USD millions. Dividend yield is "
                 "prior reported-year yield from Is Yatirim (stale vs current price and latest "
                 "payouts); do not cite it as current yield without verifying trailing 12-month "
                 "dividends in data.market.bist_dossier or corporate_actions + quotes. Net margin "
@@ -273,9 +275,9 @@ SPEC = ToolSpec(
     result_kind="data",
     description=(
         "Screen the full BIST stock universe, including small- and mid-caps, by USD market cap "
-        "and liquidity, valuation, profitability, dividends and analyst upside. Omit index to "
+        "and liquidity, valuation, profitability and dividends. Omit index to "
         "screen all stocks. Filters exclude missing measurements; omit forecast-only fields "
-        "(net_margin, net_income_growth, upside_potential) when screening uncovered small-caps. "
+        "(net_margin, net_income_growth) when screening uncovered small-caps. "
         "In the same turn, pass a non-null next_cursor as cursor to continue the ranking, "
         "without changing filters, sort or limit. Unseen rows are not rejected companies. "
         "Verify leads with company filings and corporate actions before investing."

@@ -158,6 +158,40 @@ class AuditSessionTests(unittest.TestCase):
             {"ENKAI": False, "LOGO": True, "TUPRS": False},
         )
 
+    def test_drawdown_accepts_compute_portfolio_compare_on_usd_paths(self):
+        calc = record(
+            2,
+            "calc",
+            {"result": {"XIST:LOGO": [10, 9, 20], "XIST:ENKAI": [12, 10, 12]}},
+            inputs=("e1",),
+        )
+        compare = record(
+            3,
+            "compute_portfolio_compare",
+            {
+                "assets": {
+                    "XIST:LOGO": {"max_drawdown": -0.1},
+                    "XIST:ENKAI": {"max_drawdown": -0.17},
+                }
+            },
+            args={
+                "prices": {
+                    "XIST:LOGO": "prev:e2.result.XIST:LOGO",
+                    "XIST:ENKAI": "prev:e2.result.XIST:ENKAI",
+                }
+            },
+        )
+        dump = session(
+            aligned_prices(),
+            calc,
+            compare,
+            markdown="| Rank | Symbol |\n| --- | --- |\n| 1 | **TUPRS** |",
+        )
+        self.assertEqual(
+            audit_session_data(dump)["runs"][0]["drawdown_by_symbol"],
+            {"ENKAI": True, "LOGO": True, "TUPRS": False},
+        )
+
     def test_report_flags_missing_usd_drawdown_after_successful_tool_call(self):
         drawdown = record(2, "compute_risk_drawdown", {}, args={"closes": [10, 9, 20]})
         result = audit_session_data(

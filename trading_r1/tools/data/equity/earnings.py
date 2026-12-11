@@ -32,7 +32,7 @@ _DESCRIPTION = (
     "dividend on the calendar (next or last; its amount when announced). Consensus estimates "
     "and surprises for past quarters are not available. Quarters are given by period end, with "
     "no fiscal quarter name. Amounts are in `currency`, the "
-    "reporting currency. For ratings and price targets use data.equity.estimates."
+    "reporting currency. For ratings use data.equity.estimates."
 )
 _LINES = ("revenue", "net_income", "diluted_eps")
 

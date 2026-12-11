@@ -26,17 +26,17 @@ class BistPortfolioTests(unittest.IsolatedAsyncioTestCase):
             "data_macro_turkey",
             "data_market_bist_sectors",
             "data_market_rates",
-            "data_market_sectors",
             "data_market_bist_screen",
             "data_market_bist",
             "data_market_aligned_prices",
+            "data_market_prices",
+            "data_market_bist_corporate_actions",
             "data_market_quotes",
+            "compute_portfolio_backtest",
+            "compute_portfolio_compare",
             "compute_risk_correlation",
-            "compute_risk_drawdown",
             "compute_portfolio_decomposition",
-            "compute_portfolio_performance",
             "compute_portfolio_optimization",
-            "compute_portfolio_review",
         }
         self.assertEqual(set(skill.requires_tools), required)
         tool_state = ToolSessionState()
@@ -180,12 +180,22 @@ class BistPortfolioTests(unittest.IsolatedAsyncioTestCase):
                 }
                 | {"usd_logo": "l / fx", "benchmark": "returns(idx / fx)"},
                 "expression": (
-                    '{"XIST:LOGO": usd_logo, "XIST:ENKAI": en / fx, "benchmark": benchmark}'
+                    '{"XIST:LOGO": usd_logo, "XIST:ENKAI": en / fx, '
+                    '"XIST:XU100": idx / fx, "benchmark": benchmark}'
                 ),
             },
         )
         self.assertEqual(converted["result"]["XIST:LOGO"], paths["XIST:LOGO"])
         prices = {symbol: f"{usd}.result.{symbol}" for symbol in ("XIST:LOGO", "XIST:ENKAI")}
+        _, compared = await call(
+            "compute_portfolio_compare",
+            {
+                "prices": prices | {"XIST:XU100": f"{usd}.result.XIST:XU100"},
+                "periods_per_year": f"{aligned}.periods_per_year",
+            },
+        )
+        self.assertAlmostEqual(compared["assets"]["XIST:LOGO"]["max_drawdown"], 10 / 13 - 1)
+        self.assertIn("XIST:XU100", compared["assets"])
         _, chained = await call(
             "calc",
             {

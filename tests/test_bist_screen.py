@@ -136,7 +136,6 @@ class BistScreenTests(unittest.IsolatedAsyncioTestCase):
                 "net_margin": 9.59,
                 "net_income_growth": -57.79,
                 "dividend_yield": 3.31,
-                "upside_potential": 96.17,
             },
         )
         self.assertIn("USD millions", result.text)
@@ -144,7 +143,7 @@ class BistScreenTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("11.79x", result.text)
         self.assertIn("BRSA", result.text)
         for id_, payload in self.calls:
-            self.assertNotIn(id_, {"8", "60"})
+            self.assertNotIn(id_, {"8", "60", "61"})
             self.assertEqual(payload["criterias"][0][-1], "False")
             self.assertEqual(payload["endeks"], "")
 
@@ -152,13 +151,14 @@ class BistScreenTests(unittest.IsolatedAsyncioTestCase):
         result = await SPEC.handler(BistScreenRequest(sort_by="pe", limit=2))
         self.assertEqual(result.payload["total_matched"], 4)
         self.assertTrue(result.payload["truncated"])
+        self.assertIn("Truncated: 2 matched rows remain unseen", result.payload["note"])
         self.assertEqual(
             [r["symbol"] for r in result.payload["rows"]], ["XIST:GARAN", "XIST:SMALL"]
         )
         full = await SPEC.handler(BistScreenRequest(sort_by="roe"))
+        self.assertNotIn("Truncated:", full.payload["note"])
         uncovered = next(r for r in full.payload["rows"] if r["symbol"] == "XIST:NODATA")
         self.assertIsNone(uncovered["pe"])
-        self.assertIsNone(uncovered["upside_potential"])
         self.assertEqual([r["roe"] for r in full.payload["rows"]], [47, 23, 22.2, 22])
 
     async def test_valuation_multiples_rank_nonpositive_last_and_filter_ev_ebitda(self):
@@ -197,7 +197,7 @@ class BistScreenTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.calls[0][0], "9")
         self.assertCountEqual(
             [id_ for id_, _ in self.calls],
-            ["9", "26", "28", "29", "30", "33", "61", "73", "119", "422"],
+            ["9", "26", "28", "29", "30", "33", "73", "119", "422"],
         )
 
     async def test_index_sector_and_recommendation_filters(self):
@@ -256,10 +256,10 @@ class BistScreenTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_filter_and_sort_fail_explicitly_but_display_only_failure_is_reported(self):
         self.responses["422"] = {"error": "unavailable"}
-        self.responses["61"] = httpx.ReadTimeout("provider down")
+        self.responses["29"] = httpx.ReadTimeout("provider down")
         for req, metric in (
             (BistScreenRequest(roe_min=20), "roe"),
-            (BistScreenRequest(sort_by="upside_potential"), "upside_potential"),
+            (BistScreenRequest(sort_by="ev_ebitda"), "ev_ebitda"),
         ):
             with (
                 self.subTest(metric=metric),
@@ -268,7 +268,7 @@ class BistScreenTests(unittest.IsolatedAsyncioTestCase):
                 await SPEC.handler(req)
         result = await SPEC.handler(BistScreenRequest(market_cap_usd_min=100))
         self.assertEqual(result.payload["total_matched"], 3)
-        self.assertCountEqual(result.payload["unavailable_metrics"], ["roe", "upside_potential"])
+        self.assertCountEqual(result.payload["unavailable_metrics"], ["roe", "ev_ebitda"])
         self.assertIn("unavailable_metrics", result.text)
         self.assertEqual(result.payload["rows"][0]["roe"], None)
         self.assertNotIn("net_income_growth", result.payload["unavailable_metrics"])
@@ -287,6 +287,11 @@ class BistScreenTests(unittest.IsolatedAsyncioTestCase):
             BistScreenRequest(ev_ebitda_min=8, ev_ebitda_max=4)
         with self.assertRaises(ValidationError):
             BistScreenRequest(avg_volume_3m_usd_min=float("inf"))
+
+    def test_rejects_analyst_target_filter_and_sort(self):
+        for args in ({"upside_potential_min": 20}, {"sort_by": "upside_potential"}):
+            with self.subTest(args=args), self.assertRaises(ValidationError):
+                BistScreenRequest(**args)
 
 
 class BistScreenPaginationTests(unittest.IsolatedAsyncioTestCase):

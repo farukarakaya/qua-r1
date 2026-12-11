@@ -13,11 +13,37 @@ from trading_r1.contract.spec import ToolError
 from trading_r1.tools.compute.risk.drawdown import SPEC as DRAWDOWN
 from trading_r1.tools.compute.risk.drawdown import DrawdownRequest
 from trading_r1.tools.data import bist, pricing
+from trading_r1.tools.data.equity import estimates
 from trading_r1.tools.data.market import aligned_prices, prices, quotes
 from trading_r1.tools.data.tauric import stated_limits
 
 
 class TauricMarketApiTests(unittest.IsolatedAsyncioTestCase):
+    async def test_equity_estimates_returns_earnings_and_ratings_without_price_targets(self):
+        responses = {
+            "/securities/AAPL/analyst": {
+                "target_mean_price": 150,
+                "target_median_price": 140,
+                "target_high_price": 200,
+                "target_low_price": 110,
+                "trailing_eps": 4,
+                "forward_eps": 5,
+                "buy": 3,
+            },
+            "/securities/AAPL/calendar": {"earnings": {"eps_estimate": 1.25}},
+        }
+        api = AsyncMock()
+        api.__aenter__.return_value = api
+        api.limits = []
+        api.get.side_effect = responses.__getitem__
+        with patch.object(estimates, "Tauric", return_value=api):
+            result = await estimates.SPEC.handler(estimates.EquityEstimatesRequest(symbol="AAPL"))
+
+        self.assertNotIn("price_targets", result.payload)
+        self.assertEqual(result.payload["eps"]["forward_growth"], 0.25)
+        self.assertEqual(result.payload["ratings"]["buy"], 3)
+        self.assertEqual(result.payload["next_report"]["eps_estimate"], 1.25)
+
     async def test_quotes_parses_list_data_list_errors_and_dict_change(self) -> None:
         api = AsyncMock()
         api.__aenter__.return_value = api

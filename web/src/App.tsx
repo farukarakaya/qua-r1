@@ -395,6 +395,7 @@ export function App() {
       setSessionRuns(detail.runs);
       void loadMissingReports(workspaceId, detail.runs, () => gen !== sessionLoadGen);
       const latest = detail.runs[detail.runs.length - 1];
+      setIdeaId(latest?.idea?.id ?? null);
       if (latest) {
         const active = latest.status === "queued" || latest.status === "running";
         startRunStream(workspaceId, sessionId, latest.id, latest.cursor, !active);
@@ -897,7 +898,6 @@ export function App() {
       }
       setFollowDraft("");
       setFollowAttachments([]);
-      setIdeaId(null);
       setSessionRuns((prev) => {
         if (prev.some((r) => r.id === res.run.id)) {
           return prev;

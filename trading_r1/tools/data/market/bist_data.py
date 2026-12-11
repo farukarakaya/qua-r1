@@ -46,12 +46,10 @@ _CACHEABLE_DATASETS = frozenset(
         "capital_changes",
         "corporate_actions",
         "holders",
-        "analyst_targets",
     }
 )
 _IS = "İş Yatırım via borsapy"
 _KAP = "KAP via borsapy"
-_TARGETS = "Hedef Fiyat via borsapy"
 _PROPERTIES = {
     "dividends": ("dividends", _IS),
     "capital_changes": ("splits", _IS),
@@ -59,8 +57,7 @@ _PROPERTIES = {
     "etf_holders": ("etf_holders", "TradingView via borsapy"),
     "filing_calendar": ("calendar", _KAP),
     "recommendation": ("recommendations", _IS),
-    "recommendation_summary": ("recommendations_summary", _TARGETS),
-    "analyst_targets": ("analyst_price_targets", _TARGETS),
+    "recommendation_summary": ("recommendations_summary", "Hedef Fiyat via borsapy"),
     "isin": ("isin", "borsapy ISIN provider"),
 }
 _NOTES = {
@@ -95,7 +92,6 @@ class BistDataRequest(BaseModel):
         "filing_calendar",
         "recommendation",
         "recommendation_summary",
-        "analyst_targets",
         "disclosure",
         "companies",
         "indices",
@@ -151,7 +147,9 @@ def _rows(data: Any, limit: int | None = None) -> list[dict[str, Any]]:
     return json.loads(data.to_json(orient="records", date_format="iso"))
 
 
-def _parse_actions(body: Any, ticker: str) -> tuple[list[dict[str, Any]], list[str]]:
+def _parse_actions(
+    body: Any, ticker: str, *, precise: bool = False
+) -> tuple[list[dict[str, Any]], list[str]]:
     error = f"{_IS} returned invalid corporate actions for XIST:{ticker}."
     records = body.get("d") if isinstance(body, dict) else None
     try:
@@ -172,7 +170,7 @@ def _parse_actions(body: Any, ticker: str) -> tuple[list[dict[str, Any]], list[s
         return value
 
     def rounded(value: float | None) -> float | None:
-        return round(value, 2) if value is not None else None
+        return value if value is None or precise else round(value, 2)
 
     zone = bist.istanbul()
     events = []
@@ -208,7 +206,7 @@ def _parse_actions(body: Any, ticker: str) -> tuple[list[dict[str, Any]], list[s
                     raise ValueError
                 event = {
                     "action": "dividend",
-                    "Amount": round(gross / 100, 4),
+                    "Amount": gross / 100 if precise else round(gross / 100, 4),
                     "GrossRate": rounded(gross),
                     "NetRate": rounded(number(row, "SHHE_NAKIT_TM_ORAN_NET")),
                     "TotalDividend": number(row, "SHHE_NAKIT_TM_TUTAR"),
@@ -246,11 +244,21 @@ def _parse_actions(body: Any, ticker: str) -> tuple[list[dict[str, Any]], list[s
     )
 
 
-def _fetch_actions(ticker: str) -> tuple[list[dict[str, Any]], list[str]]:
+def _fetch_actions(ticker: str, *, precise: bool = False) -> tuple[list[dict[str, Any]], list[str]]:
     from borsapy._providers.isyatirim import get_isyatirim_provider
 
     # Use the combined endpoint directly; the property getters can turn outages into empty lists.
-    return _parse_actions(get_isyatirim_provider()._fetch_sermaye_data(ticker), ticker)
+    return _parse_actions(
+        get_isyatirim_provider()._fetch_sermaye_data(ticker), ticker, precise=precise
+    )
+
+
+async def fetch_corporate_actions(
+    ticker: str, *, precise: bool = False
+) -> tuple[list[dict[str, Any]], list[str]]:
+    return await bist.run(
+        f"XIST:{ticker}", "corporate_actions", lambda _: _fetch_actions(ticker, precise=precise)
+    )
 
 
 def _dataset_notes(dataset: str, notes: list[str] | None = None) -> list[str]:
@@ -268,6 +276,81 @@ def _source_label(dataset: str) -> str:
     if dataset in _STATEMENTS or dataset == "corporate_actions":
         return _IS
     return _PROPERTIES.get(dataset, (None, _IS))[1]
+
+
+_KAP_SHELL_MARKERS = (
+    "Bildirim İçeriklerinde ve Eklerinde Ara",
+    "detaylı sorgulama",
+)
+_NEXT_RSC_CHUNK_RE = re.compile(r'self\.__next_f\.push\(\[1,"((?:[^"\\]|\\.)*)"\]\)', re.S)
+_NEXT_RSC_TEXT_RE = re.compile(r"(?:^|\n)([0-9a-f]+):T([0-9a-f]+),")
+_NEXT_DISCLOSURE_BODY_RE = re.compile(r'"disclosureBody":(\[[^\]]*\])')
+_NEXT_ATTACHMENTS_RE = re.compile(r'"attachments":(\[[^\]]*\])')
+
+
+def _is_kap_shell_only(text: str) -> bool:
+    return all(marker in text for marker in _KAP_SHELL_MARKERS)
+
+
+def _extract_kap_disclosure(html: str) -> tuple[str, list[str]]:
+    """Extract disclosure body text and attachment names from KAP HTML or Next.js RSC payload."""
+    from bs4 import BeautifulSoup
+
+    attachments: list[str] = []
+    rsc_chunks = _NEXT_RSC_CHUNK_RE.findall(html)
+    if rsc_chunks:
+        decoded_parts: list[str] = []
+        for raw in rsc_chunks:
+            try:
+                decoded_parts.append(json.loads(f'"{raw}"'))
+            except json.JSONDecodeError:
+                continue
+        decoded = "".join(decoded_parts)
+        for match in _NEXT_ATTACHMENTS_RE.finditer(decoded):
+            try:
+                items = json.loads(match.group(1))
+            except json.JSONDecodeError:
+                continue
+            if isinstance(items, list):
+                for item in items:
+                    name = item.get("fileName") if isinstance(item, dict) else None
+                    if isinstance(name, str) and name.strip() and name.strip() not in attachments:
+                        attachments.append(name.strip())
+        text_chunks: dict[str, str] = {}
+        for match in _NEXT_RSC_TEXT_RE.finditer(decoded):
+            byte_len = int(match.group(2), 16)
+            chunk_bytes = decoded[match.end() :].encode("utf-8")[:byte_len]
+            text_chunks[match.group(1)] = chunk_bytes.decode("utf-8", errors="replace")
+        body_parts: list[str] = []
+        for match in _NEXT_DISCLOSURE_BODY_RE.finditer(decoded):
+            try:
+                refs = json.loads(match.group(1))
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(refs, list):
+                continue
+            for ref in refs:
+                if not isinstance(ref, str):
+                    continue
+                chunk_text = text_chunks.get(ref[1:], "") if ref.startswith("$") else ref
+                if not chunk_text:
+                    continue
+                soup = BeautifulSoup(chunk_text, "html.parser")
+                for hidden in soup.select(
+                    '.content-en, [style*="display: none"], [style*="display:none"]'
+                ):
+                    hidden.decompose()
+                extracted = soup.get_text(" ", strip=True)
+                if extracted:
+                    body_parts.append(extracted)
+        if body_parts:
+            return "\n".join(body_parts), attachments
+
+    page = BeautifulSoup(html, "html.parser")
+    text = (page.find("main") or page).get_text(" ", strip=True)
+    if not text or _is_kap_shell_only(text):
+        return "", attachments
+    return text, attachments
 
 
 def _fetch(bp: Any, req: BistDataRequest, ticker: str | None) -> tuple[list[dict[str, Any]], str]:
@@ -288,6 +371,8 @@ def _fetch(bp: Any, req: BistDataRequest, ticker: str | None) -> tuple[list[dict
         )
         if members is not None and not frame.empty:
             frame = frame[frame["symbol"].isin(members)]
+        # These İş Yatırım columns carry target price, target change and implied upside.
+        frame = frame.drop(columns=["criteria_51", "criteria_60", "criteria_61"], errors="ignore")
         return _rows(frame, req.limit), _IS
     if dataset == "index_components":
         return _rows(bp.Index(ticker).components, req.limit), "borsapy BIST index components"
@@ -298,24 +383,26 @@ def _fetch(bp: Any, req: BistDataRequest, ticker: str | None) -> tuple[list[dict
 
     if dataset == "disclosure":
         from borsapy._providers.kap import get_kap_provider
-        from bs4 import BeautifulSoup
 
         # KAP disclosures are keyed by ID, not by company ticker.
         html = get_kap_provider().get_disclosure_content(req.disclosure_id)
         if not html:
             return [], _KAP
-        page = BeautifulSoup(html, "html.parser")
-        text = (page.find("main") or page).get_text(" ", strip=True)
+        text, attachments = _extract_kap_disclosure(html)
         if not text:
-            return [], _KAP
-        return [
-            {
-                "id": req.disclosure_id,
-                "url": f"https://www.kap.org.tr/tr/Bildirim/{req.disclosure_id}",
-                "text": text[:12000],
-                "truncated": len(text) > 12000,
-            }
-        ], _KAP
+            raise ToolError(
+                f"KAP page for disclosure {req.disclosure_id} contained no disclosure body; "
+                "use data.market.istfin_disclosure when available."
+            )
+        row: dict[str, Any] = {
+            "id": req.disclosure_id,
+            "url": f"https://www.kap.org.tr/tr/Bildirim/{req.disclosure_id}",
+            "text": text[:12000],
+            "truncated": len(text) > 12000,
+        }
+        if attachments:
+            row["attachments"] = attachments
+        return [row], _KAP
     stock = bp.Ticker(ticker)
     if dataset in _STATEMENTS:
         method = getattr(stock, _STATEMENTS[dataset])
@@ -328,6 +415,8 @@ def _fetch(bp: Any, req: BistDataRequest, ticker: str | None) -> tuple[list[dict
         ), _IS
     prop, source = _PROPERTIES[dataset]
     data = getattr(stock, prop)
+    if dataset == "recommendation":
+        data = {"recommendation": data.get("recommendation")} if data else None
     return _rows({"isin": data} if dataset == "isin" else data, req.limit), source
 
 
@@ -336,7 +425,7 @@ async def fetch_bist_data(req: BistDataRequest, *, ticker: str | None, subject: 
     dataset = req.dataset
     notes = []
     if dataset == "corporate_actions":
-        rows, notes = await bist.run(subject, dataset, lambda _: _fetch_actions(ticker))
+        rows, notes = await fetch_corporate_actions(ticker)
         rows, source = rows[: req.limit], _IS
     else:
         rows, source = await bist.run(subject, dataset, lambda bp: _fetch(bp, req, ticker))
@@ -402,7 +491,7 @@ SPEC = ToolSpec(
     result_kind="data",
     tier="deferred",
     description=(
-        "BIST financial statements, corporate actions, profile, ownership, analyst targets, "
+        "BIST financial statements, corporate actions, profile, ownership, "
         "KAP filing calendar, disclosure text and index members via borsapy. "
         "Use data.market.bist_screen for full-universe screening. "
         "Use XIST:THYAO or THYAO.IS for a company and XIST:XU100 for an index. "

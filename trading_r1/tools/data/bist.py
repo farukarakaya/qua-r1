@@ -58,7 +58,6 @@ _SCREEN_CRITERIA = {
     "ev_ebitda": "29",
     "pb": "30",
     "dividend_yield": "33",  # reported year (ID1)
-    "upside_potential": "61",
     "net_income_growth": "73",  # first forecast year (ID2)
     "net_margin": "119",  # first forecast year (ID2)
     "roe": "422",

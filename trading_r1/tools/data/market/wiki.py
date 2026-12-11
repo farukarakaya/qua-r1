@@ -3,6 +3,7 @@
 
 """Stock wiki tools for hosted research."""
 
+import contextlib
 import datetime as dt
 import math
 import re
@@ -137,7 +138,19 @@ def _format_profile(profile: Row | None) -> Row | None:
     return out
 
 
-def _compute_net_debt(rows: list[Row], statement_end: dt.date | None = None) -> Row | None:
+def _quarter_period_code(day: dt.date) -> str:
+    quarter = (day.month - 1) // 3 + 1
+    return f"{day.year}Q{quarter}"
+
+
+def _compute_net_debt(
+    rows: list[Row],
+    statement_end: dt.date | None = None,
+    key_metrics: list[Row] | None = None,
+) -> Row | None:
+    def display(value: float) -> str:
+        return _format_try(value) or f"{value:,.2f} TRY"
+
     period = max(
         (
             key
@@ -148,6 +161,40 @@ def _compute_net_debt(rows: list[Row], statement_end: dt.date | None = None) -> 
         key=lambda key: key if "Q" in key else f"{key}Q4",
         default=None,
     )
+    bs_period_end: dt.date | None = None
+    if period is not None:
+        year, _, quarter = period.partition("Q")
+        bs_period_end = _parse_iso_date(f"{year}-{_QUARTER_ENDS[int(quarter or '4') - 1]}")
+
+    for row in key_metrics or ():
+        if row.get("metric_key") != "net_debt" or row.get("status") != "available":
+            continue
+        obs_end = _parse_iso_date(row.get("period_end"))
+        obs_val = _try_float(row.get("value_numeric"))
+        if (
+            obs_end is not None
+            and obs_val is not None
+            and (bs_period_end is None or obs_end > bs_period_end)
+        ):
+            obs_period = (
+                _quarter_period_code(obs_end)
+                if row.get("period_type") == "quarter"
+                else str(obs_end.year)
+            )
+            summary: Row = {
+                "net_debt_try": obs_val,
+                "net_debt_display": display(obs_val),
+                "position": "net_cash" if obs_val < 0 else "net_debt",
+                "period": obs_period,
+            }
+            if statement_end and obs_end < statement_end:
+                summary["lag_note"] = (
+                    f"Balance sheet net debt is from {obs_period} ({obs_end}), older than the "
+                    f"latest statement period ({statement_end}). State the balance sheet date "
+                    "when citing."
+                )
+            return summary
+
     if period is None:
         return None
 
@@ -182,14 +229,11 @@ def _compute_net_debt(rows: list[Row], statement_end: dt.date | None = None) -> 
             maturity = "long" if section == "uzun vadeli yükümlülükler" else "short"
             borrowings.setdefault(maturity, value)
 
-    if cash is None or not borrowings:
+    if cash is None or "short" not in borrowings or "long" not in borrowings:
         return None
     cash += short_investments or 0.0
     total_borrowings = sum(borrowings.values())
     net_debt = total_borrowings - cash
-
-    def display(value: float) -> str:
-        return _format_try(value) or f"{value:,.2f} TRY"
 
     summary = {
         "net_debt_try": net_debt,
@@ -199,11 +243,9 @@ def _compute_net_debt(rows: list[Row], statement_end: dt.date | None = None) -> 
         "cash_display": display(cash),
         "borrowings_display": display(total_borrowings),
     }
-    year, _, quarter = period.partition("Q")
-    period_end = _parse_iso_date(f"{year}-{_QUARTER_ENDS[int(quarter or '4') - 1]}")
-    if period_end and statement_end and period_end < statement_end:
+    if bs_period_end and statement_end and bs_period_end < statement_end:
         summary["lag_note"] = (
-            f"Balance sheet net debt is from {period} ({period_end}), older than the latest "
+            f"Balance sheet net debt is from {period} ({bs_period_end}), older than the latest "
             f"statement period ({statement_end}). State the balance sheet date when citing."
         )
     return summary
@@ -221,22 +263,218 @@ def _latest_statement_end(key_metrics: list[Row]) -> dt.date | None:
     )
 
 
-def _filing_lag_note(statement_end: dt.date | None, events: list[Row]) -> str | None:
-    filing_date = max(
-        (
-            day
-            for event in events
-            if any("Finansal Rapor" in str(event.get(key)) for key in ("title", "headline"))
+_KAP_QUARTER_END_DATES = {(3, 31), (6, 30), (9, 30), (12, 31)}
+_KAP_DATE_DMY_RE = re.compile(r"\b(\d{2})\.(\d{2})\.(\d{4})\b")
+_KAP_DATE_ISO_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
+_KAP_QUARTER_RE = re.compile(
+    r"\b(?:(?P<q1>[1-4])\s*Q\s*(?P<y1>\d{2}|\d{4})"
+    r"|Q(?P<q2>[1-4])\s*(?P<y2>\d{2}|\d{4})"
+    r"|(?P<y3>\d{4})\s*Q(?P<q3>[1-4])"
+    r"|(?P<y4>\d{4})\s*(?P<q4>[1-4])\.\s*(?:dönem|donem|çeyrek|ceyrek)"
+    r"|(?P<m5>3|6|9)M\s*(?P<y5>\d{2}|\d{4})"
+    r"|FY\s*(?P<y6>\d{2}|\d{4})"
+    r"|(?P<y7>\d{4})/(?P<m7>0?3|0?6|0?9|12))\b",
+    re.IGNORECASE,
+)
+
+
+def _expand_year(raw: str) -> int:
+    year = int(raw)
+    return 2000 + year if year < 100 else year
+
+
+def _parse_kap_report_period_end(event: Row) -> dt.date | None:
+    text = " ".join(
+        str(event.get(key) or "") for key in ("title", "headline", "summary") if event.get(key)
+    )
+    if not text:
+        return None
+    candidates: list[dt.date] = []
+    for day_s, month_s, year_s in _KAP_DATE_DMY_RE.findall(text):
+        month, day, year = int(month_s), int(day_s), int(year_s)
+        if (month, day) in _KAP_QUARTER_END_DATES:
+            with contextlib.suppress(ValueError):
+                candidates.append(dt.date(year, month, day))
+    for year_s, month_s, day_s in _KAP_DATE_ISO_RE.findall(text):
+        month, day, year = int(month_s), int(day_s), int(year_s)
+        if (month, day) in _KAP_QUARTER_END_DATES:
+            with contextlib.suppress(ValueError):
+                candidates.append(dt.date(year, month, day))
+    for match in _KAP_QUARTER_RE.finditer(text):
+        groups = match.groupdict()
+        year_s = next(
+            (groups[k] for k in ("y1", "y2", "y3", "y4", "y5", "y6", "y7") if groups[k]), None
+        )
+        if year_s is None:
+            continue
+        year = _expand_year(year_s)
+        if q := (groups["q1"] or groups["q2"] or groups["q3"] or groups["q4"]):
+            quarter = int(q)
+        elif m := (groups["m5"] or groups["m7"]):
+            quarter = int(m) // 3
+        else:
+            quarter = 4
+        if end := _parse_iso_date(f"{year}-{_QUARTER_ENDS[quarter - 1]}"):
+            candidates.append(end)
+    return max(candidates, default=None)
+
+
+def _kap_financial_reports(events: list[Row]) -> list[tuple[dt.date, dt.date | None]]:
+    reports: list[tuple[dt.date, dt.date | None]] = []
+    for event in events:
+        if (
+            any("Finansal Rapor" in str(event.get(key)) for key in ("title", "headline"))
             and (day := _parse_iso_date(event.get("event_at") or event.get("date"))) is not None
+        ):
+            reports.append((day, _parse_kap_report_period_end(event)))
+    return reports
+
+
+def _latest_kap_financial_report_date(events: list[Row]) -> dt.date | None:
+    return max((day for day, _ in _kap_financial_reports(events)), default=None)
+
+
+def _filing_lag_note(statement_end: dt.date | None, events: list[Row]) -> str | None:
+    if statement_end is None:
+        return None
+    newer: list[tuple[dt.date, dt.date | None]] = []
+    for filing_date, reported_end in _kap_financial_reports(events):
+        if reported_end is not None:
+            if reported_end > statement_end:
+                newer.append((filing_date, reported_end))
+        elif (filing_date - statement_end).days > 75:
+            newer.append((filing_date, None))
+    if not newer:
+        return None
+    filing_date, reported_end = max(newer, key=lambda item: (item[1] or dt.date.min, item[0]))
+    period_clause = f" for period ending {reported_end}" if reported_end is not None else ""
+    return (
+        f"Structured statements end at {statement_end}, while KAP published a financial "
+        f"report{period_clause} on {filing_date}. This indicates structured feed lag, not a late "
+        "company filing. Reconcile against the newer KAP filing before relying on older statements."
+    )
+
+
+def _period_end_from_code(period: Any) -> dt.date | None:
+    if not isinstance(period, str) or not _STATEMENT_PERIOD.fullmatch(period):
+        return None
+    year, _, quarter = period.partition("Q")
+    return _parse_iso_date(f"{year}-{_QUARTER_ENDS[int(quarter or '4') - 1]}")
+
+
+def _latest_table_period(rows: list[Row]) -> tuple[dt.date | None, str | None]:
+    period = max(
+        (
+            key
+            for row in rows
+            for key, value in row.items()
+            if value is not None and _STATEMENT_PERIOD.fullmatch(key)
         ),
+        key=lambda key: key if "Q" in key else f"{key}Q4",
         default=None,
     )
-    if statement_end and filing_date and (filing_date - statement_end).days > 75:
-        return (
-            f"KAP published a financial report on {filing_date}, more than 75 days after "
-            f"the latest statement period end ({statement_end})."
-        )
-    return None
+    if period is None:
+        return None, None
+    end = _period_end_from_code(period)
+    return end, (f"{period} ({end})" if end is not None else None)
+
+
+def _pick_newer_period(
+    *candidates: tuple[dt.date | None, str | None],
+) -> tuple[dt.date | None, str | None]:
+    best_end: dt.date | None = None
+    best_label: str | None = None
+    for end, label in candidates:
+        if end is not None and (best_end is None or end > best_end):
+            best_end, best_label = end, label
+    return best_end, best_label
+
+
+def _period_freshness(
+    key_metrics: list[Row],
+    events: list[Row],
+    net_debt_summary: Row | None,
+    filing_lag_note: str | None,
+    refresh_errors: dict[str, str],
+    *,
+    income_statement: list[Row] = (),
+    balance_sheet: list[Row] = (),
+    cash_flow: list[Row] = (),
+    financial_group: str | None = None,
+) -> Row | None:
+    def latest_metric(keys: tuple[str, ...]) -> tuple[dt.date | None, str | None]:
+        best_end: dt.date | None = None
+        best_label: str | None = None
+        for row in key_metrics:
+            if row.get("metric_key") not in keys:
+                continue
+            end = _parse_iso_date(row.get("period_end"))
+            if end is None:
+                continue
+            if best_end is None or end > best_end:
+                best_end = end
+                label = row.get("period_label")
+                best_label = f"{label} ({end})" if label else end.isoformat()
+        return best_end, best_label
+
+    income_end, income_label = _pick_newer_period(
+        latest_metric(("revenue", "operating_profit", "net_income")),
+        _latest_table_period(list(income_statement)),
+    )
+    ocf_end, ocf_label = _pick_newer_period(
+        latest_metric(("operating_cash_flow",)),
+        _latest_table_period(list(cash_flow)),
+    )
+    nd_period = (net_debt_summary or {}).get("period")
+    nd_end = _period_end_from_code(nd_period)
+    nd_label = f"{nd_period} ({nd_end})" if nd_period and nd_end else None
+    bs_end, bs_label = _pick_newer_period(
+        (nd_end, nd_label),
+        latest_metric(("net_debt",)),
+        _latest_table_period(list(balance_sheet)),
+    )
+    ratio_end, _ = latest_metric(("pe", "pb", "ev_ebitda", "ev_sales"))
+    price_end, _ = latest_metric(("close_price_adj",))
+    kap_report_date = _latest_kap_financial_report_date(events)
+
+    failed_statements = sorted(
+        key
+        for key in ("financial_statements", "income_statement", "balance_sheet", "cash_flow")
+        if key in refresh_errors
+    )
+    required_ends = (
+        (income_end, bs_end) if financial_group == "UFRS" else (income_end, ocf_end, bs_end)
+    )
+    present_ends = [day for day in (income_end, ocf_end, bs_end) if day is not None]
+    if failed_statements:
+        status = "refresh_failed"
+    elif filing_lag_note:
+        status = "feed_behind_kap"
+    elif len(set(present_ends)) > 1:
+        status = "mixed_periods"
+    elif all(day is not None for day in required_ends):
+        status = "aligned"
+    elif present_ends:
+        status = "incomplete"
+    else:
+        return None
+
+    info: Row = {"status": status}
+    if income_label:
+        info["income_statement_period"] = income_label
+    if ocf_label:
+        info["cash_flow_period"] = ocf_label
+    if bs_label:
+        info["balance_sheet_period"] = bs_label
+    if ratio_end:
+        info["ratio_date"] = ratio_end.isoformat()
+    if price_end:
+        info["price_date"] = price_end.isoformat()
+    if kap_report_date:
+        info["latest_kap_financial_report"] = kap_report_date.isoformat()
+    if failed_statements:
+        info["failed_statement_sources"] = failed_statements
+    return info
 
 
 def _annual_statement_values(rows: list[Row], labels: tuple[str, ...]) -> dict[dt.date, float]:
@@ -383,7 +621,8 @@ class NewsRadarOutput(Output):
 class DossierOutput(Output):
     model_config = rendered(
         then="Full dossier data is available by evidence path. Read income_statement, "
-        "balance_sheet, cash_flow, corporate_actions, events, or source_revisions as needed."
+        "balance_sheet, cash_flow, corporate_actions, events, or source_revisions as needed. "
+        "Check period_freshness, filing_lag_note, and refresh_errors before relying on statements."
     )
 
     entity: Annotated[
@@ -448,6 +687,7 @@ class DossierOutput(Output):
         hint(rows=8),
     ]
     filing_lag_note: str | None = None
+    period_freshness: Row | None = None
     red_flag_signals: list[str] = Field(default_factory=list)
     source_revisions: Annotated[list[Row], hint(hidden=True)]
     freshness: dict[str, Row]
@@ -495,22 +735,36 @@ async def _dossier(req: DossierRequest) -> Result:
     ttm_yield = _compute_ttm_dividend_yield(
         view.key_metrics, view.corporate_actions, view.refresh_errors
     )
+    net_debt_summary = (
+        _compute_net_debt(view.balance_sheet, statement_end, view.key_metrics)
+        if view.entity.get("financial_group") != "UFRS"
+        else None
+    )
+    filing_lag = _filing_lag_note(statement_end, events)
+    period_freshness = _period_freshness(
+        key_metrics,
+        events,
+        net_debt_summary,
+        filing_lag,
+        view.refresh_errors,
+        income_statement=view.income_statement,
+        balance_sheet=view.balance_sheet,
+        cash_flow=view.cash_flow,
+        financial_group=view.entity.get("financial_group"),
+    )
     view = view.model_copy(
         update={
             "profile": _format_profile(view.profile),
             "key_metrics": key_metrics,
             "events": events,
             "ttm_dividend_yield": ttm_yield,
-            "net_debt_summary": (
-                _compute_net_debt(view.balance_sheet, statement_end)
-                if view.entity.get("financial_group") != "UFRS"
-                else None
-            ),
+            "net_debt_summary": net_debt_summary,
             "income_statement": _format_statement_rows(view.income_statement),
             "balance_sheet": _format_statement_rows(view.balance_sheet),
             "cash_flow": _format_statement_rows(view.cash_flow),
             "corporate_actions": _format_corporate_actions(view.corporate_actions),
-            "filing_lag_note": _filing_lag_note(statement_end, events),
+            "filing_lag_note": filing_lag,
+            "period_freshness": period_freshness,
             "red_flag_signals": red_flags,
         }
     )

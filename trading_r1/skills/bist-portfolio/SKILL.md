@@ -1,182 +1,165 @@
 ---
 name: bist-portfolio
-description: "Construct and size a Turkish equity portfolio. Assess macro regimes and sector rotation, screen the full BIST, verify fundamentals, and compare USD risk against BIST 100."
+description: "Rank BIST stocks or construct a Turkish equity portfolio. Screen across BIST, verify fundamentals and governance, and compare USD risk against BIST 100."
 domain: portfolio
 tags: [bist, turkey, portfolio, fx, usd, screening]
 requires_tools:
   - data_macro_turkey
   - data_market_bist_sectors
   - data_market_rates
-  - data_market_sectors
   - data_market_bist_screen
   - data_market_bist
   - data_market_aligned_prices
+  - data_market_prices
+  - data_market_bist_corporate_actions
   - data_market_quotes
+  - compute_portfolio_backtest
+  - compute_portfolio_compare
   - compute_risk_correlation
-  - compute_risk_drawdown
   - compute_portfolio_decomposition
-  - compute_portfolio_performance
   - compute_portfolio_optimization
-  - compute_portfolio_review
 ---
 
-# BIST portfolio construction
+# BIST stock ranking and portfolio construction
 
-1. **Scope the mandate.** Establish USD vs TRY objective, the BIST sleeve's share of total
-   wealth, horizon, tolerable drawdown, and dividend vs growth preference. Ask about inputs
-   that would change the sizing; otherwise state assumptions. Report USD portfolio risk even
-   if the investor also tracks TRY. For existing holdings, load `portfolio-review` for its
-   sale gate and cash ledger. Ask whether a dividend preference authorizes sales of intact
-   businesses only when it changes the recommendation. Without permission, require the original
-   thesis and a contrary primary filing for any actionable sale. A payout cut alone is not a
-   thesis break. Missing holding-company NAV or payout evidence calls for review, not a sale.
-   Compare hold, a funded first stage and a conditional full target at the same quote and FX
-   dates. Show the cash and costs for each; future dividends can fund buys only after receipt.
-2. **Frame the macro regime and sector rotation (2 to 3 calls).**
-   - Call `data_macro_turkey` for TÜİK CPI, CBRT weighted funding cost (not the policy rate),
-     REER and FX reserve trends, TRY deposit and loan rates, and Turkish USD sovereign ask yields.
-     Call `data_market_rates` for the matched-tenor US Treasury hurdle if not already available.
-     If EVDS is unavailable, state which inputs are missing and keep the regime call conditional.
-   - Call `data_market_bist_sectors` (start with `period="1y"`) for USD and TRY leadership,
-     excess USD return, USD drawdown, and FX beta. Betas above 0.7 suggest stronger historical
-     pass-through from lira depreciation; below 0.3 suggests weaker pass-through. Neither proves
-     FX hedging or a stock's exposure. Use a 3-year check if window sensitivity matters. Add
-     `data_market_sectors` for US sector leadership, or `data_market_prices` for `CL=F` and
-     `EURUSD=X`, only when they could change energy, aviation, or euro-exporter sizing.
-   - Before screening, compare both regimes against the readings. **Orthodox disinflation with a
-     rising REER and costly credit** can squeeze TRY-cost exporters (XTEKS, autos, appliances)
-     and leveraged domestics. Test cash-rich tech (XUTEK), float-earning insurers (XSGRT), pricing
-     power in retail (XTCRT) or telecom (XILTM), and banks (XBANK) once NPLs peak. **An inflation
-     or FX shock with falling REER and reserve pressure** can hurt banks and net-short-FX domestics.
-     Test hard-currency or offshore earners (e.g. ENKAI, CCOLA, or refiners in XKMYA) and exporters
-     with FX revenues and predominantly TRY costs. Check margins, FX debt, and pricing power
-     before applying these hypotheses.
-   - A single `data_market_news_radar` call during macro framing can surface recent policy
-     shocks. Verify the underlying sources for any leads you use. Flag sharp FX reserve drops
-     or funding-rate shifts from `data_macro_turkey` when calling the regime.
-   - Compare expected annualized USD equity returns at current valuations with the closest
-     Turkish USD Eurobond yield and US Treasury yield. Check the real TRY deposit rate separately
-     as a local ex-post hurdle, not as a USD return. Explain what would change the sector weights.
-3. **Screen before selecting.** Run `data_market_bist_screen` with no index restriction first
-   so small- and mid-caps compete with BIST 30 names. Size the 3-month USD liquidity floor to
-   the mandate (roughly 10x to 20x one position's USD size, e.g. $0.15m to $0.25m/day for a
-   $100k sleeve; do not impose an arbitrary $1m/day floor that drops smaller compounders). Set a
-   positive P/E or EV/EBITDA floor for profitable-stock screens. Do not rely only on
-   `sort_by="market_cap_usd"`, which ranks smaller names last. On universe screens, follow
-   `next_cursor` until `unseen=0` unless the mandate explicitly bounds coverage. Include a
-   `matched / returned / examined` coverage line for each screen. Every screened name with
-   `market_cap_usd > 1000` or `avg_volume_3m_usd > 10` must be ranked, explicitly rejected with
-   a reason, or listed as unexamined. Both fields are in USD millions.
-   - Run a dedicated **small/mid-cap operating-company screen** (e.g. `market_cap_usd_min=30`,
+1. **Scope the mandate.** Use the objective, currency, horizon, and drawdown tolerance already
+   given. If a missing preference could change eligibility, ranking order, or allocation, ask a
+   focused question. For example, clarify whether income, growth, or performance against BIST 100
+   takes priority when they favor different stocks. For research-only rankings, show conditional
+   results if they resolve the ambiguity. Ask for the BIST share of total wealth only when
+   assessing the wider portfolio. Always report USD portfolio risk. For existing holdings, load `portfolio-review`
+   for its sale gate, cash ledger, staging, and income comparison rules.
+2. **Frame the macro regime and sector rotation.**
+   - Call `data_macro_turkey`, `data_market_rates` (matched-tenor US Treasury hurdle), and
+     `data_market_bist_sectors` (start with `period="1y"`; add a 3-year check if window
+     sensitivity matters). If EVDS is unavailable, state what is missing and keep the regime
+     call conditional. Load `data_market_sectors` or `data_market_prices` (`CL=F`, `EURUSD=X`)
+     only when they could change energy, aviation, or euro-exporter sizing.
+   - Read sector FX betas as empirical sensitivity, not proof of hedging: above 0.7 suggests
+     stronger historical lira-depreciation pass-through, below 0.3 weaker.
+   - Test both regimes against the readings (flag sharp FX reserve drops or funding-rate shifts):
+     - **Orthodox disinflation (rising REER, costly credit):** can squeeze TRY-cost exporters
+       (XTEKS, autos, appliances) and leveraged domestics; test cash-rich tech (XUTEK),
+       pricing-power retail (XTCRT) or telecom (XILTM), and (when financials are in scope)
+       insurers (XSGRT) or banks (XBANK) once NPLs peak.
+     - **Inflation or FX shock (falling REER, reserve pressure):** can hurt banks and
+       net-short-FX domestics; test hard-currency or offshore earners (contractors, bottlers,
+       refiners in XKMYA) and exporters with FX revenue and predominantly TRY costs.
+     Verify margins, FX debt, and pricing power before applying either hypothesis.
+   - Compare annualized USD equity scenarios with similar-tenor Turkish USD Eurobond ask yields
+     (flagging sovereign credit risk and missing quote timestamps) and US Treasury yields. Treat
+     the real TRY deposit rate as a separate ex-post TRY hurdle.
+3. **Screen the universe before selecting.**
+   - **TMS 29 vs nominal financials:** Exclude BRSA-nominal banks and non-TMS-29 insurers from
+     TMS 29 industrial and commercial rankings, and explain the comparability gap. Show eligible banks
+     and insurers in a separate nominal section or portfolio sleeve.
+   - Apply the user's index and sector restrictions to every screen. For an investable portfolio,
+     clarify uncertain eligibility when it would change the shortlist. With no index restriction,
+     run `data_market_bist_screen` across BIST. Before applying a position-based liquidity floor,
+     ask for an approximate position size if unknown. Express the position in USD millions and set
+     `avg_volume_3m_usd_min` to roughly 10x to 20x that amount. For research-only rankings without a position size, report average
+     trading volume and flag thinly traded names. Use a positive `pe_min` or `ev_ebitda_min`
+     for profitable-stock screens. Do not rely only on `sort_by="market_cap_usd"`.
+     Shortlist on liquidity, reported profitability, and trading multiples. Rank prospective
+     returns only after building an independent valuation from verified fundamentals.
+     Set `limit=100` on broad screens and follow `next_cursor` until `unseen=0` unless the
+     mandate bounds coverage. Report matched, returned, and unseen counts per screen, distinct
+     tickers returned, and how many were examined. Briefly account for any screened name with
+     `market_cap_usd > 1000` or `avg_volume_3m_usd > 10` (USD millions) that is excluded,
+     watchlisted, or unexamined.
+   - When eligible, run a dedicated **small/mid-cap operating-company screen** (e.g. `market_cap_usd_min=30`,
      `market_cap_usd_max=750`, positive `ev_ebitda_min`/`ev_ebitda_max`, `roe_min`, `pe_min`)
-     **without** forecast-only filters (`net_margin_min`, `net_income_growth_min`,
-     `upside_potential_min`), which are missing for most uncovered small-caps.
-   - Screen out GYO and holding-company fair-value revaluation noise by requiring operating
-     cash flow and EV/EBITDA checks rather than headline ROE/P/E alone.
-   - For high-risk, maximum-return mandates, actively consider a **core + small/mid-cap growth
-     satellite** rather than defaulting to an all-mega-cap list. Do not reject strong post-2021
-     IPOs solely to keep a 5-year aligned window; note any shorter sub-window separately. Show
-     the cutoffs, coverage, and which screened small/mid-caps were evaluated and kept or passed.
-   - Explain sector overweights and avoids using both the macro/rotation evidence and verified
-     company fundamentals. Do not exclude a sector just because it lagged historically.
-4. **Verify the shortlist (keep research lean).** Narrow the shortlist before pulling filings.
-   If `data_market_bist_dossier` is available in the session, start with it before calling
-   individual `data_market_bist` datasets. `data_market_news_radar` is optional when the dossier's
-   KAP and news events already cover recent company catalysts.
-   If `search_docs` is available, search for candidates and metrics, then `read_doc` and cite the
-   relevant pages. Verify dates and
-   primary figures with `data_market_bist` financial statements (`income_statement` and
-   `balance_sheet` only for banks under `financial_group="UFRS"`, since İş Yatırım does not
-   provide `cash_flow` for banks) and available IstFin KAP disclosures and ratios. Use
-   `data_market_quotes` for fresh price and FX context, not for backtests. Once local PDFs and
-   primary BIST/IstFin filings cover a stock's latest quarter, stop there: do not run redundant
-   third-party aggregator visits (`StockAnalysis`, `Quartr`) or `visit` raw
-   `kap.org.tr/tr/api/file/download/...` PDFs. Reserve web research for tax rules, unusual news
-   or genuine gaps (usually no more than 4 `search` and 4 `visit` calls). Do not use web search to
-   duplicate CBRT/TÜİK data from `data_macro_turkey`. Use 3 to 6
-   plain keywords per query without `site:` operators; add dates only when needed. Distinguish
-   reported numbers from forecasts and targets.
-5. **Compute USD risk before sizing (required for portfolios and ranked BIST lists).** Use
-   `data_market_aligned_prices` for all candidates, `USDTRY=X` and `XIST:XU100` in one request
-   (3 to 5 years of daily bars preferred; use weekly only on genuinely shared closes). Check the
-   actual dates, bars dropped and price bases.
-   Recent listings may shorten the common window; say so and rerun the whole basket when it
-   changes (or run the long-history core basket plus a shorter common window that includes the
-   newer listing). Matching dates are not simultaneous quotes.
-   - Convert each stock and index level to USD by dividing its TRY series pointwise by
-     `USDTRY=X` (TRY per USD). Use `calc` with the aligned `columns` as named `values`, not
-     rounded prices or manually expanded expressions. `calc` also supports pointwise `+ - * /`
-     with scalars and equal-length series for buy-and-hold USD wealth paths. For a basket
-     ordered LOGO, ENKAI, USDTRY, XU100, an example `calc` call is:
-     ```json
-     {
-       "values": {"logo": "prev:e1.columns[0]", "enkai": "prev:e1.columns[1]", "fx": "prev:e1.columns[2]", "xu100": "prev:e1.columns[3]"},
-       "expression": "{\"XIST:LOGO\": logo / fx, \"XIST:ENKAI\": enkai / fx, \"XIST:XU100\": xu100 / fx, \"benchmark_returns\": returns(xu100 / fx)}"
-     }
-     ```
-     Replace `e1` with the aligned price record. Use ticker-based variable names in `calc`
-     (`e` and `pi` are reserved) and a flat result dictionary. Reference its `result` series keys
-     in the compute calls. Never pass the FX pair, index or benchmark returns as holdings.
-   - Call `compute_risk_correlation` with USD closes by holding and report the key pairwise
-     USD correlations (highest and lowest pairs, or domestic TRY vs hard-currency clusters).
-     Run `compute_risk_drawdown` on the USD price paths for every ranked name and XU100 with
-     the shared dates.
-     Fill every drawdown cell with the result or flag the data gap and explain the failed check.
-     Run it on the proposed portfolio's returns too, passing the aligned `dates` for peak and
-     trough dates.
-   - Run `compute_portfolio_optimization` with `method="risk_parity"` (or another justified
-     long-only baseline) on the USD stock series. For proposed, equal-weight and risk-budgeted
-     weights, use `compute_portfolio_decomposition` with the same prices and the aligned
-     `periods_per_year`. Report proposed capital weights and component risk contributions.
-   - Feed each decomposition's `returns` (and `returns(wealth)` for a buy-and-hold USD wealth
-     path so buy-and-hold volatility is also computed) to `compute_portfolio_performance`, with
-     the USD `benchmark_returns` and same `periods_per_year`. Use a consistent USD risk-free
-     assumption and label it. Quote per-name historical returns as point-to-point `cagr` using
-     the first and last USD levels and elapsed years. If you include `annual_return`, label it
-     as an arithmetic annualized mean. Compare cumulative return, annualized return/volatility
-     and max drawdown. Report XU100 USD price performance on the same dates and show its USD max
-     drawdown alongside the ranked names. Check a recent sub-window and report every computed
-     1-year or 2-year sub-window in the final output, including negative results. Note hindsight
-     and survivorship bias on multi-year backtests: these are fixed-weight historical estimates,
-     not forecasts. If alignment or USD math fails, state the gap and do not present untested
-     weights as quantitatively sized.
-6. **Check Turkey-specific adjustments before publishing.**
-   - **TMS 29 vs BRSA:** Exclude BRSA-nominal banks from TMS 29 industrial and commercial
-     rankings. Explain the comparability gap between nominal bank figures and industrial and
-     commercial figures adjusted to period-end purchasing power. Rank banks in a separate nominal
-     section only when the user explicitly asks about banks. Check the reporting period and basis.
-   - **Finalist governance:** The dossier's `events` list caps at 20 recent items. For each
-     finalist, search a dated range with `data_market_istfin_news` and read relevant filings with
-     `data_market_istfin_disclosure`. Use KAP or web search when IstFin is unavailable. Check
-     audit opinions, related-party transactions, and material legal, customs, or regulatory
-     disputes. Report the dates checked and any coverage gaps.
-   - **Dividends:** Do not cite `data_market_bist_screen`'s `dividend_yield` as current yield
-     (it is prior reported-year yield and stale vs current price). Use `ttm_dividend_yield` from
-     `data_market_bist_dossier` or call `data_market_bist` with `dataset="corporate_actions"` for
-     high-yield candidates. Check payout coverage, ex-dates, capital changes and recurring vs
-     special payments. For both mixes separate paid, approved future and proposed dividends from
-     estimated recurring cash. Cite material payers' cash coverage or regulatory capital and
-     show base and downside gross and illustrative net USD income at common FX assumptions.
-     Mark incomplete ranges unknown, not zero. borsapy closes are split-adjusted but exclude
-     cash dividends. Use USD total return only with compatible cash events, share adjustments,
-     FX and benchmark; otherwise use price returns. Never add today's yield to historical returns.
-   - **FX and investor costs:** Report material net FX positions and hard-currency revenue
-     share from local PDFs, `data_market_bist`, or primary IstFin KAP disclosures when
-     available (preferring the latest reported quarter already opened, and flagging large net
-     short FX balances explicitly). If a holding's latest FX footnote is not surfaced in one
-     primary lookup, state the gap instead of chasing extra per-ticker web visits. Verify tax
-     with current GİB guidance for the investor's residence and account. For a Turkish resident
-     individual, the usual starting points are 0% Turkish withholding on qualifying BIST
-     share-sale gains and 15% withholding at cash dividend distribution; check exceptions,
-     filing requirements and treaty treatment. State any assumed FX conversion spread and
-     commissions separately. Don't present gross estimates as after-tax.
+     without forecast-only filters. Consider a small/mid-cap allocation when it fits the user's
+     objective and liquidity needs. Do not reject post-2021 IPOs
+     solely to keep a 5-year window, and do not exclude a sector only because it lagged.
+4. **Verify the shortlist (keep research lean).** Narrow candidates before pulling filings. Use
+   `data_market_quotes` for fresh price and FX context, and reserve web `search`/`visit` for tax
+   rules, unusual news, and primary-source gaps (usually up to 4 searches and 4 visits, using
+   3 to 6 plain keywords without `site:`).
+   - **Statements and cash flow:** Verify figures and periods with `data_market_bist`
+     (`cadence="quarterly"` for the latest quarter; `financial_group="XI_29"` for TMS 29
+     industrials; `financial_group="UFRS"` for bank income statements and balance sheets, noting
+     İş Yatırım omits bank cash flow). Distinguish cache freshness from financial-period freshness
+     (`period_freshness`, `filing_lag_note`, and `refresh_errors` in `data_market_bist_dossier`).
+     Never cite structured feed lag behind a newer KAP `Finansal Rapor` as a late company filing.
+     When a dossier shows a newer KAP financial report, mixed statement periods, or statement
+     refresh errors, reconcile against the newer filing (`data_market_bist` with
+     `cadence="quarterly"`, `data_market_istfin_disclosure`, or primary sources) before using
+     older statements to justify a trim, sell, or ranking change; if still unresolved, report it
+     as a data gap and keep the action conditional. Filter out GYO and holding-company fair-value
+     revaluation noise here by checking operating cash flow less capex (with period and material
+     one-offs), not headline ROE or P/E alone.
+   - **Governance:** Dossier events only cover recent items. For finalists, check the latest
+     annual audit opinion, key notes, board oversight, related-party transactions, and material
+     legal, customs, or regulatory disputes. When IstFin is available, filter a dated range with
+     `data_market_istfin_news` (using `types`/`query` or higher `limit` before paginating
+     `next_cursor`) and read key filings via `data_market_istfin_disclosure`. Without IstFin,
+     use `data_market_news` with `data_market_bist` (`dataset="disclosure"`) or web search. Cite
+     filings read and dates covered. For governance-sensitive rankings, move finalists with a
+     material concern or unresolved check to a watchlist (or state if none qualify).
+   - **Value, dividends, FX, and tax:**
+     - Show a shareholder-return scenario per finalist using dated prices and a common horizon,
+       currency, FX scenario, and dividend treatment. For EV-based cases, subtract projected net
+       debt and material minority interest from exit EV to get equity value; for P/E, use exit
+       EPS and exit multiple. Estimate earnings or cash flow from company filings and guidance,
+       and justify the discount rate or multiple with market data. Use `calc` to compare the
+       implied share price and dividends with today's price, and give base and downside returns.
+       Leave returns unquantified where the inputs cannot support a defensible estimate.
+     - Do not cite `data_market_bist_screen`'s stale `dividend_yield` as current yield. Use
+       `ttm_dividend_yield` from `data_market_bist_dossier` or `data_market_bist`
+       (`dataset="corporate_actions"`). Check payout coverage, ex-dates, capital changes, and
+       recurring vs special payouts; mark unknown payouts unknown, not zero.
+     - Report material net FX positions and hard-currency revenue share from primary filings
+       when available (flagging large net short FX balances; if missing after one primary lookup,
+       state the gap). For spendable-income projections, clarify whether the investor withdraws
+       or reinvests dividends. Before estimating after-tax returns, confirm tax residency and
+       investor type if unknown, then verify applicable rules, exceptions, and treaties against
+       current official guidance. Label estimates gross when tax inputs are missing.
+       State FX spreads and commissions separately.
+5. **Compare historical USD risk.** Fetch the full window of daily closes with
+   `data_market_aligned_prices` for candidates, `USDTRY=X`, and `XIST:XU100`. Use canonical
+   `XIST:` keys throughout. For rankings, batch if there are over 18 stocks, repeating FX
+   and XU100. Label dropped bars, different quote times, and shorter windows for recent IPOs.
+   Convert TRY closes to USD in one `calc` call using evidence references and pointwise
+   division by USD/TRY. Use `compute_portfolio_compare` for rankings and reuse the USD holding
+   closes for correlation and allocation. Keep FX and benchmark series outside the holdings.
+   BIST closes are split-adjusted and exclude cash dividends.
+6. **Evaluate weights and joint risk (portfolios only).**
+   - Before proposing weights, clarify any unknown limits on single stocks or sectors, cash
+     reserves, or rebalancing frequency that would change the allocation or its risk.
+   - Call `compute_risk_correlation` on holding USD closes and report key pairwise correlations.
+   - Call `compute_portfolio_optimization` (`method="risk_parity"` or another justified long-only
+     baseline) with USD holding closes, `periods_per_year`, and `risk_free_annual` (`t_bill_rate`).
+   - Run `compute_portfolio_decomposition` on the proposed weights and a baseline (risk-parity
+     or equal-weight) with the same prices and `periods_per_year`. Report capital weights and
+     risk contributions; if you quote `decomposition`'s `annual_return`, label it as an
+     arithmetic annualized mean (use `cagr` for compound annual return).
+   - **Backtest the allocation once.** Get the benchmark's daily dates for the same full
+     window from a separate `data_market_prices` call. Pass those dates as `calendar_dates`
+     to `compute_portfolio_backtest`. Chain `dates`, `series` as `prices`, `per_symbol` as
+     `price_metadata`, and `periods_per_year` from the aligned basket. Pass `price_currency="TRY"`,
+     `reporting_currency="USD"`, `fx_symbol="USDTRY=X"`, and `price_benchmark="XIST:XU100"`.
+     Supply the actual holding and cash weights, annual USD cash rate if applicable, and
+     rebalancing rule. Put all requested windows in the same call. Reuse existing matching
+     evidence on follow-ups and chain it without expanding price or wealth arrays.
+   - **When historical dividends are requested**, fetch the holding basket and full window
+     once with `data_market_bist_corporate_actions`. Chain its `dividends` into the backtest.
+     Verify payout dates, amounts, and share adjustments against KAP when required. Use
+     `accept_provisional_dividends=true` only when the user accepts a provisional estimate.
+     Reuse the price and dividend evidence together only if they share the same split basis.
+     Refresh both when a later capital action may have changed that basis.
+     An empty feed does not establish zero payout. Review buybacks through KAP separately.
+     Continuing holders receive no cash from a repurchase. Never add current yield to past
+     returns. Compare dividend-reinvested performance against a verified total-return
+     benchmark on the same date and currency basis.
+   - Report the actual dates, pricing and reinvestment assumptions, gaps, and hindsight
+     and survivorship bias. Use the backtest's computed drawdown and dates. If alignment or
+     USD math fails, withhold quantitatively sized weights.
 
-Whenever cited sources exist, call `compose_citations` before writing the report and attach
-numbered `[N]` markers to material claims.
+## Report focus
 
-In the final report, show which sectors you over- or underweight and why, citing the REER trend,
-sector FX betas, and the Turkish USD Eurobond hurdle used in that decision. Flag any unavailable
-inputs. Keep the ranked list central. Show the measured USD and benchmark window, key USD
-correlations, concentration and downside tradeoffs. Reserve full dollar allocation tables for
-explicit sizing requests. For those requests, show reference TRY quotes, the USD/TRY rate,
-target weights, USD sizes (use `calc`), risk shares, and evidence that would change sizing.
+For rankings, explain the order via valuation, governance, and prospective returns alongside the
+USD risk window and `XU100` comparison, flagging missing inputs. For portfolios, tie sector
+weights to macro evidence and verified fundamentals. Reserve dollar allocation tables for
+explicit sizing requests, showing dated TRY quotes, USD/TRY rate, target weights, USD sizes
+(via `calc`), risk shares, and what evidence would change sizing.

@@ -296,6 +296,70 @@ class WikiAdapterTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     adapters.resolve_bist_reporting_group("TEST", sector=sector)[0], "UFRS"
                 )
+        # KAP's umbrella "MALİ KURULUŞLAR" covers both UFRS banks and XI_29 GYOs/holdings.
+        self.assertEqual(
+            adapters.resolve_bist_reporting_group("BASGZ", sector="MALİ KURULUŞLAR"),
+            (None, "MALİ KURULUŞLAR"),
+        )
+        # Previously inferred UFRS on an ambiguous sector must be revalidated unless explicit.
+        self.assertEqual(
+            adapters.resolve_bist_reporting_group(
+                "BASGZ", financial_group="UFRS", sector="MALİ KURULUŞLAR"
+            ),
+            (None, "MALİ KURULUŞLAR"),
+        )
+        self.assertEqual(
+            adapters.resolve_bist_reporting_group(
+                "BASGZ", financial_group="UFRS", sector="MALİ KURULUŞLAR", explicit_group=True
+            ),
+            ("UFRS", "MALİ KURULUŞLAR"),
+        )
+        self.assertEqual(
+            adapters.resolve_bist_reporting_group(
+                "AKBNK",
+                financial_group="UFRS",
+                sector="MALİ KURULUŞLAR",
+                get_financial_index_members=lambda: ["AKBNK", "GARAN"],
+            ),
+            ("UFRS", "MALİ KURULUŞLAR"),
+        )
+        basgz_batch = adapters.normalize_bist_statements(
+            "BASGZ",
+            financial_group="XI_29",
+            sector="MALİ KURULUŞLAR",
+            income_rows=[
+                {"Item": "Hasılat", "2026Q3": 100},
+                {"Item": "Esas Faaliyet Karı (Zararı)", "2026Q3": 20},
+            ],
+            balance_rows=[
+                {"Item": "Dönen Varlıklar", "2026Q3": 50},
+                {"Item": "  Nakit ve Nakit Benzerleri", "2026Q3": 10},
+                {"Item": "  Finansal Yatırımlar", "2026Q3": 5},
+                {"Item": "Kısa Vadeli Yükümlülükler", "2026Q3": 30},
+                {"Item": "  Finansal Borçlar", "2026Q3": 12},
+                {"Item": "Uzun Vadeli Yükümlülükler", "2026Q3": 40},
+                {"Item": "  Finansal Borçlar", "2026Q3": 18},
+            ],
+        )
+        obs = {item.metric_key: item for item in basgz_batch.observations}
+        self.assertEqual(obs["operating_margin"].status, "available")
+        self.assertEqual(obs["operating_margin"].value_numeric, Decimal("0.2"))
+        self.assertEqual(obs["net_debt"].value_numeric, Decimal("15"))
+
+        # Partial balance sheet (missing long-term debt) must not publish false net cash.
+        partial_batch = adapters.normalize_bist_statements(
+            "BASGZ",
+            financial_group="XI_29",
+            sector="MALİ KURULUŞLAR",
+            income_rows=[],
+            balance_rows=[
+                {"Item": "Dönen Varlıklar", "2026Q3": 50},
+                {"Item": "  Nakit ve Nakit Benzerleri", "2026Q3": 50},
+                {"Item": "Kısa Vadeli Yükümlülükler", "2026Q3": 10},
+                {"Item": "  Finansal Borçlar", "2026Q3": 10},
+            ],
+        )
+        self.assertNotIn("net_debt", {item.metric_key for item in partial_batch.observations})
 
     async def test_missing_metadata_uses_only_an_unambiguous_provider_reporting_group(self) -> None:
         async def invoke(_key, _dataset, load):
@@ -324,11 +388,16 @@ class WikiAdapterTests(unittest.IsolatedAsyncioTestCase):
                     patch.object(adapters.bist_data, "_rows", side_effect=lambda rows: rows),
                 ):
                     if len(groups) == 1:
-                        income, balance, group, sector = await adapters._fetch_statements(
-                            "XIST:TEST", None, None
-                        )
+                        (
+                            income,
+                            balance,
+                            cash_flow,
+                            group,
+                            sector,
+                        ) = await adapters._fetch_statements("XIST:TEST", None, None)
                         self.assertEqual(group, expected)
                         self.assertTrue(income and balance)
+                        self.assertEqual(bool(cash_flow), group == "XI_29")
                         self.assertIsNone(sector)
                     else:
                         with self.assertRaises(ToolError) as error:

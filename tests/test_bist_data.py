@@ -8,6 +8,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import httpx
+import pandas as pd
+from pydantic import ValidationError
 
 from trading_r1.contract.spec import ToolError
 from trading_r1.tools.data.equity import EQUITY_DATA_SPECS, fundamentals
@@ -228,8 +230,76 @@ class BistProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.provenance.subject, "KAP 1530826")
         self.assertEqual(result.payload["rows"][0]["text"], "Pay alımı")
 
+    async def test_disclosure_extracts_next_rsc_body_and_rejects_shell_only_html(self) -> None:
+        shell_html = (
+            "<main>Tüm Kategoriler Özel Durum Açıklaması "
+            "Daha geniş dönemli arama detaylı sorgulama sayfasından yapılmalıdır. "
+            "Bildirim İçeriklerinde ve Eklerinde Ara</main>"
+        )
+        cookie_chunk = "<div>Cookie settings</div>"
+        body_html = (
+            '<table><tr><td><div class="content-tr">01.01.2026 - 30.09.2026 Faaliyet Raporu</div>'
+            '<div class="content-en" style="display: none;">Hidden EN</div></td></tr></table>'
+        )
+        rsc_payload = (
+            '35:{"attachments":[{"fileName":"NTGAZ_9M2026.pdf"}]}\n'
+            f"99:T{len(cookie_chunk.encode('utf-8')):x},{cookie_chunk}\n"
+            f"43:T{len(body_html.encode('utf-8')):x},{body_html}\n"
+            '38:{"disclosureBody":["$43"]}'
+        )
+        rsc_html = f"{shell_html}<script>self.__next_f.push([1,{json.dumps(rsc_payload)}])</script>"
+        unrelated_payload = f"99:T{len(cookie_chunk.encode('utf-8')):x},{cookie_chunk}"
+        shell_with_unrelated_chunk = (
+            f"{shell_html}<script>self.__next_f.push([1,{json.dumps(unrelated_payload)}])</script>"
+        )
+        content = Mock(side_effect=[rsc_html, shell_html, shell_with_unrelated_chunk])
+        with patch(
+            "borsapy._providers.kap.get_kap_provider",
+            return_value=SimpleNamespace(get_disclosure_content=content),
+        ):
+            parsed = await bist_data.SPEC.handler(
+                bist_data.BistDataRequest(dataset="disclosure", disclosure_id=1691846)
+            )
+            for _ in range(2):
+                with self.assertRaisesRegex(ToolError, "contained no disclosure body"):
+                    await bist_data.SPEC.handler(
+                        bist_data.BistDataRequest(dataset="disclosure", disclosure_id=1691846)
+                    )
+        row = parsed.payload["rows"][0]
+        self.assertIn("01.01.2026 - 30.09.2026 Faaliyet Raporu", row["text"])
+        self.assertNotIn("Hidden EN", row["text"])
+        self.assertNotIn("Cookie settings", row["text"])
+        self.assertEqual(row["attachments"], ["NTGAZ_9M2026.pdf"])
+
 
 class BistDataTests(unittest.IsolatedAsyncioTestCase):
+    async def test_legacy_bist_datasets_exclude_analyst_targets(self) -> None:
+        bp = SimpleNamespace(
+            Ticker=Mock(
+                return_value=SimpleNamespace(
+                    recommendations={
+                        "recommendation": "AL",
+                        "target_price": 150,
+                        "upside_potential": 50,
+                    }
+                )
+            ),
+            screen_stocks=Mock(
+                return_value=pd.DataFrame(
+                    [{"symbol": "THYAO", "criteria_28": 8, "criteria_51": 150, "criteria_61": 50}]
+                )
+            ),
+        )
+        with patch.dict(sys.modules, {"borsapy": bp}):
+            recommendation = await bist_data.SPEC.handler(
+                bist_data.BistDataRequest(dataset="recommendation", symbol="XIST:THYAO")
+            )
+            screen = await bist_data.SPEC.handler(bist_data.BistDataRequest(dataset="screener"))
+        self.assertEqual(recommendation.payload["rows"], [{"recommendation": "AL"}])
+        self.assertEqual(screen.payload["rows"], [{"symbol": "THYAO", "criteria_28": 8}])
+        with self.assertRaises(ValidationError):
+            bist_data.BistDataRequest(dataset="analyst_targets", symbol="XIST:THYAO")
+
     async def test_rejects_missing_and_irrelevant_inputs_before_fetching(self) -> None:
         cases = [
             ({"dataset": "screener", "symbol": "XIST:THYAO"}, "does not support: symbol"),

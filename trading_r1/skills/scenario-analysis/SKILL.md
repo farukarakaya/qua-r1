@@ -6,7 +6,6 @@ domain: valuation
 requires_tools:
   - data_equity_reference
   - data_equity_fundamentals
-  - data_equity_estimates
   - data_market_rates
   - compute_valuation_wacc
   - compute_modeling_three_statement
@@ -25,8 +24,8 @@ coherent alternatives. For one input varied with the rest held fixed, a sensitiv
 ## Workflow
 
 1. **Set the base.** `data_equity_reference` (price, shares, beta), `data_equity_fundamentals`
-   with statement income and cashflow (revenue, margins, free cash flow by year), and
-   `data_equity_estimates` (consensus growth). The base case anchors on these.
+   with statement income and cashflow (revenue, margins, free cash flow by year). Build the
+   base case from reported operating trends and company guidance.
 2. **Name the load-bearing assumptions**: the two to four inputs that move *this* company's
    value (revenue growth, margin path, reinvestment, terminal growth, discount rate). Choosing
    them is the analysis.

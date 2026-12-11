@@ -371,11 +371,30 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
                 "invalidated_at": None,
             }
 
+        fresh_coverage = [
+            {
+                "provider": "borsapy",
+                "data_family": "financial_statements",
+                "status": "ok",
+                "last_checked_at": now,
+                "covered_through": now,
+                "invalidated_at": None,
+            },
+            {
+                "provider": "borsapy",
+                "data_family": "daily_prices",
+                "status": "ok",
+                "last_checked_at": now,
+                "covered_through": now,
+                "invalidated_at": None,
+            },
+        ]
         note = "The provider omitted an action with an unresolved date."
         request = bist_data.BistDataRequest(dataset="corporate_actions", symbol=key)
         with (
             patch.object(service, "utc_now", return_value=now),
             patch.object(query, "resolve_entity_key", AsyncMock(return_value=(key, entity))),
+            patch.object(query, "fetch_coverage", AsyncMock(return_value=fresh_coverage)),
             patch.object(
                 query, "read_entity_cache_bundle", AsyncMock(side_effect=read_bundle)
             ) as read,
@@ -726,6 +745,14 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("2027-02-15", payload["filing_lag_note"])
         self.assertIn("2026-09-30", payload["filing_lag_note"])
+        self.assertIn("structured feed lag, not a late company filing", payload["filing_lag_note"])
+        self.assertEqual(payload["period_freshness"]["status"], "feed_behind_kap")
+        self.assertEqual(
+            payload["period_freshness"]["income_statement_period"], "9M2026 (2026-09-30)"
+        )
+        self.assertEqual(payload["period_freshness"]["cash_flow_period"], "FY2025 (2025-12-31)")
+        self.assertEqual(payload["period_freshness"]["balance_sheet_period"], "2025 (2025-12-31)")
+        self.assertEqual(payload["period_freshness"]["latest_kap_financial_report"], "2027-02-15")
 
         ttm = payload["ttm_dividend_yield"]
         self.assertEqual(ttm["payout_count"], 2)
@@ -802,19 +829,113 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("annual run-rate payout", result["note"])
                 self.assertIn("capital change", result["note"])
 
-    def test_filing_lag_requires_more_than_75_days_after_the_latest_statement(self) -> None:
+    def test_filing_lag_compares_reported_periods_before_falling_back_to_75_days(self) -> None:
         metrics = [
             {"period_type": "quarter", "period_end": "2026-06-30"},
             {"period_type": "quarter", "period_end": "2026-09-30"},
             {"period_type": "instant", "period_end": "2026-12-15", "metric_key": "pe"},
         ]
         statement_end = wiki._latest_statement_end(metrics)
-        events = [{"headline": "3Q26 Finansal Rapor", "date": "2026-11-04"}]
-        self.assertIsNone(wiki._filing_lag_note(statement_end, events))
-        events[0]["date"] = "2026-12-14"
-        self.assertIsNone(wiki._filing_lag_note(statement_end, events))
-        events[0]["date"] = "2026-12-15"
-        self.assertIn("2026-12-15", wiki._filing_lag_note(statement_end, events))
+        # Same-period correction published >75 days after quarter end is not feed lag.
+        self.assertIsNone(
+            wiki._filing_lag_note(
+                statement_end, [{"headline": "3Q26 Finansal Rapor", "date": "2026-12-15"}]
+            )
+        )
+        # Newer reported period triggers feed lag even within 75 days of its own period end.
+        newer_note = wiki._filing_lag_note(
+            date(2025, 12, 31),
+            [
+                {
+                    "title": "Finansal Rapor",
+                    "summary": "01.01.2026 - 30.09.2026 Dönemi Finansal Rapor",
+                    "event_at": "2026-11-03",
+                }
+            ],
+        )
+        self.assertIn("2026-11-03", newer_note)
+        self.assertIn("2026-09-30", newer_note)
+        self.assertIn("structured feed lag, not a late company filing", newer_note)
+        # Without a parseable period, fall back to the >75-day threshold.
+        self.assertIsNone(
+            wiki._filing_lag_note(
+                statement_end, [{"title": "Finansal Rapor", "date": "2026-12-14"}]
+            )
+        )
+        fallback_note = wiki._filing_lag_note(
+            statement_end, [{"title": "Finansal Rapor", "date": "2026-12-15"}]
+        )
+        self.assertIn("2026-12-15", fallback_note)
+        self.assertIn("Reconcile against the newer KAP filing", fallback_note)
+
+    def test_period_freshness_and_quarterly_net_debt_distinguish_mixed_incomplete_and_ufrs(
+        self,
+    ) -> None:
+        partial_bs = [
+            {"Item": "Dönen Varlıklar", "2025": 50e9},
+            {"Item": "  Nakit ve Nakit Benzerleri", "2025": 50e9},
+            {"Item": "Kısa Vadeli Yükümlülükler", "2025": 10e9},
+            {"Item": "  Finansal Borçlar", "2025": 10e9},
+        ]
+        self.assertIsNone(wiki._compute_net_debt(partial_bs, date(2025, 12, 31)))
+
+        annual_bs = [
+            {"Item": "Dönen Varlıklar", "2025": 50e9},
+            {"Item": "  Nakit ve Nakit Benzerleri", "2025": 10e9},
+            {"Item": "Kısa Vadeli Yükümlülükler", "2025": 20e9},
+            {"Item": "  Finansal Borçlar", "2025": 10e9},
+            {"Item": "Uzun Vadeli Yükümlülükler", "2025": 30e9},
+            {"Item": "  Finansal Borçlar", "2025": 20e9},
+        ]
+        quarterly_obs = [
+            {
+                "metric_key": "net_debt",
+                "period_type": "quarter",
+                "period_end": "2026-09-30",
+                "status": "available",
+                "value_numeric": "50000000000",
+            }
+        ]
+        summary = wiki._compute_net_debt(annual_bs, date(2026, 9, 30), quarterly_obs)
+        self.assertEqual(summary["period"], "2026Q3")
+        self.assertEqual(summary["net_debt_display"], "50.00B TRY")
+        self.assertNotIn("lag_note", summary)
+
+        # Income-only data must not report "aligned".
+        income_only = [
+            {"metric_key": "revenue", "period_end": "2026-09-30", "period_label": "9M2026"}
+        ]
+        self.assertEqual(
+            wiki._period_freshness(income_only, [], None, None, {})["status"], "incomplete"
+        )
+        # UFRS uses balance_sheet directly even when net_debt_summary is suppressed.
+        ufrs_aligned = wiki._period_freshness(
+            [{"metric_key": "net_income", "period_end": "2025-12-31", "period_label": "FY2025"}],
+            [],
+            None,
+            None,
+            {},
+            balance_sheet=[{"Item": "Krediler", "2025": 100}],
+            financial_group="UFRS",
+        )
+        self.assertEqual(ufrs_aligned["status"], "aligned")
+        self.assertEqual(ufrs_aligned["balance_sheet_period"], "2025 (2025-12-31)")
+
+        metrics = [
+            {"metric_key": "revenue", "period_end": "2026-09-30", "period_label": "9M2026"},
+            {
+                "metric_key": "operating_cash_flow",
+                "period_end": "2025-12-31",
+                "period_label": "FY2025",
+            },
+        ]
+        mixed = wiki._period_freshness(metrics, [], summary, None, {})
+        self.assertEqual(mixed["status"], "mixed_periods")
+        failed = wiki._period_freshness(
+            metrics, [], None, None, {"balance_sheet": "borsapy failed"}
+        )
+        self.assertEqual(failed["status"], "refresh_failed")
+        self.assertEqual(failed["failed_statement_sources"], ["balance_sheet"])
 
     def test_missing_datasets_include_core_and_enabled_istfin_families(self) -> None:
         now = datetime(2026, 12, 2, tzinfo=UTC)
@@ -826,6 +947,8 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("profile", missing)
         self.assertIn("cash_flow", missing)
         self.assertNotIn("income_statement", missing)
+        self.assertIn("financial_statements", missing)
+        self.assertIn("daily_prices", missing)
         self.assertIn("daily_ratios", missing)
         self.assertIn("kap_disclosures", missing)
 
@@ -942,10 +1065,124 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
                 "cash_flow",
                 "corporate_actions",
                 "holders",
+                "financial_statements",
+                "daily_prices",
             ),
         )
         self.assertGreater(max_parallel, 1)
         self.assertEqual(result["refresh_errors"]["profile"], "profile unavailable")
+
+    async def test_ambiguous_ufrs_entity_revalidates_before_statement_cache_refresh(self) -> None:
+        key = "XIST:BASGZ"
+        now = datetime(2026, 12, 8, 12, tzinfo=UTC)
+        entity = {
+            "id": uuid4(),
+            "canonical_key": key,
+            "financial_group": "UFRS",
+            "sector": "MALİ KURULUŞLAR",
+            "metadata": {},
+        }
+        order: list[tuple[str, str | None]] = []
+        cache: dict[tuple[str, str], dict] = {}
+
+        async def resolve(_conn, _key):
+            return key, dict(entity)
+
+        async def read_bundle(_conn, _key, *, expected_hashes):
+            return {
+                dataset: cache[(dataset, digest)]
+                for dataset, digest in expected_hashes.items()
+                if (dataset, digest) in cache
+            }
+
+        async def refresh(_key: str, dataset: str, _deadline: float) -> None:
+            order.append((dataset, entity["financial_group"]))
+            if dataset == "financial_statements":
+                entity["financial_group"] = "XI_29"
+                return
+            req = query.dossier_dataset_request(key, dataset, entity)
+            if req is not None:
+                digest = query.params_hash(req.model_dump(mode="json"))
+                cache[(dataset, digest)] = {
+                    "payload": {"rows": [{"Item": "Hasılat", "2025": 100}]},
+                    "fetched_at": now,
+                    "invalidated_at": None,
+                }
+
+        @asynccontextmanager
+        async def lock(_key: str, _deadline: float):
+            yield Mock(begin=_ConnectionContext)
+
+        fresh_coverage = [
+            {
+                "provider": "borsapy",
+                "data_family": "financial_statements",
+                "status": "ok",
+                "last_checked_at": now,
+                "covered_through": now,
+                "invalidated_at": None,
+            },
+            {
+                "provider": "borsapy",
+                "data_family": "daily_prices",
+                "status": "ok",
+                "last_checked_at": now,
+                "covered_through": now,
+                "invalidated_at": None,
+            },
+        ]
+        worker_db = Mock()
+        worker_db.connect = lambda: _ConnectionContext()
+        wiki_service = WikiService(worker_db, enable_istfin=False)
+        with (
+            patch.object(service, "utc_now", return_value=now),
+            patch.object(query, "resolve_entity_key", AsyncMock(side_effect=resolve)),
+            patch.object(query, "read_entity_cache_bundle", AsyncMock(side_effect=read_bundle)),
+            patch.object(query, "fetch_coverage", AsyncMock(return_value=fresh_coverage)),
+            patch.object(
+                query,
+                "fetch_dossier_view",
+                AsyncMock(
+                    side_effect=lambda _conn, ent, bdl: {
+                        "entity": ent,
+                        "income_statement": (bdl.get("income_statement") or {})
+                        .get("payload", {})
+                        .get("rows", []),
+                        "cash_flow": (bdl.get("cash_flow") or {})
+                        .get("payload", {})
+                        .get("rows", []),
+                    }
+                ),
+            ),
+            patch.object(wiki_service.sources, "refresh_lock", lock),
+            patch.object(wiki_service, "_refresh_dataset", side_effect=refresh),
+        ):
+            view = await wiki_service.read_bist_dossier("BASGZ")
+
+        self.assertEqual(order[0], ("financial_statements", "UFRS"))
+        self.assertIn(("cash_flow", "XI_29"), order[1:])
+        self.assertIn(("income_statement", "XI_29"), order[1:])
+        self.assertEqual(view["entity"]["financial_group"], "XI_29")
+        self.assertTrue(view["income_statement"])
+        self.assertTrue(view["cash_flow"])
+
+        # An explicit override preserves UFRS without revalidation.
+        override_entity = {
+            **entity,
+            "financial_group": "UFRS",
+            "metadata": {"financial_group_override": True},
+        }
+        cov_map = {row["data_family"]: row for row in fresh_coverage}
+        missing = wiki_service._missing_datasets(
+            {},
+            cov_map,
+            now,
+            False,
+            query.dossier_params_hashes(key, override_entity),
+            entity=override_entity,
+        )
+        self.assertNotIn("financial_statements", missing)
+        self.assertNotIn("cash_flow", missing)
 
     async def test_ufrs_bank_statements_use_the_entity_reporting_group(self) -> None:
         key = "XIST:GARAN"

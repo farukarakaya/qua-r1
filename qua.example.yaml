@@ -231,6 +231,7 @@ saas:
   - data.market.foreks_news
   - data.market.aligned_prices
   - data.market.bist
+  - data.market.bist_corporate_actions
   - data.market.bist_screen
   - data.market.bist_sectors
   - data.market.istfin_news
@@ -263,6 +264,7 @@ saas:
   - compute.fixed_income.horizon_return
   - compute.fixed_income.yield_curve
   - compute.portfolio.compare
+  - compute.portfolio.backtest
   - compute.portfolio.decomposition
   - compute.portfolio.optimization
   - compute.portfolio.performance

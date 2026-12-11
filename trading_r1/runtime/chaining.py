@@ -189,11 +189,12 @@ def _apply_tail(item: Any, tail_steps: tuple[_Step, ...], raw: str) -> Any | Cha
 # a reference inside text: dotted keys and literal indexers; a computed index (``[i]``) and
 # anything glued to a preceding word stay with the text
 _INDEXER_PATTERN = r"\[(?:(?:-?\d+)?:(?:-?\d+)?|-?\d+|\*)\]"
-# Inside expressions, recognize exchange-qualified keys like XIST:LOGO before an ordinary
-# key. Do not consume arbitrary colons, which may instead separate a dict key and value.
-_EMBEDDED_KEY = r"(?:[A-Z][A-Z0-9]*:[A-Z0-9]+(?!\w)|\w+)"
+# Inside expressions, recognize exchange-qualified keys like XIST:LOGO and Yahoo FX/futures
+# tickers like USDTRY=X or CL=F before an ordinary key. Do not consume arbitrary colons or
+# comparisons (==), which belong to dict literals or comparison operators.
+_EMBEDDED_KEY = r"(?:[A-Z][A-Z0-9]*:[A-Z0-9]+(?!\w)|[A-Z][A-Z0-9]*=[A-Z0-9]+(?!\w)|\w+)"
 _EMBEDDED_RE = re.compile(rf"(?<![\w.])prev:e\d+(?:\.{_EMBEDDED_KEY}|{_INDEXER_PATTERN})*")
-_WHOLE_VALUE_REF_RE = re.compile(rf"prev:e\d+(?:\.\w+(?::\w+)*|{_INDEXER_PATTERN})*")
+_WHOLE_VALUE_REF_RE = re.compile(rf"prev:e\d+(?:\.\w+(?:[:=]\w+)*|{_INDEXER_PATTERN})*")
 
 
 def embed_references(

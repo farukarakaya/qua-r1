@@ -7,6 +7,7 @@ futures positioning, the day's movers, the market digest and news."""
 
 from trading_r1.tools.data.market import (
     aligned_prices,
+    bist_corporate_actions,
     bist_data,
     bist_screen,
     bist_sectors,
@@ -38,6 +39,7 @@ MARKET_DATA_SPECS = [
     news.SPEC,
     foreks_news.SPEC,
     bist_data.SPEC,
+    bist_corporate_actions.SPEC,
     bist_screen.SPEC,
     bist_sectors.SPEC,
 ]
@@ -45,6 +47,7 @@ MARKET_DATA_SPECS = [
 __all__ = [
     "MARKET_DATA_SPECS",
     "aligned_prices",
+    "bist_corporate_actions",
     "bist_data",
     "bist_screen",
     "bist_sectors",

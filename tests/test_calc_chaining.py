@@ -30,3 +30,41 @@ class CalcChainingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(result.ok, result.text)
                 self.assertEqual(result.payload["result"], expected)
                 self.assertEqual(session.evidence.get(result.evidence_id).inputs, ("e1",))
+
+    async def test_yahoo_fx_symbol_keys_chain_inside_calc_expressions(self):
+        session = ToolSessionState()
+        session.evidence.add(
+            tool="data_market_aligned_prices",
+            args={},
+            meta={},
+            payload={
+                "series": {
+                    "XIST:FROTO": [100.0, 150.0],
+                    "USDTRY=X": [50.0, 50.0],
+                }
+            },
+        )
+        registry = catalog_tool_registry()
+        inline = await dispatch(
+            "calc",
+            {
+                "values": {"FROTO": "prev:e1.series.XIST:FROTO / prev:e1.series.USDTRY=X"},
+                "expression": "FROTO",
+            },
+            registry=registry,
+            session_state=session,
+        )
+        self.assertTrue(inline.ok, inline.text)
+        self.assertEqual(inline.payload["result"], [2.0, 3.0])
+
+        whole = await dispatch(
+            "calc",
+            {
+                "values": {"fx": "prev:e1.series.USDTRY=X"},
+                "expression": "fx[0] * 2",
+            },
+            registry=registry,
+            session_state=session,
+        )
+        self.assertTrue(whole.ok, whole.text)
+        self.assertEqual(whole.payload["result"], 100.0)
