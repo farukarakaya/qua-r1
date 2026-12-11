@@ -76,6 +76,13 @@ requires_tools:
    `data_market_quotes` for fresh price and FX context, and reserve web `search`/`visit` for tax
    rules, unusual news, and primary-source gaps (usually up to 4 searches and 4 visits, using
    3 to 6 plain keywords without `site:`).
+   - **Cached structural deep dives (finalists only):** Once narrowed to finalists, when
+     `data_market_bist_deep_dive` is available (hosted wiki), call it in parallel for those
+     finalists before running web searches or PDF visits. Where `available=true`, reuse the cached
+     multi-year history, earnings-quality checks, structural bear case, watch triggers, and pinned
+     `[N]` citations, inspect only material `new_events_since`, and recompute live prices, FX,
+     multiples, and shareholder-return scenarios fresh with `calc`. Do not call it on the full
+     unfiltered screen.
    - **Statements and cash flow:** Verify figures and periods with `data_market_bist`
      (`cadence="quarterly"` for the latest quarter; `financial_group="XI_29"` for TMS 29
      industrials; `financial_group="UFRS"` for bank income statements and balance sheets, noting

@@ -25,7 +25,9 @@ the consensus view. Every claim has a source or a tool result.
 
 ## Workflow
 
-1. **Read the picture.** `data_equity_digest` view thesis for the running synthesis (drivers,
+1. **Read the picture.** For a BIST ticker, prefer `bist-deep-dive` (and check
+   `data_market_bist_deep_dive` first when available in hosted wiki mode). Otherwise call
+   `data_equity_digest` view thesis for the running synthesis (drivers,
    risks, catalysts, open questions) as a map of the debate; `data_equity_filings` for the
    latest 10-Q and results 8-K; then `search` + `visit` recent, authoritative coverage: the
    latest results/guidance, strategy, and the live debate (bull vs bear). Ground each

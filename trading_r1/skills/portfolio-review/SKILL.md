@@ -46,6 +46,9 @@ track record is long enough to mean anything.
 - **Gate sales first.** Ask whether the new dividend preference authorizes selling intact
   businesses only if that answer changes the recommendation; otherwise present both paths. Under
   hold-unless-broken, a thesis break requires citing the original thesis and a contrary filing.
+  For existing BIST holdings when `data_market_bist_deep_dive` is available (hosted wiki), check
+  it first to reuse cached structural thesis checks, payout cash coverage, watch triggers, and
+  pinned `[N]` citations while checking only material `new_events_since` and live prices.
   A reduced dividend alone is not a break. Missing thesis, NAV, or payout evidence is a review
   question, not evidence for a zero target. Flag other proposed sales as mandate changes.
 - **Compare hold, funded first stage, and full target** at the same quote and FX dates.

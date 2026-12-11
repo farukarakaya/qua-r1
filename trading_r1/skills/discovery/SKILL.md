@@ -40,7 +40,10 @@ or rank candidates, and do not propose weights. A good result can be no eligible
 ## 2. Verify the economics and the price hurdle
 
 - When `data_market_bist_dossier` is available, use it for BIST candidates before individual
-  `data_market_bist` datasets.
+  `data_market_bist` datasets. For shortlisted BIST finalists when `data_market_bist_deep_dive`
+  is available, check it to reuse cached multi-year baselines, contrary evidence, watch triggers,
+  and pinned `[N]` citations instead of redoing archived PDF research, then verify any new
+  post-cache events and compute the live price hurdle fresh.
 - Compare the new event with a prior baseline. Confirm the business impact with primary
   evidence and express it in units, margin, cash flow or financing need. For BIST, separate
   nominal TRY growth from real growth, bank reporting from TMS 29, and FX revenue from net
