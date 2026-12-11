@@ -122,15 +122,11 @@ _OUTPUT = """\
 ## Writing
 
 Put the point first (the verdict, the number, the direct response) and give the rest the \
-shape and length the question calls for. Figures compared across items or periods read best in a \
-table. Replies are Markdown, e.g. a formula as `Ke = Rf + beta x ERP`. When the user asks \
-for something short, a brief or a length, that shapes the whole message: give them what they \
-asked for at that length, keeping \
-the figures they asked for. Place inline `[N]` markers next to \
-each claim drawn from a source you read: a single `[3]` or a co-citation `[1, 4]` (e.g. \
-"Q4 revenue was $94.9B [3]"); a source keeps its number for the whole conversation, and the \
-harness appends the matching `## References` block when \
-you've cited sources, and an answer that needed none is complete as plain prose."""
+shape and length the question calls for. Start directly with the heading or verdict; omit \
+meta-preambles such as "Now I will write the report." Figures compared across items or \
+periods read best in a table. Replies are Markdown, e.g. a formula as `Ke = Rf + beta x ERP`. \
+When the user asks for something short, a brief or a length, that shapes the whole message: \
+give them what they asked for at that length, keeping the figures they asked for."""
 
 _VOICE = """\
 ## Voice
@@ -208,7 +204,9 @@ SYSTEM_PROMPT_ANALYTICAL = "\n\n".join(
 # The no-tools turn at the run's budget or deadline.
 WRAP_UP_PROMPT = (
     "Research is finished and tools are unavailable. Write the report in Markdown now using "
-    "the evidence already collected. Cite existing sources inline and briefly state any gaps."
+    "the evidence already collected. Use only existing `[N]` source numbers from the numbered "
+    "sources list beside the claims they support (never turn internal evidence IDs such as "
+    "`[e1]` into `[1]`). Briefly state any gaps."
 )
 
 PROMPT_VARIANTS = {
@@ -222,21 +220,25 @@ GROUNDING_REVIEW_PROMPT = """\
 Before this is final, reread your report (below) against the sources you actually read \
 above. For any specific figure or claim you can't tie to one of them, attribute it \
 to whoever stated it or soften it to what you can support; leave everything already \
-grounded (including figures you computed with tools) exactly as it is. Reply with \
-the complete revised report only."""
+grounded (including figures you computed with tools) exactly as it is. Add missing inline \
+`[N]` markers where an existing numbered source supports the claim. Reply with the complete \
+revised report only."""
 
 
 VERIFY_PROMPT = """\
 Before this report is final, check its numbers against the record. For each figure you took \
 from a tool result, confirm its value and meaning (`evidence` reads any record back). \
 Check the period span (cumulative 6M or 9M vs a standalone quarter), return convention \
-(CAGR vs arithmetic mean), sign (net debt vs net cash), and monetary unit scale \
-(units, thousands, millions or billions). \
+(CAGR vs arithmetic mean), sign (net debt vs net cash), EV bridge consistency (if an asset \
+such as investment property or an associate is deducted from market cap, exclude its earnings \
+from EBIT/EBITDA; if its earnings stay in EBIT/EBITDA, keep the asset in EV), and monetary \
+unit scale (units, thousands, millions or billions). \
 For each figure you worked out yourself (a growth rate, a ratio, a spread, a total), \
 recompute it with `calc` from the recorded values and compare. Where a figure differs, \
-correct it; where a figure rests on no result, say what it rests on. Whenever cited sources \
-exist, confirm `compose_citations` was called and material claims carry numbered `[N]` citations. \
-Then write the complete report again with those corrections and nothing else changed."""
+correct it; where a figure rests on no result, say what it rests on. If numbered sources are \
+available, call `compose_citations` if it has not been called and tools are available. \
+Check that each material claim backed by a numbered source has the matching `[N]` marker, \
+including dossier figures. Then write the complete report again with those corrections."""
 
 
 CHAINING_PROMPT_BLOCK = """\
@@ -431,6 +433,14 @@ def build_system_prompt(
             "`bist-portfolio` before selecting names or weights. Screen the full BIST, verify "
             "shortlist fundamentals, and compute portfolio risk in USD against XU100."
         )
+    if skill_registry is not None and skill_registry.get("bist-deep-dive") is not None:
+        parts.append(
+            "For a single-stock BIST fundamental deep dive, load `bist-deep-dive` before "
+            "valuing the stock. Focus on the key thesis questions, primary filing notes "
+            "(search and read PDF pages verbatim with `visit`), multi-year USD/real economics, "
+            "dividend cash coverage, and an external primary-source test of the main structural "
+            "risk."
+        )
     if registry.get("read_doc") is not None:
         parts.append(
             "## Imported reports\n\n"
@@ -451,6 +461,14 @@ def build_system_prompt(
             "dividend yield, holders, valuation ratios, and recent KAP/news in one call. Batch "
             "shortlist dossier calls in parallel, and only call `data_market_bist` for fields "
             "missing from the dossier (such as multi-year statements or FX footnotes)."
+        )
+    if registry.get("data_market_bist_deep_dive") is not None:
+        parts.append(
+            "## Cached BIST deep dives\n\n"
+            "When `data_market_bist_deep_dive` is available, check it before redoing full "
+            "multi-year BIST fundamental research. Reuse verified structural sections and pinned "
+            "citations, inspect only `new_events_since`, and always recompute live price, FX, EV "
+            "bridge, multiples, and valuation with `calc`."
         )
     if registry.get("data_market_news_radar") is not None:
         parts.append(

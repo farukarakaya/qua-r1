@@ -83,7 +83,7 @@ class RecoveryConfig(_Section):
 
     auto_compact: bool = True
     compaction_threshold: float = 0.8
-    compaction_keep_recent_tool_results: int = 4
+    compaction_keep_recent_tool_results: int = 12
     context_window: int = 262144
 
 
@@ -97,6 +97,8 @@ class ReaderConfig(_Section):
     # rate-limited cloud API less.
     max_concurrency: int = 5
     char_budget: int = 24000  # how much of a page goes to the reader call
+    pdf_max_pages_per_read: int = Field(12, ge=1)
+    pdf_max_verbatim_chars: int = Field(40_000, ge=1_000)
 
 
 class VerifyConfig(_Section):
@@ -133,6 +135,10 @@ class FetchConfig(_Section):
     backoff_s: float = 1.5
     query_concurrency: int = Field(5, ge=1)
     validate_concurrency: int = Field(8, ge=1)
+    max_body_bytes: int = Field(10 * 1024 * 1024, ge=100_000)
+    max_pdf_bytes: int = Field(35 * 1024 * 1024, ge=100_000)
+    parse_timeout_s: float = Field(25.0, gt=0)
+    pdf_parse_timeout_s: float = Field(60.0, gt=0)
 
 
 class DataConfig(_Section):

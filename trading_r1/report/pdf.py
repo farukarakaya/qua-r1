@@ -20,6 +20,7 @@ import re
 import unicodedata
 from pathlib import Path
 from typing import Literal
+from urllib.parse import quote, urlsplit, urlunsplit
 from xml.sax.saxutils import escape
 
 from markdown_it.token import Token
@@ -114,6 +115,22 @@ def _code_lines(line: str) -> list[str]:
             part, width = "", 0.0
         part, width = part + char, width + step
     return [*parts, part]
+
+
+def _pdf_uri(url: str) -> str:
+    """Percent-encode non-ASCII characters so PDF /URI annotations stay RFC-valid ASCII."""
+    if url.isascii() or url.startswith("#"):
+        return url
+    parts = urlsplit(url)
+    return urlunsplit(
+        (
+            parts.scheme,
+            parts.netloc,
+            quote(parts.path, safe="/:@!$&'()*+,;=-._~%"),
+            quote(parts.query, safe="/?:@!$&'()*+,;=-._~%="),
+            quote(parts.fragment, safe="/?:@!$&'()*+,;=-._~%="),
+        )
+    )
 
 
 def _set(text: str, base: str = "NotoSans", bold: bool = False) -> str:
@@ -261,7 +278,8 @@ class _Builder:
                 ok = href.startswith("#") or link_allowed(href, self.cited)
                 links.append(ok)
                 if ok:
-                    out.append(f'<a href="{escape(href, {chr(34): "&quot;"})}" color="#1c5d99">')
+                    target = _pdf_uri(href)
+                    out.append(f'<a href="{escape(target, {chr(34): "&quot;"})}" color="#1c5d99">')
             elif c.type == "link_close" and links and links.pop():
                 out.append("</a>")
         return "".join(out)
@@ -346,10 +364,24 @@ class _Builder:
         width = LETTER[0] - 2 * _MARGIN
         plain = [[re.sub(r"<[^>]+>", "", self.inline(c)) for c in r] for r in rows]
         ncols = max(len(r) for r in rows)
+        pad = 4 if ncols >= 7 else 6
         weight = [
             min(max([len(r[k]) for r in plain if k < len(r)] + [6]), 38) for k in range(ncols)
         ]
-        cols = [width * w / sum(weight) for w in weight]
+        floors: list[float] = []
+        for k in range(ncols):
+            tokens_k = [tok for r in plain if k < len(r) for tok in r[k].split() if tok]
+            widest = max(
+                (pdfmetrics.stringWidth(tok[:12], "NotoSans-Bold", 8.5) for tok in tokens_k),
+                default=0.0,
+            )
+            floors.append(min(widest + 2 * pad + 2, 72.0))
+        if sum(floors) >= width:
+            scale = width / sum(floors)
+            cols = [f * scale for f in floors]
+        else:
+            extra = width - sum(floors)
+            cols = [f + extra * w / sum(weight) for f, w in zip(floors, weight, strict=True)]
         body = [p for p, head in zip(plain, heads, strict=True) if not head]
         right = [
             bool(k)
@@ -368,7 +400,7 @@ class _Builder:
                 cells.append(Paragraph(self.inline(c, bold=head), style))
             data.append(cells + [""] * (ncols - len(cells)))
         table = Table(data, colWidths=cols, repeatRows=1 if heads and heads[0] else 0)
-        table.setStyle(_TABLE)
+        table.setStyle(_TABLE_COMPACT if ncols >= 7 else _TABLE)
         return table
 
 
@@ -378,6 +410,13 @@ _TABLE = TableStyle([
     ("VALIGN", (0, 0), (-1, -1), "TOP"),
     ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
     ("LEFTPADDING", (0, 0), (-1, -1), 6), ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+])  # fmt: skip
+_TABLE_COMPACT = TableStyle([
+    ("LINEBELOW", (0, 0), (-1, -1), 0.4, _RULE),
+    ("BACKGROUND", (0, 0), (-1, 0), _WASH),
+    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+    ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+    ("LEFTPADDING", (0, 0), (-1, -1), 4), ("RIGHTPADDING", (0, 0), (-1, -1), 4),
 ])  # fmt: skip
 
 
@@ -491,7 +530,8 @@ def render_pdf(snap: ReportSnapshot, *, links: Literal["web", "cited"] = "web") 
         for src in snap.sources:
             label = _set(src.title or src.url)
             link = link_allowed(src.url, cited)
-            body = f'<a href="{escape(src.url)}" color="#1c5d99">{label}</a>' if link else label
+            target = escape(_pdf_uri(src.url), {chr(34): "&quot;"})
+            body = f'<a href="{target}" color="#1c5d99">{label}</a>' if link else label
             story.append(Paragraph(f'<a name="src-{src.index}"/>{body}', s["source"],
                                    bulletText=f"{src.index}."))  # fmt: skip
     if snap.data:

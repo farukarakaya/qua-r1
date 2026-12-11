@@ -45,6 +45,7 @@ class FetchCache:
     """Run-local page-content, title, and citation cache shared by research tools."""
 
     _content: dict[str, str] = field(default_factory=dict)
+    _pages: dict[str, tuple[str, ...]] = field(default_factory=dict)
     _titles: dict[str, str] = field(default_factory=dict)
     _citations: list[Citation] = field(default_factory=list)
     _cited_index: dict[tuple[str, str], int] = field(default_factory=dict)
@@ -74,6 +75,12 @@ class FetchCache:
 
     def has_content(self, url: str) -> bool:
         return url in self._content
+
+    def set_pages(self, url: str, pages: tuple[str, ...]) -> None:
+        self._pages[url] = pages
+
+    def get_pages(self, url: str) -> tuple[str, ...] | None:
+        return self._pages.get(url)
 
     # citations (appended by visit; read by compose_citations) ------------ #
     def add_citation(

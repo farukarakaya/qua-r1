@@ -127,7 +127,7 @@ runtime:
   recovery:
     auto_compact: true
     compaction_threshold: 0.8
-    compaction_keep_recent_tool_results: 4
+    compaction_keep_recent_tool_results: 12
     context_window: 262144
 
   # Web-page extraction size, output allowance and concurrency.
@@ -135,6 +135,8 @@ runtime:
     max_tokens: 8192
     max_concurrency: 5
     char_budget: 24000
+    pdf_max_pages_per_read: 12
+    pdf_max_verbatim_chars: 40000
 
   # Optional numerical verification stage. Adds model/tool work.
   verify:
@@ -159,6 +161,10 @@ runtime:
     backoff_s: 1.5
     query_concurrency: 5
     validate_concurrency: 8
+    max_body_bytes: 10485760
+    max_pdf_bytes: 36700160
+    parse_timeout_s: 25.0
+    pdf_parse_timeout_s: 60.0
 
   # Market-provider HTTP timeouts and retries.
   data:
@@ -238,6 +244,7 @@ saas:
   - data.market.istfin_disclosure
   - data.market.istfin_ratios
   - data.market.bist_dossier
+  - data.market.bist_deep_dive
   - data.market.news_radar
   - data.macro.turkey
   - compute.valuation.wacc
@@ -333,6 +340,15 @@ saas:
   wiki_model_profile: gpt
   # Optional separate profile for catalyst radar curation. null uses wiki_model_profile.
   wiki_radar_model_profile: null
+
+  # Opt-in prebuilt structural BIST deep dives and event-driven delta updates.
+  wiki_deep_dive_enabled: false
+  wiki_deep_dive_queue: qua_wiki_deep_dive
+  wiki_deep_dive_concurrency: 1
+  wiki_deep_dive_symbols: []
+  wiki_deep_dive_model_profile: null
+  wiki_deep_dive_full_rebuild_days: 365
+  wiki_deep_dive_cron: 0 20 * * 1-5
 
   # Worker identity and cancellation polling.
   executor_id: qua-worker-1

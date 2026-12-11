@@ -58,6 +58,7 @@ from trading_r1.saas.models import (
 )
 from trading_r1.saas.wiki.jobs import (
     register_crawl_workflows,
+    register_deep_dive_workflows,
     register_refresh_workflow,
 )
 from trading_r1.state import credentials
@@ -98,6 +99,7 @@ class WorkerRuntime:
     engine_factory: Any
     wiki_client: DBOSClient | None = None
     crawl_workflows: tuple[Any, ...] | None = None
+    deep_dive_workflows: tuple[Any, ...] | None = None
 
 
 _ACTIVE_RUNTIME: WorkerRuntime | None = None
@@ -1198,6 +1200,7 @@ def _init_dbos(
 
     register_refresh_workflow(config)
     _ACTIVE_RUNTIME.crawl_workflows = register_crawl_workflows(config, wiki_client)
+    _ACTIVE_RUNTIME.deep_dive_workflows = register_deep_dive_workflows(config, wiki_client)
     return instance
 
 
@@ -1226,6 +1229,7 @@ def start_worker(
         for queue, concurrency in (
             (config.wiki_refresh_queue, config.wiki_refresh_concurrency),
             (config.wiki_crawl_queue, config.wiki_crawl_concurrency),
+            (config.wiki_deep_dive_queue, config.wiki_deep_dive_concurrency),
         ):
             DBOS.register_queue(
                 queue, global_concurrency=concurrency, polling_interval_sec=queue_poll_interval_s
@@ -1272,6 +1276,23 @@ def start_worker(
             ):
                 with contextlib.suppress(Exception):
                     DBOS.delete_schedule(schedule_name)
+        if config.wiki_deep_dive_enabled and _ACTIVE_RUNTIME.deep_dive_workflows is not None:
+            _, sweep_wf = _ACTIVE_RUNTIME.deep_dive_workflows
+            DBOS.apply_schedules(
+                [
+                    {
+                        "schedule_name": "qua_wiki_deep_dive_sweep",
+                        "workflow_fn": sweep_wf,
+                        "schedule": config.wiki_deep_dive_cron,
+                        "automatic_backfill": False,
+                        "cron_timezone": "Europe/Istanbul",
+                        "queue_name": config.wiki_crawl_queue,
+                    }
+                ]
+            )
+        else:
+            with contextlib.suppress(Exception):
+                DBOS.delete_schedule("qua_wiki_deep_dive_sweep")
         stop = threading.Event()
         thread = threading.Thread(
             target=_reconcile_worker, args=(config, stop), name="qua-reconcile", daemon=True

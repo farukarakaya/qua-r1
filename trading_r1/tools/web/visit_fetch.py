@@ -18,6 +18,7 @@ import socket
 from collections.abc import Awaitable, Callable, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -32,11 +33,10 @@ class FetchedPage:
     text: str
     ok: bool
     error: str | None = None
+    pages: tuple[str, ...] | None = None
 
 
 Fetcher = Callable[[str], Awaitable[FetchedPage]]
-
-_MAX_BODY_BYTES = 10 * 1024 * 1024  # a larger page is refused rather than held in memory
 
 # Native HTML/PDF parsers (lxml via trafilatura, pdfplumber) are CPU-bound C
 # extensions that corrupt the heap when run in parallel threads. Serialize every
@@ -45,8 +45,17 @@ _PARSE_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_p
 _PARSE_TIMEOUT_S = 25.0
 _PARSE_QUEUE_S = 120.0  # the longest a parse waits for the worker
 # A parse that runs past its limit cannot be interrupted: the caller stops waiting but the worker
-# stays on it until it returns. Pages are capped at _MAX_BODY_BYTES before they reach it, which
-# bounds the input such a parse can be given.
+# stays on it until it returns. Pages are capped by fetch.max_body_bytes/max_pdf_bytes before they
+# reach it, which bounds the input such a parse can be given.
+
+_PDF_PATH_HINTS = ("/bildirimpdf/", "/api/file/download/")
+
+
+def is_pdf_url(url: str) -> bool:
+    """True when the URL path looks like a direct PDF or KAP PDF attachment download."""
+    path = urlsplit(url).path.lower()
+    return path.endswith(".pdf") or any(hint in path for hint in _PDF_PATH_HINTS)
+
 
 _BROWSER_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -60,14 +69,14 @@ _FETCH_HEADERS = {
 _RETRY_STATUS = frozenset({403, 408, 425, 429, 500, 502, 503, 504})
 
 
-async def _parse(fn: Callable[..., str], *args: object) -> str:
+async def _parse[T](fn: Callable[..., T], *args: object, timeout: float = _PARSE_TIMEOUT_S) -> T:
     """Run a native parser on the single parse worker. The parse's time limit starts when it
     starts, not while it waits behind other runs' parses (concurrent runs share the worker);
     the wait itself is bounded separately."""
     loop = asyncio.get_running_loop()
     started = asyncio.Event()
 
-    def run() -> str:
+    def run() -> T:
         loop.call_soon_threadsafe(started.set)
         return fn(*args)
 
@@ -77,17 +86,18 @@ async def _parse(fn: Callable[..., str], *args: object) -> str:
     except TimeoutError:
         job.cancel()  # still queued: it never runs
         raise
-    return await asyncio.wait_for(job, timeout=_PARSE_TIMEOUT_S)
+    return await asyncio.wait_for(job, timeout=timeout)
 
 
-def _extract_pdf(content: bytes) -> str:
+def _extract_pdf_pages(content: bytes) -> tuple[str, ...]:
     import pdfplumber
 
-    parts: list[str] = []
     with pdfplumber.open(io.BytesIO(content)) as pdf:
-        for page in pdf.pages:
-            parts.append(page.extract_text() or "")
-    return "\n".join(parts)
+        return tuple((page.extract_text() or "").strip() for page in pdf.pages)
+
+
+def _format_pdf_text(pages: tuple[str, ...]) -> str:
+    return "\n\n".join(f"[Page {i}]\n{text}" for i, text in enumerate(pages, 1) if text)
 
 
 class BlockedAddressError(Exception):
@@ -178,6 +188,7 @@ async def _fetch_once(url: str, timeout: float) -> FetchedPage:
     """One GET -> extracted text; retryable failures carry a ``retryable:`` prefix."""
     import trafilatura
 
+    fetch_cfg = runtime_config().fetch
     pinned = _pin_public_fetches.get()
     try:
         async with asyncio.timeout(timeout):
@@ -196,17 +207,36 @@ async def _fetch_once(url: str, timeout: float) -> FetchedPage:
                     return FetchedPage(
                         url=url, text="", ok=False, error=f"retryable:HTTP {resp.status_code}"
                     )
+                ctype = resp.headers.get("content-type", "").lower()
+                is_pdf = "pdf" in ctype or is_pdf_url(url)
+                max_bytes = fetch_cfg.max_pdf_bytes if is_pdf else fetch_cfg.max_body_bytes
                 body = bytearray()
                 async for chunk in resp.aiter_bytes():
                     body += chunk
-                    if len(body) > _MAX_BODY_BYTES:
+                    if not is_pdf and len(body) >= 5 and body[:5] == b"%PDF-":
+                        is_pdf = True
+                        max_bytes = fetch_cfg.max_pdf_bytes
+                    if len(body) > max_bytes:
                         return FetchedPage(url=url, text="", ok=False, error="page too large")
-                ctype = resp.headers.get("content-type", "").lower()
                 encoding = resp.encoding or "utf-8"
-        if "pdf" in ctype or url.lower().endswith(".pdf"):
-            text = await _parse(_extract_pdf, bytes(body))
-        else:
-            text = await _parse(trafilatura.extract, body.decode(encoding, errors="replace"))
+        if is_pdf:
+            pages = await _parse(
+                _extract_pdf_pages, bytes(body), timeout=fetch_cfg.pdf_parse_timeout_s
+            )
+            text = _format_pdf_text(pages).strip()
+            if not text:
+                return FetchedPage(
+                    url=url,
+                    text="",
+                    ok=False,
+                    error="PDF has no extractable text (likely scanned images)",
+                )
+            return FetchedPage(url=url, text=text, ok=True, pages=pages)
+        text = await _parse(
+            trafilatura.extract,
+            body.decode(encoding, errors="replace"),
+            timeout=fetch_cfg.parse_timeout_s,
+        )
         text = (text or "").strip()
         if not text:
             return FetchedPage(url=url, text="", ok=False, error="retryable:no extractable content")

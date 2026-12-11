@@ -22,7 +22,7 @@ from trading_r1.contract.units import Code, Count, Text
 from trading_r1.state.runtime_config import runtime_config
 from trading_r1.tools.web.cache import FetchCache
 from trading_r1.tools.web.search_engines import DdgsEngine, SearchEngine
-from trading_r1.tools.web.visit_fetch import Fetcher
+from trading_r1.tools.web.visit_fetch import Fetcher, is_pdf_url
 
 _DEFAULT_MAX_RESULTS = 8
 _OVERFETCH_FACTOR = 2  # pull ~2× candidates so validation can drop the unfetchable
@@ -84,10 +84,16 @@ async def _validate(candidates: list[dict], validator: Fetcher, cache: FetchCach
     sem = asyncio.Semaphore(runtime_config().fetch.validate_concurrency)
 
     async def check(c: dict) -> dict | None:
+        # Skip quick pre-flight GETs on PDF URLs: annual and regulator reports are often slow
+        # or large and should be fetched by `visit` with its full PDF timeout and size budget.
+        if is_pdf_url(c["url"]):
+            return c
         async with sem:
             page = await validator(c["url"])
         if page.ok and len(page.text) >= _MIN_CHARS:
             cache.set_content(c["url"], page.text)  # warm: visit becomes a cache hit
+            if page.pages:
+                cache.set_pages(c["url"], page.pages)
             return c
         return None
 

@@ -601,6 +601,47 @@ class DossierRequest(BaseModel):
     force_refresh: bool = False
 
 
+class DeepDiveCacheRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    symbol: Symbol
+
+
+class DeepDiveCacheOutput(Output):
+    model_config = rendered(
+        then="If available=true, reuse the cached memo sections instead of redoing old "
+        "multi-year research or re-reading archived PDFs; inspect only material new_events_since, "
+        "recompute live price, FX, EV bridge, multiples, and valuation with calc, and cite "
+        "sources using their numeric [N] citation column (never internal [eN] IDs). "
+        "If available=false, run a fresh bist-deep-dive."
+    )
+
+    symbol: str
+    entity: Annotated[Row | None, hint(fields=("canonical_key", "name", "ticker", "sector"))] = None
+    available: bool
+    version: int | None = None
+    build_mode: str | None = None
+    as_of_period: str | None = None
+    as_of_commit_seq: int | None = None
+    built_at: str | None = None
+    last_full_built_at: str | None = None
+    verified: bool | None = None
+    model: str | None = None
+    memo: str | None = None
+    sections: Annotated[Row | None, hint(hidden=True)] = None
+    sources: Annotated[
+        list[Annotated[Row, hint(fields=("citation", "title", "url"))]],
+        hint(rows=80),
+    ] = Field(default_factory=list)
+    new_events_since: Annotated[
+        list[
+            Annotated[Row, hint(fields=("title", "summary", "event_at", "event_kind", "citation"))]
+        ],
+        hint(rows=12),
+    ] = Field(default_factory=list)
+    source_revisions: Annotated[list[Row], hint(hidden=True)] = Field(default_factory=list)
+
+
 class NewsRadarRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -782,6 +823,79 @@ async def _news_radar(req: NewsRadarRequest) -> Result:
     return Result(view, Provenance(source="News radar", subject=req.symbol or req.query or "macro"))
 
 
+def _format_deep_dive_memo(sections: Row | None) -> str | None:
+    if not sections:
+        return None
+    headings = (
+        ("business_and_moat", "Business and Moat"),
+        ("multi_year_history", "Multi-Year History"),
+        ("earnings_quality_and_payout", "Earnings Quality and Payout"),
+        ("structural_bear_case", "Structural Bear Case"),
+    )
+    parts: list[str] = []
+    for key, label in headings:
+        if text := str(sections.get(key) or "").strip():
+            parts.append(f"## {label}\n{text}")
+    triggers = sections.get("watch_triggers")
+    if isinstance(triggers, list) and triggers:
+        lines = ["## Watch Triggers"]
+        for item in triggers:
+            if not isinstance(item, dict):
+                continue
+            date = str(item.get("expected_date") or "").strip()
+            confirm = str(item.get("confirm") or "").strip()
+            brk = str(item.get("break") or "").strip()
+            lines.append(f"- {date}: confirm={confirm} | break={brk}")
+        if len(lines) > 1:
+            parts.append("\n".join(lines))
+    return "\n\n".join(parts) or None
+
+
+async def _deep_dive_cache(req: DeepDiveCacheRequest) -> Result:
+    raw = await _port().read_bist_deep_dive(req.symbol)
+    view = DeepDiveCacheOutput.model_validate(raw)
+    _cite_revisions(view.source_revisions)
+    rev_cites = {
+        str(rev["id"]): rev["citation"]
+        for rev in view.source_revisions
+        if rev.get("id") is not None and rev.get("citation") is not None
+    }
+    sources = [dict(src) for src in view.sources]
+    for src in sources:
+        url = str(src.get("url") or "").strip()
+        if not url:
+            continue
+        title = str(src.get("title") or url)
+        rev_id = src.get("source_revision_id")
+        src["citation"] = cite_source(
+            url,
+            title,
+            title,
+            wiki_source_revision_id=str(rev_id) if rev_id is not None else None,
+        )
+    new_events = [dict(ev) for ev in view.new_events_since]
+    for ev in new_events:
+        for rev_id in ev.get("source_revision_ids") or ():
+            if (citation := rev_cites.get(str(rev_id))) is not None:
+                ev["citation"] = citation
+                break
+    view = view.model_copy(
+        update={
+            "memo": _format_deep_dive_memo(view.sections),
+            "sources": sources,
+            "new_events_since": new_events,
+        }
+    )
+    return Result(
+        view,
+        Provenance(
+            source="BIST structural deep-dive cache",
+            subject=view.symbol,
+            as_of=view.built_at,
+        ),
+    )
+
+
 def _cite_revisions(revisions: list[Row]) -> None:
     for source in revisions:
         url = source.get("url")
@@ -812,6 +926,20 @@ WIKI_SPECS = (
         request_schema=DossierRequest,
         output=DossierOutput,
         handler=_dossier,
+    ),
+    ToolSpec(
+        name="data_market_bist_deep_dive",
+        display_name="data.market.bist_deep_dive",
+        tier="deferred",
+        result_kind="data",
+        description="Read the cached price-free structural deep-dive memo for a BIST company "
+        "(business mechanics, physical moat, multi-year history, footnote earnings-quality "
+        "checks, external structural bear case, watch triggers, pinned sources, and new KAP "
+        "events since the last update). Use before redoing full multi-year research; always "
+        "recompute live price, FX, EV bridge, and valuation fresh.",
+        request_schema=DeepDiveCacheRequest,
+        output=DeepDiveCacheOutput,
+        handler=_deep_dive_cache,
     ),
     ToolSpec(
         name="data_market_news_radar",

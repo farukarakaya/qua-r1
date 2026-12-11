@@ -33,6 +33,7 @@ from trading_r1.runtime.model_call import CONTEXT_FULL, ContextFull, Purpose, Tr
 from trading_r1.runtime.prompts import GROUNDING_REVIEW_PROMPT, VERIFY_PROMPT, WRAP_UP_PROMPT
 from trading_r1.runtime.run_state import EventCallback, RunState, Termination, harness_note
 from trading_r1.runtime.session import recorder
+from trading_r1.runtime.sources import active_source_lines
 from trading_r1.runtime.tool_registry import ToolRegistry, ToolSessionState
 
 if TYPE_CHECKING:
@@ -41,6 +42,12 @@ if TYPE_CHECKING:
 _LOG = logging.getLogger(__name__)
 
 _UI_RESULT_BUDGET = 600  # chars of a data/compute result surfaced to the UI trace
+_EVIDENCE_LOOP_NUDGE_AT = 4
+_EVIDENCE_LOOP_NOTE = (
+    "You have called `evidence` in several consecutive rounds without other tool calls. "
+    "Stop reloading old records one by one: use figures already gathered or reference them "
+    "with `prev:<id>.<path>` in `calc`, then continue remaining research or write the report."
+)
 # The argument that names what a data call is about, in the order the tools use them.
 _SUBJECT_ARGS = ("symbol", "symbols", "series", "category", "query", "date")
 _TOOL_BARRIERS = {
@@ -120,6 +127,7 @@ class Run:
         self.emit = emit
         self.recording = recorder.current()
         self.checkpoint = self.recording.load_checkpoint() if self.recording else None
+        self._consecutive_evidence_rounds = 0
 
     def _tool_limit_reached(self) -> bool:
         limit = self.cfg.limits.max_tool_calls
@@ -318,6 +326,15 @@ class Run:
             )
             if self.recording is not None:
                 self.recording.save_checkpoint(self.checkpoint)
+        if work and all(tc.name == "evidence" for tc in work):
+            self._consecutive_evidence_rounds += 1
+            if self._consecutive_evidence_rounds == _EVIDENCE_LOOP_NUDGE_AT or (
+                self._consecutive_evidence_rounds > _EVIDENCE_LOOP_NUDGE_AT
+                and (self._consecutive_evidence_rounds - _EVIDENCE_LOOP_NUDGE_AT) % 3 == 0
+            ):
+                state.messages.append(harness_note(_EVIDENCE_LOOP_NOTE))
+        else:
+            self._consecutive_evidence_rounds = 0
 
     def _has_unresolved_refs(self, tc: ToolCall) -> bool:
         spec = self.registry.get(tc.name)
@@ -467,7 +484,12 @@ class Run:
             else Termination.TIMEOUT
         )
         self.send(events.Phase(label="report"))
-        prompt = harness_note(WRAP_UP_PROMPT)
+        wrap_text = WRAP_UP_PROMPT
+        if source_lines := active_source_lines():
+            wrap_text += "\n\nNumbered sources available for [N] citations:\n" + "\n".join(
+                source_lines
+            )
+        prompt = harness_note(wrap_text)
         try:
             response = await self.agent.caller.turn(
                 [*self.model_messages(), prompt], None, purpose=Purpose.FINAL, keep_recent=0

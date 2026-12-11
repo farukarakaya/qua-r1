@@ -77,3 +77,18 @@ class ReferenceValidationTests(TestCase):
         self.assertEqual(text.split("\n\n")[0], "Report [75, 77]. Ignore and. Orphans. Mixed [80].")
         self.assertEqual(stats["cited_indices"], [75, 77, 80])
         self.assertEqual(stats["n_orphans_stripped"], 4)
+
+    def test_leaked_evidence_tags_resolve_single_source_and_strip_unmapped(self) -> None:
+        sources = [
+            Citation(1, "https://example.com/filing", "9M26 Filing", record="e79"),
+            Citation(2, "https://example.com/a", "Dossier A", record="e27"),
+            Citation(3, "https://example.com/b", "Dossier B", record="e27"),
+        ]
+        body = "Margin was 9.1% [e79]. EV is $1.6bn [e87]. Dossier [e27]. Code `[e79]`."
+        text, stats = validate_and_append_references(body, sources)
+        self.assertEqual(
+            text.split("\n\n")[0],
+            "Margin was 9.1% [1]. EV is $1.6bn. Dossier. Code `[e79]`.",
+        )
+        self.assertEqual(stats["cited_indices"], [1])
+        self.assertIn("- [1] [9M26 Filing](https://example.com/filing)", text)

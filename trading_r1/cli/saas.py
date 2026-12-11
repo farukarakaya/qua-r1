@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import signal
 import sys
 import threading
@@ -112,6 +113,47 @@ def _cmd_dev(args: argparse.Namespace, cfg: HostedConfig) -> int:
     return 0
 
 
+def _cmd_deep_dive(args: argparse.Namespace, cfg: HostedConfig) -> int:
+    url = cfg.effective_worker_url()
+    if not url:
+        print("Error: QUA_SAAS_DATABASE_URL is required.", file=sys.stderr)
+        return 2
+    from sqlalchemy.pool import NullPool
+
+    from trading_r1.saas.db import create_hosted_async_engine
+    from trading_r1.saas.wiki.deep_dives import CompanyDeepDiveBuilder
+
+    force_mode = "full" if args.full else ("delta" if args.delta else None)
+
+    async def _run() -> int:
+        db = create_hosted_async_engine(url, poolclass=NullPool)
+        try:
+            builder = CompanyDeepDiveBuilder(
+                db,
+                model_profile=args.profile or cfg.wiki_deep_dive_model_profile or cfg.model_profile,
+                reader_profile=cfg.reader_profile,
+                enable_istfin=cfg.enable_istfin,
+                allowed_tools=cfg.allowed_tools,
+                provider_credentials=cfg.provider_credentials,
+                full_rebuild_days=cfg.wiki_deep_dive_full_rebuild_days,
+            )
+            failed = 0
+            for sym in args.symbols:
+                res = await builder.build(sym, force_mode=force_mode)
+                print(
+                    f"{res.symbol}: status={res.status} mode={res.mode} "
+                    f"version={res.version} period={res.as_of_period} "
+                    f"seq={res.as_of_commit_seq}" + (f" error={res.error}" if res.error else "")
+                )
+                if res.status == "failed":
+                    failed += 1
+            return 1 if failed else 0
+        finally:
+            await db.dispose()
+
+    return asyncio.run(_run())
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="trading-r1 saas", description="Qua multi-tenant SaaS tools")
     ap.add_argument(
@@ -153,6 +195,15 @@ def main(argv: list[str]) -> int:
     p_dev.add_argument("--host", default=None)
     p_dev.add_argument("--port", type=int, default=None)
 
+    p_dd = sub.add_parser(
+        "deep-dive", help="Build or delta-update cached structural BIST deep dives"
+    )
+    p_dd.add_argument("symbols", nargs="+", help="One or more BIST symbols, e.g. ENKAI NTGAZ")
+    mode_grp = p_dd.add_mutually_exclusive_group()
+    mode_grp.add_argument("--full", action="store_true", help="Force a clean-slate full rebuild")
+    mode_grp.add_argument("--delta", action="store_true", help="Force an incremental delta update")
+    p_dd.add_argument("--profile", default=None, help="Optional model profile override")
+
     args = ap.parse_args(argv)
     try:
         env_map = load_env_map(args.env_file, config_file=args.config)
@@ -178,5 +229,6 @@ def main(argv: list[str]) -> int:
         "api": _cmd_api,
         "worker": _cmd_worker,
         "dev": _cmd_dev,
+        "deep-dive": _cmd_deep_dive,
     }
     return handlers[args.command](args, cfg)

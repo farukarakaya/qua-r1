@@ -77,6 +77,30 @@ def in_run() -> bool:
     return _active.get() is not None
 
 
+def active_source_lines(limit: int = 80) -> list[str]:
+    """Return formatted `[N] Title - URL` lines for the active bibliography, if any."""
+    bib = _active.get()
+    citations = getattr(bib, "citations", None) if bib is not None else None
+    if not citations:
+        return []
+    lines = [
+        f"- [{c.index}] {c.title} ({c.url})"
+        for c in list(citations)[:limit]
+        if getattr(c, "index", None) is not None and getattr(c, "url", None)
+    ]
+    if len(citations) > limit:
+        lines.append(f"- ... ({len(citations) - limit} more sources)")
+    return lines
+
+
+def register_source_title(url: str, title: str | None) -> None:
+    """Record a human-readable title for ``url`` in the active bibliography cache, if present."""
+    bib = _active.get()
+    setter = getattr(bib, "set_title", None) if bib is not None else None
+    if setter is not None and url and title:
+        setter(url, title)
+
+
 def cite_source(
     url: str,
     title: str | None,

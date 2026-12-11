@@ -29,6 +29,12 @@ from trading_r1.saas.wiki.crawler import (
     crawl_news_feeds,
     run_periodic_bist_fetch,
 )
+from trading_r1.saas.wiki.deep_dives import (
+    CompanyDeepDiveBuilder,
+    DeepDiveBuildResult,
+    DeepDiveMode,
+    decide_deep_dive_mode,
+)
 from trading_r1.saas.wiki.ingestion import IngestionService
 from trading_r1.saas.wiki.radar import CatalystRadarCurator, RadarResult
 from trading_r1.saas.wiki.service import (
@@ -43,6 +49,8 @@ REFRESH_WORKFLOW_NAME = "qua_wiki_refresh_batch"
 NEWS_CRAWL_WORKFLOW_NAME = "qua_wiki_news_crawl"
 PERIODIC_FETCH_WORKFLOW_NAME = "qua_wiki_periodic_fetch"
 RADAR_WORKFLOW_NAME = "qua_wiki_catalyst_radar"
+DEEP_DIVE_WORKFLOW_NAME = "qua_wiki_deep_dive_build"
+DEEP_DIVE_SWEEP_WORKFLOW_NAME = "qua_wiki_deep_dive_sweep"
 
 
 async def enqueue_refresh_batch(
@@ -248,6 +256,114 @@ async def _run_catalyst_radar(config: HostedConfig) -> RadarResult:
             ).curate()
     finally:
         await db.dispose()
+
+
+async def enqueue_deep_dive(
+    client: DBOSClient,
+    queue: str,
+    *,
+    symbol: str,
+    mode: DeepDiveMode | None = None,
+    dedup_key: str,
+) -> None:
+    options: EnqueueOptions = {
+        "workflow_name": DEEP_DIVE_WORKFLOW_NAME,
+        "queue_name": queue,
+        "deduplication_id": dedup_key,
+    }
+    with suppress(DBOSQueueDeduplicatedError):
+        await client.enqueue_async(options, adapters.bist_key(symbol), mode)
+
+
+async def _run_deep_dive_build(
+    config: HostedConfig, symbol: str, force_mode: DeepDiveMode | None = None
+) -> DeepDiveBuildResult:
+    db = create_hosted_async_engine(config.effective_worker_url(), poolclass=NullPool)
+    try:
+        return await CompanyDeepDiveBuilder(
+            db,
+            model_profile=config.wiki_deep_dive_model_profile or config.model_profile,
+            reader_profile=config.reader_profile,
+            enable_istfin=config.enable_istfin,
+            allowed_tools=config.allowed_tools,
+            provider_credentials=config.provider_credentials,
+            full_rebuild_days=config.wiki_deep_dive_full_rebuild_days,
+        ).build(symbol, force_mode=force_mode)
+    finally:
+        await db.dispose()
+
+
+async def _run_deep_dive_sweep(
+    config: HostedConfig, client: DBOSClient | None, as_of: datetime | None = None
+) -> int:
+    if not config.wiki_deep_dive_enabled or not config.wiki_deep_dive_symbols or client is None:
+        return 0
+    now = as_of or utc_now()
+    db = create_hosted_async_engine(config.effective_worker_url(), poolclass=NullPool)
+    queued = 0
+    try:
+        for raw_symbol in config.wiki_deep_dive_symbols:
+            key = adapters.bist_key(raw_symbol)
+            async with db.connect() as conn:
+                _, entity = await query.resolve_entity_key(conn, key)
+                if entity is None:
+                    mode: DeepDiveMode | None = "full"
+                    seq = 0
+                else:
+                    entity_id = entity["id"]
+                    current = await query.read_active_deep_dive(conn, entity_id)
+                    seq = await query.latest_entity_commit_seq(conn, entity_id)
+                    after_seq = int(current["as_of_commit_seq"]) if current else 0
+                    new_events, _ = await query.read_entity_events_since(
+                        conn, entity_id, after_commit_seq=after_seq
+                    )
+                    mode = decide_deep_dive_mode(
+                        current,
+                        new_events,
+                        now=now,
+                        full_rebuild_days=config.wiki_deep_dive_full_rebuild_days,
+                    )
+            if mode is None:
+                continue
+            await enqueue_deep_dive(
+                client,
+                config.wiki_deep_dive_queue,
+                symbol=key,
+                mode=mode,
+                dedup_key=f"deep-dive:{key}:{mode}:{seq}",
+            )
+            queued += 1
+        return queued
+    finally:
+        await db.dispose()
+
+
+def register_deep_dive_workflows(
+    config: HostedConfig, client: DBOSClient | None = None
+) -> tuple[Any, Any]:
+    @DBOS.step(name="qua_wiki_run_deep_dive_build", retries_allowed=True)
+    def run_build_step(symbol: str, force_mode: DeepDiveMode | None = None) -> str:
+        result = asyncio.run(_run_deep_dive_build(config, symbol, force_mode))
+        if result.status == "failed":
+            raise RuntimeError(result.error or f"Deep-dive build failed for {symbol}.")
+        return result.status
+
+    @DBOS.workflow(name=DEEP_DIVE_WORKFLOW_NAME)
+    def deep_dive_build_workflow(symbol: str, force_mode: DeepDiveMode | None = None) -> str:
+        return run_build_step(symbol, force_mode)
+
+    @DBOS.step(name="qua_wiki_run_deep_dive_sweep", retries_allowed=True)
+    def run_sweep_step(scheduled_time: datetime | None = None) -> int:
+        return asyncio.run(_run_deep_dive_sweep(config, client, scheduled_time))
+
+    @DBOS.workflow(name=DEEP_DIVE_SWEEP_WORKFLOW_NAME)
+    def deep_dive_sweep_workflow(
+        scheduled_time: datetime | None = None, context: Any = None
+    ) -> int:
+        del context
+        return run_sweep_step(scheduled_time)
+
+    return deep_dive_build_workflow, deep_dive_sweep_workflow
 
 
 def register_crawl_workflows(

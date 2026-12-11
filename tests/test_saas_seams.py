@@ -299,7 +299,7 @@ class SaasSeamsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(local_names - hosted_names, set())
         self.assertEqual(
             hosted_names - local_names,
-            {"data_market_bist_dossier", "data_market_news_radar"},
+            {"data_market_bist_dossier", "data_market_bist_deep_dive", "data_market_news_radar"},
         )
         run_registry = build_run_registry(
             hosted,

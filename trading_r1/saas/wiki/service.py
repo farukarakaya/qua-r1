@@ -730,3 +730,55 @@ class WikiService(WikiPort):
             as_of=as_of,
             raise_on_error=True,
         )
+
+    async def read_bist_deep_dive(self, symbol: str) -> Row:
+        key = adapters.bist_key(symbol)
+        async with self.worker_db.connect() as conn:
+            _, entity = await wiki_query.resolve_entity_key(conn, key)
+            if entity is None:
+                return {
+                    "symbol": key,
+                    "available": False,
+                    "new_events_since": [],
+                    "source_revisions": [],
+                }
+            entity_id = entity["id"]
+            row = await wiki_query.read_active_deep_dive(conn, entity_id)
+            if row is None:
+                return {
+                    "symbol": key,
+                    "entity": {
+                        "canonical_key": entity["canonical_key"],
+                        "name": entity["name"],
+                        "ticker": entity["ticker"],
+                        "sector": entity["sector"],
+                    },
+                    "available": False,
+                    "new_events_since": [],
+                    "source_revisions": [],
+                }
+            new_events, revisions = await wiki_query.read_entity_events_since(
+                conn, entity_id, after_commit_seq=int(row["as_of_commit_seq"])
+            )
+            return {
+                "symbol": key,
+                "entity": {
+                    "canonical_key": entity["canonical_key"],
+                    "name": entity["name"],
+                    "ticker": entity["ticker"],
+                    "sector": entity["sector"],
+                },
+                "available": True,
+                "version": int(row["version"]),
+                "build_mode": row["build_mode"],
+                "as_of_period": row.get("as_of_period"),
+                "as_of_commit_seq": int(row["as_of_commit_seq"]),
+                "built_at": row["built_at"],
+                "last_full_built_at": row["last_full_built_at"],
+                "verified": bool(row["verified"]),
+                "model": row.get("model"),
+                "sections": row["sections"],
+                "sources": row["sources"],
+                "new_events_since": new_events,
+                "source_revisions": revisions,
+            }

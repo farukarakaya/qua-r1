@@ -541,3 +541,193 @@ async def search_stored_news(
     )
     rows = [dict(row) for row in (await conn.execute(stmt)).mappings()]
     return [_news_article(row) for row in _rank_news(rows, query, limit)]
+
+
+def _serialize_deep_dive(row: Mapping[str, Any]) -> Row:
+    out = dict(row)
+    out["id"] = str(out["id"])
+    out["entity_id"] = str(out["entity_id"])
+    if out.get("superseded_by") is not None:
+        out["superseded_by"] = str(out["superseded_by"])
+    for key in ("built_at", "last_full_built_at"):
+        val = out.get(key)
+        if isinstance(val, datetime):
+            out[key] = (val.astimezone(UTC) if val.tzinfo else val.replace(tzinfo=UTC)).isoformat()
+    return out
+
+
+async def read_active_deep_dive(conn: AsyncConnection, entity_id: UUID) -> Row | None:
+    """Return the active (non-superseded) structural deep-dive row for an entity, or None."""
+    table = db.company_deep_dives
+    row = (
+        (
+            await conn.execute(
+                sa.select(table).where(
+                    table.c.entity_id == entity_id,
+                    table.c.superseded_by.is_(None),
+                )
+            )
+        )
+        .mappings()
+        .first()
+    )
+    return _serialize_deep_dive(row) if row is not None else None
+
+
+async def latest_entity_commit_seq(conn: AsyncConnection, entity_id: UUID) -> int:
+    """Return the highest commit_seq recorded across events and observations for an entity."""
+    ev_seq = await conn.scalar(
+        sa.select(sa.func.coalesce(sa.func.max(db.events.c.commit_seq), 0))
+        .select_from(
+            db.events.join(db.event_entities, db.event_entities.c.event_id == db.events.c.id)
+        )
+        .where(db.event_entities.c.entity_id == entity_id)
+    )
+    obs_seq = await conn.scalar(
+        sa.select(sa.func.coalesce(sa.func.max(db.observations.c.commit_seq), 0)).where(
+            db.observations.c.entity_id == entity_id
+        )
+    )
+    return max(int(ev_seq or 0), int(obs_seq or 0))
+
+
+async def read_entity_events_since(
+    conn: AsyncConnection,
+    entity_id: UUID,
+    *,
+    after_commit_seq: int,
+    limit: int = 25,
+) -> tuple[list[Row], list[Row]]:
+    """Return entity events committed after ``after_commit_seq`` and their source revisions."""
+    stmt = (
+        sa.select(
+            db.events.c.id,
+            db.events.c.event_kind,
+            db.events.c.title,
+            db.events.c.summary,
+            db.events.c.event_at,
+            db.events.c.commit_seq,
+        )
+        .select_from(
+            db.events.join(db.event_entities, db.event_entities.c.event_id == db.events.c.id)
+        )
+        .where(
+            db.event_entities.c.entity_id == entity_id,
+            db.events.c.commit_seq > after_commit_seq,
+        )
+        .order_by(db.events.c.event_at.desc(), db.events.c.commit_seq.desc())
+        .limit(limit)
+    )
+    event_rows = [dict(row) for row in (await conn.execute(stmt)).mappings()]
+    if not event_rows:
+        return [], []
+    event_ids = [row["id"] for row in event_rows]
+    src_stmt = (
+        sa.select(
+            db.event_sources.c.event_id,
+            db.source_revisions.c.id.label("revision_id"),
+            db.source_revisions.c.title,
+            db.source_revisions.c.url,
+            db.source_revisions.c.revision_key,
+            db.source_revisions.c.published_at,
+            db.event_sources.c.is_primary,
+        )
+        .select_from(
+            db.event_sources.join(
+                db.source_revisions,
+                db.source_revisions.c.id == db.event_sources.c.source_revision_id,
+            )
+        )
+        .where(db.event_sources.c.event_id.in_(event_ids))
+        .order_by(db.event_sources.c.is_primary.desc(), db.source_revisions.c.observed_at.desc())
+    )
+    by_event: dict[UUID, list[str]] = {}
+    revisions: dict[str, Row] = {}
+    for link in (await conn.execute(src_stmt)).mappings():
+        rev_id = str(link["revision_id"])
+        by_event.setdefault(link["event_id"], []).append(rev_id)
+        revisions.setdefault(
+            rev_id,
+            {
+                "id": rev_id,
+                "title": link["title"],
+                "url": link["url"],
+                "revision_key": link["revision_key"],
+            },
+        )
+    events_out: list[Row] = []
+    for row in event_rows:
+        at = row["event_at"]
+        if isinstance(at, datetime) and at.tzinfo is not None:
+            at = at.astimezone(UTC)
+        events_out.append(
+            {
+                "id": str(row["id"]),
+                "event_kind": row["event_kind"],
+                "title": row["title"],
+                "summary": row["summary"],
+                "event_at": at.isoformat() if isinstance(at, datetime) else str(at),
+                "commit_seq": int(row["commit_seq"]),
+                "source_revision_ids": by_event.get(row["id"], []),
+            }
+        )
+    return events_out, list(revisions.values())
+
+
+async def write_company_deep_dive(
+    conn: AsyncConnection,
+    *,
+    entity_id: UUID,
+    build_mode: str,
+    as_of_period: str | None,
+    as_of_commit_seq: int,
+    sections: dict[str, Any],
+    sources: list[dict[str, Any]],
+    model: str | None,
+    verified: bool,
+    now: datetime,
+) -> Row:
+    """Insert a new active deep-dive version and supersede any prior active row."""
+    from uuid import uuid4
+
+    table = db.company_deep_dives
+    prev = (
+        (
+            await conn.execute(
+                sa.select(table)
+                .where(table.c.entity_id == entity_id, table.c.superseded_by.is_(None))
+                .with_for_update()
+            )
+        )
+        .mappings()
+        .first()
+    )
+    new_id = uuid4()
+    version = int(prev["version"]) + 1 if prev is not None else 1
+    last_full = now if build_mode == "full" or prev is None else prev["last_full_built_at"]
+    if prev is not None:
+        # Temporarily point prev at itself to free the partial unique index before inserting new_id.
+        await conn.execute(
+            sa.update(table).where(table.c.id == prev["id"]).values(superseded_by=prev["id"])
+        )
+    row_values = {
+        "id": new_id,
+        "entity_id": entity_id,
+        "version": version,
+        "build_mode": build_mode,
+        "as_of_period": as_of_period,
+        "as_of_commit_seq": as_of_commit_seq,
+        "sections": sections,
+        "sources": sources,
+        "model": model,
+        "verified": verified,
+        "built_at": now,
+        "last_full_built_at": last_full,
+        "superseded_by": None,
+    }
+    await conn.execute(sa.insert(table).values(row_values))
+    if prev is not None:
+        await conn.execute(
+            sa.update(table).where(table.c.id == prev["id"]).values(superseded_by=new_id)
+        )
+    return _serialize_deep_dive(row_values)

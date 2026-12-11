@@ -27,6 +27,8 @@ class WikiPort(Protocol):
         self, symbol: str, *, force_refresh: bool = False
     ) -> dict[str, Any]: ...
 
+    async def read_bist_deep_dive(self, symbol: str) -> dict[str, Any]: ...
+
     async def search_news_radar(
         self,
         *,

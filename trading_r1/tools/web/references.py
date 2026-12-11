@@ -41,6 +41,10 @@ _BRACKET_RE = re.compile(
     r"(?:\s*[,;]\s*)?)?"
     r"(?:data:[^\]\n]*)?\](?!\()"
 )
+_EVIDENCE_TAG_RE = re.compile(
+    r"(?P<code>(?<!`)(?P<ticks>`+)(?!`).*?(?<!`)(?P=ticks)(?!`))"
+    r"|(?P<lead>[ \t]*)\[(?P<eids>e\d+(?:\s*,\s*e\d+)*)\](?!\()"
+)
 
 
 def format_references_block(citations: list[Any]) -> str:
@@ -115,8 +119,27 @@ def validate_and_append_references(text: str, citations: list[Any]) -> tuple[str
     are dropped. Returns ``(text, stats)``."""
     body = _without_reference_lists(text).rstrip()
     by_index = {c.index: c for c in citations}
+    by_record: dict[str, list[int]] = {}
+    for c in citations:
+        rec = getattr(c, "record", None)
+        if rec:
+            by_record.setdefault(str(rec), []).append(c.index)
     cited: set[int] = set()
     orphans: set[int] = set()
+
+    def _resolve_evidence_tag(match: re.Match[str]) -> str:
+        if match.group("code"):
+            return match.group("code")
+        resolved: list[int] = []
+        for eid in (part.strip() for part in match.group("eids").split(",")):
+            indices = by_record.get(eid)
+            if indices and len(indices) == 1:
+                resolved.append(indices[0])
+        if not resolved:
+            return ""
+        return f"{match.group('lead')}[{', '.join(map(str, sorted(set(resolved))))}]"
+
+    body = _EVIDENCE_TAG_RE.sub(_resolve_evidence_tag, body)
 
     def _check(match: re.Match[str]) -> str:
         if match.group("code"):

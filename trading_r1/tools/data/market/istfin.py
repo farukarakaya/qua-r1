@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapte
 
 from trading_r1.contract.spec import Output, Provenance, Result, ToolError, ToolSpec, hint
 from trading_r1.contract.units import Code, Day, Multiple, Text
-from trading_r1.runtime.sources import cite_source
+from trading_r1.runtime.sources import cite_source, register_source_title
 from trading_r1.state.credentials import overlay
 from trading_r1.tools.data.bist import bist_ticker, istanbul
 from trading_r1.tools.data.common import Symbol, SymbolList
@@ -194,12 +194,25 @@ class Disclosure(ProviderRow):
     citation: int | None = None
 
 
-def _cite(item: Disclosure) -> None:
+def _normalize(item: Disclosure) -> None:
     item.url = f"https://www.kap.org.tr/tr/Bildirim/{item.id}"
     item.symbols = [
         symbol if symbol.startswith("XIST:") else f"XIST:{symbol}" for symbol in item.symbols
     ]
+
+
+def _cite(item: Disclosure) -> None:
+    _normalize(item)
     item.citation = cite_source(item.url, item.title, item.title or item.url)
+
+
+def _register_attachment_titles(detail: DisclosureDetail) -> None:
+    for att in detail.attachments:
+        if not att.url:
+            continue
+        name = (att.name or "").strip()
+        title = f"{detail.title} - {name}" if name and name not in detail.title else detail.title
+        register_source_title(att.url, title)
 
 
 class IstfinOutput(Output):
@@ -243,7 +256,7 @@ async def fetch_news(req: NewsRequest) -> NewsOutput:
 async def _news(req: NewsRequest) -> Result:
     output = await fetch_news(req)
     for item in output.items:
-        _cite(item)
+        _normalize(item)
     as_of = output.items[0].published_at if output.items else None
     result = Result(output, Provenance(source=_KAP, as_of=as_of))
     if port := current_wiki_port():
@@ -293,6 +306,7 @@ async def _disclosure(req: DisclosureRequest) -> Result:
         if cached is not None:
             output = DisclosureOutput.model_validate(cached)
             _cite(output.disclosure)
+            _register_attachment_titles(output.disclosure)
             return Result(
                 output,
                 Provenance(
@@ -303,6 +317,7 @@ async def _disclosure(req: DisclosureRequest) -> Result:
             )
     detail = await fetch_disclosure(req.disclosure_id)
     _cite(detail)
+    _register_attachment_titles(detail)
     result = Result(
         DisclosureOutput(disclosure=detail),
         Provenance(source=_KAP, subject=f"KAP {detail.id}", as_of=detail.published_at),

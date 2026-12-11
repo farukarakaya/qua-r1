@@ -103,6 +103,55 @@ class IstfinTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(item.url, "https://www.kap.org.tr/tr/Bildirim/823")
         self.assertEqual(r.provenance.as_of, "2025-03-10T21:05:00Z")
 
+    async def test_news_does_not_register_citations_until_disclosure_is_read(self):
+        from trading_r1.runtime.sources import source_scope
+        from trading_r1.tools.web.cache import FetchCache
+
+        def respond(request):
+            if request.url.path == "/v1/news":
+                item = {
+                    "id": 823,
+                    "symbols": ["TEST"],
+                    "type": "FR",
+                    "title": "Financial report",
+                    "publishedAt": "2025-03-10T21:05:00Z",
+                    "isUpdate": False,
+                    "isCorrection": False,
+                }
+                return httpx.Response(200, json={"data": [item], "meta": {}})
+            detail = {
+                "id": 823,
+                "symbols": ["TEST"],
+                "type": "FR",
+                "title": "Financial report",
+                "publishedAt": "2025-03-10T21:05:00Z",
+                "isUpdate": False,
+                "isCorrection": False,
+                "content": [{"type": "text", "label": "Summary", "value": "Body"}],
+                "attachments": [
+                    {
+                        "fileName": "30.09.2026 Finansal Rapor.pdf",
+                        "url": "https://www.kap.org.tr/tr/api/file/download/abc123",
+                    }
+                ],
+            }
+            return httpx.Response(200, json={"data": detail, "meta": {}})
+
+        self.transport(respond)
+        cache = FetchCache()
+        with source_scope(cache):
+            news = await istfin._news(istfin.NewsRequest(symbols=["XIST:TEST"]))
+            self.assertIsNone(news.output.items[0].citation)
+            self.assertEqual(cache.citations, [])
+            opened = await istfin._disclosure(istfin.DisclosureRequest(disclosure_id=823))
+            self.assertEqual(opened.output.disclosure.citation, 1)
+            self.assertEqual(len(cache.citations), 1)
+            self.assertEqual(cache.citations[0].url, "https://www.kap.org.tr/tr/Bildirim/823")
+            self.assertEqual(
+                cache.get_title("https://www.kap.org.tr/tr/api/file/download/abc123"),
+                "Financial report - 30.09.2026 Finansal Rapor.pdf",
+            )
+
     async def test_ratios_keep_reporting_quarter_on_each_day_and_missing_values(self):
         rows = [
             {

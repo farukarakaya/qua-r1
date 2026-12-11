@@ -40,7 +40,9 @@ You extract grounded content from a fetched webpage for a research agent, into t
   "accessible": true if the text is real article/report content; false if it is a \
 paywall, login/bot wall, cookie/consent page, error page, or essentially empty.
   "summary": a faithful, information-dense summary of the page's substantive content \
-(figures, facts, claims), using the page's own numbers. Empty string if not accessible.
+(figures, facts, claims), using the page's own numbers. When [Page N] markers appear \
+(from a PDF), note the page numbers of key tables, notes, or segment disclosures. \
+Empty string if not accessible.
   "evidence": one or two short verbatim quotes that support the key facts. Empty string \
 if not accessible.
 Report only what the page actually states. If it carries no real content (paywall, \

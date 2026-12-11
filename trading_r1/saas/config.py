@@ -38,6 +38,7 @@ DEFAULT_PILOT_TOOLS: tuple[str, ...] = (
     "data.market.istfin_disclosure",
     "data.market.istfin_ratios",
     "data.market.bist_dossier",
+    "data.market.bist_deep_dive",
     "data.market.news_radar",
     "data.macro.turkey",
     "compute.valuation.wacc",
@@ -198,6 +199,13 @@ class HostedConfig(BaseModel):
     wiki_radar_cron: str = "30 9,18 * * 1-5"
     wiki_model_profile: str = "gpt"
     wiki_radar_model_profile: str | None = None
+    wiki_deep_dive_enabled: bool = False
+    wiki_deep_dive_queue: str = "qua_wiki_deep_dive"
+    wiki_deep_dive_concurrency: int = Field(1, ge=1)
+    wiki_deep_dive_symbols: tuple[str, ...] = ()
+    wiki_deep_dive_model_profile: str | None = None
+    wiki_deep_dive_full_rebuild_days: int = Field(365, ge=7)
+    wiki_deep_dive_cron: str = "0 20 * * 1-5"
     executor_id: str = "qua-worker-1"
     cancel_poll_s: float = Field(0.5, gt=0.05)
 
@@ -263,7 +271,7 @@ class HostedConfig(BaseModel):
             env_name = aliases.get(name, f"QUA_SAAS_{name.upper()}")
             if (raw := src.get(env_name)) is None or not raw.strip():
                 continue
-            if name in {"allowed_tools", "wiki_news_feeds"}:
+            if name in {"allowed_tools", "wiki_news_feeds", "wiki_deep_dive_symbols"}:
                 values[name] = [part.strip() for part in raw.split(",") if part.strip()]
             elif name == "static_dir":
                 values[name] = Path(raw.strip()).expanduser()

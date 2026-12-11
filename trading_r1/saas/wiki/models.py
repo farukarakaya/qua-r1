@@ -276,3 +276,34 @@ dataset_cache = sa.Table(
     sa.Column("invalidated_at", sa.DateTime(timezone=True)),
 )
 sa.Index("ix_wiki_dataset_cache_key", dataset_cache.c.canonical_key, dataset_cache.c.dataset)
+
+company_deep_dives = sa.Table(
+    "company_deep_dives",
+    wiki_metadata,
+    sa.Column("id", pg.UUID(as_uuid=True), primary_key=True),
+    sa.Column("entity_id", sa.ForeignKey("wiki.entities.id", ondelete="CASCADE"), nullable=False),
+    sa.Column("version", sa.Integer, nullable=False, server_default=sa.text("1")),
+    sa.Column("build_mode", sa.Text, nullable=False),
+    sa.Column("as_of_period", sa.Text),
+    sa.Column("as_of_commit_seq", sa.BigInteger, nullable=False, server_default=sa.text("0")),
+    sa.Column("sections", pg.JSONB, nullable=False, server_default=sa.text("'{}'::jsonb")),
+    sa.Column("sources", pg.JSONB, nullable=False, server_default=sa.text("'[]'::jsonb")),
+    sa.Column("model", sa.Text),
+    sa.Column("verified", sa.Boolean, nullable=False, server_default=sa.false()),
+    sa.Column("built_at", sa.DateTime(timezone=True), nullable=False),
+    sa.Column("last_full_built_at", sa.DateTime(timezone=True), nullable=False),
+    sa.Column("superseded_by", sa.ForeignKey("wiki.company_deep_dives.id", ondelete="SET NULL")),
+    sa.CheckConstraint("build_mode IN ('full', 'delta')", name="ck_wiki_deep_dives_mode"),
+    sa.CheckConstraint("version >= 1", name="ck_wiki_deep_dives_version"),
+)
+sa.Index(
+    "uq_wiki_company_deep_dives_active",
+    company_deep_dives.c.entity_id,
+    unique=True,
+    postgresql_where=company_deep_dives.c.superseded_by.is_(None),
+)
+sa.Index(
+    "ix_wiki_company_deep_dives_entity_ver",
+    company_deep_dives.c.entity_id,
+    company_deep_dives.c.version,
+)
