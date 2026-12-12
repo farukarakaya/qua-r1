@@ -22,6 +22,7 @@ from trading_r1.saas.db import utc_now
 from trading_r1.saas.wiki import models as db
 from trading_r1.saas.wiki import query
 from trading_r1.state import credentials
+from trading_r1.state import runtime_config as rc_mod
 
 _LOG = logging.getLogger(__name__)
 _ISTANBUL = ZoneInfo("Europe/Istanbul")
@@ -302,7 +303,6 @@ async def _save_success(
     *,
     themes: list[Row],
     catalysts: list[Row],
-    rendered_prompt: str,
     model: str,
     curated_at: datetime,
     last_commit_seq: int,
@@ -312,7 +312,6 @@ async def _save_success(
         id=1,
         active_themes=themes,
         fresh_catalysts=catalysts,
-        rendered_prompt=rendered_prompt,
         model=model,
         curated_at=curated_at,
         last_commit_seq=last_commit_seq,
@@ -324,7 +323,6 @@ async def _save_success(
             set_={
                 "active_themes": insert.excluded.active_themes,
                 "fresh_catalysts": insert.excluded.fresh_catalysts,
-                "rendered_prompt": insert.excluded.rendered_prompt,
                 "model": insert.excluded.model,
                 "curated_at": insert.excluded.curated_at,
                 "last_commit_seq": insert.excluded.last_commit_seq,
@@ -380,9 +378,15 @@ class CatalystRadarCurator:
                 ),
             },
         ]
-        with credentials.scoped(self.provider_credentials or {}):
+        creds = self.provider_credentials or {}
+        runtime_cfg = (
+            rc_mod.load_runtime_config(env=creds)
+            if creds.get("TR1_CONFIG") or creds.get("TR1_RUNTIME_CONFIG")
+            else rc_mod.RuntimeConfig()
+        )
+        with credentials.scoped(creds):
             completion = await provider_for(profile).complete(
-                messages, max_tokens=profile.capped(2400)
+                messages, max_tokens=profile.capped(runtime_cfg.reader.max_tokens)
             )
         if completion.finish_reason == "length":
             raise ValueError("Malformed catalyst radar JSON.")
@@ -413,7 +417,6 @@ class CatalystRadarCurator:
                     conn,
                     themes=themes,
                     catalysts=catalysts,
-                    rendered_prompt=view["rendered_prompt"],
                     model=self.model_profile,
                     curated_at=now,
                     last_commit_seq=last_seq,
@@ -426,7 +429,7 @@ class CatalystRadarCurator:
 
         try:
             payload = await self._ask(candidates, current)
-            themes, catalysts, rendered_prompt = _finalize_radar(
+            themes, catalysts, _ = _finalize_radar(
                 payload, candidates=candidates, current=current, now=now
             )
         except Exception as exc:
@@ -440,7 +443,6 @@ class CatalystRadarCurator:
                 conn,
                 themes=themes,
                 catalysts=catalysts,
-                rendered_prompt=rendered_prompt,
                 model=self.model_profile,
                 curated_at=now,
                 last_commit_seq=newest,

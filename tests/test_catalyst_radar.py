@@ -13,7 +13,7 @@ from trading_r1.assembly import builtin_skill_registry, catalog_tool_registry
 from trading_r1.providers import ModelProfile
 from trading_r1.providers.base import Completion
 from trading_r1.runtime.taxonomy import classify_issues
-from trading_r1.saas.config import DEFAULT_PILOT_TOOLS, DEFAULT_WIKI_NEWS_FEEDS, HostedConfig
+from trading_r1.saas.config import DEFAULT_WIKI_NEWS_FEEDS, HostedConfig
 from trading_r1.saas.engine import EngineRunRequest, HostedResearchEngine
 from trading_r1.saas.wiki import jobs, query, radar
 from trading_r1.saas.wiki.crawler import parse_rss_feed
@@ -275,7 +275,6 @@ class RadarCurationTests(unittest.IsolatedAsyncioTestCase):
         saved = save_success.await_args.kwargs
         self.assertEqual(saved["themes"], [])
         self.assertEqual(saved["catalysts"], [])
-        self.assertEqual(saved["rendered_prompt"], "")
         self.assertEqual(saved["last_commit_seq"], 10)
         self.assertEqual(result.active_themes, 0)
         self.assertEqual(result.fresh_catalysts, 0)
@@ -372,6 +371,7 @@ class RadarCurationTests(unittest.IsolatedAsyncioTestCase):
             self.assertRaisesRegex(ValueError, "Malformed catalyst radar JSON"),
         ):
             await curator._ask([], {})
+        self.assertEqual(provider.complete.await_args.kwargs["max_tokens"], 8192)
 
     def test_finalize_strips_unknown_ids_and_normalizes_status(self):
         payload = {
@@ -526,7 +526,6 @@ class NewsRadarToolTests(unittest.IsolatedAsyncioTestCase):
         spec = registry.get("data_market_news_radar")
         self.assertIsNotNone(spec)
         self.assertEqual(spec.display_name, "data.market.news_radar")
-        self.assertIn("data.market.news_radar", DEFAULT_PILOT_TOOLS)
 
     def test_turkish_folding_ranks_istanbul_isparta_sisecam_and_gida(self):
         rows = [
