@@ -11,7 +11,6 @@ import pandas as pd
 from pydantic import ValidationError
 
 from trading_r1.contract.spec import ToolError
-from trading_r1.host.daemon import copied_environment
 from trading_r1.tools.data import bist
 from trading_r1.tools.data.macro import turkey
 
@@ -172,9 +171,3 @@ class TurkeyMacroTests(unittest.IsolatedAsyncioTestCase):
         for codes in (["tp.example"], ["TP/X"], [""], ["TCMB\n"], ["TP.X"] * 9):
             with self.subTest(codes=codes), self.assertRaises(ValidationError):
                 turkey.TurkeyRequest(evds_codes=codes)
-
-    def test_daemon_copies_configured_evds_key(self):
-        self.assertEqual(
-            copied_environment({"EVDS_API_KEY": "example-key", "UNRELATED_API_KEY": "other"}),
-            {"EVDS_API_KEY": "example-key"},
-        )

@@ -24,16 +24,11 @@ from typing import Any
 
 import httpx
 from openai import AsyncOpenAI
-from openai.types.chat import ChatCompletion, ChatCompletionMessage
-from openai.types.chat.chat_completion import Choice
-from openai.types.chat.chat_completion_message_tool_call import (
-    ChatCompletionMessageToolCall,
-    Function,
-)
+from openai.types.chat import ChatCompletion
 
 from trading_r1 import USER_AGENT
 from trading_r1.providers.adapters import apply_adapter
-from trading_r1.providers.base import DeltaCallback, native_items
+from trading_r1.providers.base import native_items
 from trading_r1.providers.profiles import ModelProfile
 from trading_r1.providers.usage import record_openai
 
@@ -97,20 +92,9 @@ def _native_reasoning(profile: ModelProfile, message: dict[str, Any]) -> str:
     return "".join(parts)
 
 
-def tool_call_extra(tc: Any) -> Any:
-    """The provider's ``extra_content`` on a tool call, whether the SDK surfaced it as a
-    real attribute or parked it in ``model_extra``. Gemini rides a ``thought_signature``
-    here that must round-trip or multi-turn tool calling 400s; absent for other providers."""
-    return getattr(tc, "extra_content", None) or (getattr(tc, "model_extra", None) or {}).get(
-        "extra_content"
-    )
-
-
 def client_for(profile: ModelProfile) -> AsyncOpenAI:
-    """Construct the async OpenAI-compatible client for a profile. A keyless
-    vLLM endpoint gets the conventional ``"EMPTY"`` placeholder. The SDK's own retries are
-    off: the runtime's one recovery policy (`runtime.model_call`) retries. Redirects are
-    off too: a cross-origin redirect would forward the profile's headers and session ID."""
+    """Construct the async OpenAI-compatible client for a profile. Redirects are off so
+    a cross-origin redirect cannot forward headers or session IDs."""
     return AsyncOpenAI(
         api_key=profile.resolve_api_key() or "EMPTY",
         base_url=profile.base_url,
@@ -163,7 +147,6 @@ def build_create_kwargs(
     tools: list[dict[str, Any]] | None = None,
     max_tokens: int,
     response_schema: dict[str, Any] | None = None,
-    stream: bool = False,
 ) -> dict[str, Any]:
     """Assemble the chat-completion kwargs for a profile.
 
@@ -209,11 +192,6 @@ def build_create_kwargs(
             "type": "json_schema",
             "json_schema": {"name": "output", "schema": response_schema, "strict": True},
         }
-    if stream:
-        # the final chunk then carries the token counts (an adapter may drop this for an
-        # endpoint that rejects it)
-        kwargs["stream"] = True
-        kwargs["stream_options"] = {"include_usage": True}
     extra_body = dict(profile.extra_body) if profile.extra_body else {}
     if profile.reasoning_effort is not None:
         extra_body["reasoning_effort"] = profile.reasoning_effort
@@ -248,133 +226,3 @@ async def complete(
             await cl.close()
     record_openai(profile.name, cc)
     return cc
-
-
-async def stream(
-    profile: ModelProfile,
-    messages: list[dict[str, Any]],
-    *,
-    max_tokens: int,
-    tools: list[dict[str, Any]] | None = None,
-    on_delta: DeltaCallback | None = None,
-    client: AsyncOpenAI | None = None,
-) -> ChatCompletion:
-    """Stream one completion, surfacing reasoning/content deltas via ``on_delta``,
-    and return the assembled ``ChatCompletion`` (same shape as :func:`complete`).
-
-    Uses the raw ``create(stream=True)`` iterator: the SDK's beta ``.stream()``
-    auto-parse helper rejects non-``strict`` function tools, and these tools aren't
-    strict. Accumulates content / reasoning
-    / tool-call deltas ourselves and rebuild a ``ChatCompletion`` so every
-    downstream consumer (and the recovery layer's ``length`` check) is identical
-    to the non-streaming path."""
-    kwargs = build_create_kwargs(profile, messages, tools=tools, max_tokens=max_tokens, stream=True)
-    owned = client is None
-    cl = client or client_for(profile)
-
-    content_parts: list[str] = []
-    reasoning_parts: list[str] = []
-    tool_calls: dict[int, dict[str, Any]] = {}
-    finish_reason: str | None = None
-    resp_id = "stream"
-    model_name = profile.model
-    created = 0
-    last_usage = None  # the stream's final chunk, with no choices, carries the counts
-
-    try:
-        async for chunk in await cl.chat.completions.create(**kwargs):
-            resp_id = chunk.id or resp_id
-            model_name = chunk.model or model_name
-            created = chunk.created or created
-            if getattr(chunk, "usage", None):
-                last_usage = chunk
-            if not chunk.choices:
-                continue
-            choice = chunk.choices[0]
-            if choice.finish_reason:
-                finish_reason = choice.finish_reason
-            delta = choice.delta
-            reasoning = getattr(delta, "reasoning", None) or getattr(
-                delta, "reasoning_content", None
-            )
-            if isinstance(reasoning, str) and reasoning:
-                reasoning_parts.append(reasoning)
-                if on_delta is not None:
-                    on_delta("reasoning", reasoning)
-            if delta.content:
-                content_parts.append(delta.content)
-                if on_delta is not None:
-                    on_delta("content", delta.content)
-            for tc in delta.tool_calls or []:
-                acc = tool_calls.setdefault(
-                    tc.index, {"id": "", "name": "", "arguments": "", "extra_content": None}
-                )
-                if tc.id:
-                    acc["id"] = tc.id
-                if tc.function and tc.function.name:
-                    acc["name"] = tc.function.name
-                if tc.function and tc.function.arguments:
-                    acc["arguments"] += tc.function.arguments
-                # Capture the tool-call extra_content (Gemini thought_signature) off the first
-                # delta that carries it, to echo back next turn; see tool_call_extra.
-                if extra := tool_call_extra(tc):
-                    acc["extra_content"] = extra
-    finally:
-        if owned:
-            await cl.close()
-
-    record_openai(profile.name, last_usage)
-    return _assemble_completion(
-        resp_id=resp_id,
-        model=model_name,
-        created=created,
-        content="".join(content_parts),
-        reasoning="".join(reasoning_parts),
-        tool_calls=tool_calls,
-        finish_reason=finish_reason,
-    )
-
-
-def _assemble_completion(
-    *,
-    resp_id: str,
-    model: str,
-    created: int,
-    content: str,
-    reasoning: str,
-    tool_calls: dict[int, dict[str, Any]],
-    finish_reason: str | None,
-) -> ChatCompletion:
-    """Rebuild a ``ChatCompletion`` from accumulated streaming deltas: the same
-    shape ``complete()`` returns, so the loop, recovery, and logging are agnostic
-    to whether the call streamed."""
-    calls = [
-        ChatCompletionMessageToolCall(
-            id=acc["id"] or f"call_{idx}",
-            type="function",
-            function=Function(name=acc["name"], arguments=acc["arguments"]),
-            # preserve the provider's tool-call extra_content (Gemini thought_signature);
-            # the SDK model allows extras, so it lands in model_extra for echo-back.
-            **({"extra_content": acc["extra_content"]} if acc.get("extra_content") else {}),
-        )
-        for idx, acc in sorted(tool_calls.items())
-    ]
-    message = ChatCompletionMessage(
-        role="assistant",
-        content=content or None,
-        tool_calls=calls or None,
-        **({"reasoning_content": reasoning} if reasoning else {}),
-    )
-    choice = Choice(
-        index=0,
-        message=message,
-        # default to "stop" only if the stream ended without a reason
-        finish_reason=finish_reason or "stop",  # type: ignore[arg-type]
-    )
-    return ChatCompletion(
-        id=resp_id,
-        choices=[choice],
-        created=created,
-        model=model,
-        object="chat.completion",
-    )

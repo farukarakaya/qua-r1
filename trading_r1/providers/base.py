@@ -15,14 +15,10 @@ from __future__ import annotations
 
 import json
 from abc import ABC, abstractmethod
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
 from trading_r1.providers.profiles import ModelProfile
-
-# on_delta(kind, text) with kind in {"reasoning", "content"}: the streaming seam.
-DeltaCallback = Callable[[str, str], None]
 
 
 @dataclass(frozen=True)
@@ -153,26 +149,10 @@ class Provider(ABC):
         self.profile = profile
         self.client = client
 
-    def models_request(self) -> tuple[str, dict[str, str]]:
-        """The URL and headers that list the models the endpoint serves (the readiness probe).
-        The default speaks the OpenAI-compatible ``/models`` with a bearer key."""
-        from trading_r1.providers.client import base_url_for, request_headers, set_header
-
-        key = self.profile.resolve_api_key()
-        headers = request_headers(self.profile)
-        if key and key != "EMPTY":
-            set_header(headers, "Authorization", f"Bearer {key}")
-        return base_url_for(self.profile).rstrip("/") + "/models", headers
-
     def is_overflow(self, message: str) -> bool:
         """Whether a 400's message says the prompt exceeds the context window."""
         text = message.lower()
         return any(sig in text for sig in self.overflow_signatures)
-
-    async def context_window(self) -> int | None:
-        """The context window the server reports for the profile's model, or None when it
-        reports none. May raise; the caller treats a failure as no answer."""
-        return None
 
     @abstractmethod
     async def generate(
@@ -181,11 +161,8 @@ class Provider(ABC):
         *,
         tools: list[dict[str, Any]] | None = None,
         max_tokens: int,
-        on_delta: DeltaCallback | None = None,
     ) -> AssistantTurn:
-        """Issue one turn. Streams deltas via ``on_delta`` when given (else a single
-        non-streaming call), and returns the assembled :class:`AssistantTurn`. Tool
-        choice is always the provider default (``auto``)."""
+        """Issue one turn and return the assembled :class:`AssistantTurn`."""
         ...
 
     async def complete(

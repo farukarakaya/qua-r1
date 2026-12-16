@@ -1,8 +1,7 @@
 # Copyright 2026 Tauric Research
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shared helpers for the data tools (equity + market): the instrument fields every price and
-equity tool takes, and the number guard."""
+"""Shared helpers for market and macro data tools."""
 
 from __future__ import annotations
 
@@ -21,10 +20,9 @@ __all__ = [
     "TICKER_MAX_LEN",
     "is_num",
     "months_back",
+    "provenance",
 ]
 
-# Max length for a ticker request field: permissive enough for a Tauric series key
-# (series:us.equity_index.russell_2000); shared so every price tool agrees.
 TICKER_MAX_LEN = 40
 
 
@@ -38,24 +36,39 @@ def _distinct(names: list[str]) -> list[str]:
     return names
 
 
-# One instrument name as the tools use it: `symbols.canonical` on the way in, so a handler (and
-# the cache key and provenance built from it) sees the same spelling the data API does.
 Symbol = Annotated[str, BeforeValidator(_normalize), Field(min_length=1, max_length=TICKER_MAX_LEN)]
-# Several distinct instrument names (the caller bounds the count on the field).
 SymbolList = Annotated[list[Symbol], AfterValidator(_distinct)]
 
 
 def is_num(v: Any) -> bool:
-    """True for a real, non-NaN number: the guard before any arithmetic. ``numbers.Real``
-    covers Python and numpy numerics; bool is excluded."""
+    """True for a real, non-NaN number; bool is excluded."""
     return isinstance(v, numbers.Real) and not isinstance(v, bool) and v == v
 
 
 def months_back(day: dt.date, months: int) -> dt.date:
-    """`months` calendar months before `day`; a month end clamps (1 month before 31 March is
-    28/29 February)."""
+    """Calendar months before ``day``, clamping month ends."""
     index = day.year * 12 + day.month - 1 - months
     year, month = divmod(index, 12)
     return day.replace(
         year=year, month=month + 1, day=min(day.day, calendar.monthrange(year, month + 1)[1])
     )
+
+
+def provenance(
+    *,
+    subject: str | None = None,
+    view: str | None = None,
+    as_of: str | None = None,
+    source: str | None = None,
+) -> dict[str, str]:
+    """Build standard provenance metadata for a data tool result."""
+    out: dict[str, str] = {}
+    if source:
+        out["source"] = source
+    if as_of:
+        out["as_of"] = as_of[:10]
+    if subject:
+        out["subject"] = subject
+    if view:
+        out["view"] = view
+    return out

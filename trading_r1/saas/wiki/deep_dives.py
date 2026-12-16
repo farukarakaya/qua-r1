@@ -130,6 +130,18 @@ def decide_deep_dive_mode(
     return None
 
 
+def _delta_batch(events: list[Row], high_seq: int) -> tuple[list[Row], int]:
+    """Take material events in commit order, keeping each commit indivisible."""
+    batch: list[Row] = []
+    for event in events:
+        if not (_is_annual_filing(event) or _is_material_delta_event(event)):
+            continue
+        if len(batch) >= 25 and event["commit_seq"] != batch[-1]["commit_seq"]:
+            return batch, batch[-1]["commit_seq"]
+        batch.append(event)
+    return batch, high_seq
+
+
 def _extract_json_object(text: str) -> dict[str, Any]:
     raw = text.strip()
     if match := _FENCE_RE.search(raw):
@@ -370,8 +382,8 @@ class CompanyDeepDiveBuilder:
             current = await query.read_active_deep_dive(conn, entity_id)
             high_seq = await query.latest_entity_commit_seq(conn, entity_id)
             after_seq = int(current["as_of_commit_seq"]) if current else 0
-            new_events, _ = await query.read_entity_events_since(
-                conn, entity_id, after_commit_seq=after_seq
+            new_events = await query.read_build_events(
+                conn, entity_id, after_commit_seq=after_seq, through_commit_seq=high_seq
             )
 
         mode = force_mode or decide_deep_dive_mode(
@@ -386,6 +398,10 @@ class CompanyDeepDiveBuilder:
                 as_of_commit_seq=after_seq,
             )
 
+        # Events arriving during research belong to the next build.
+        final_seq = high_seq
+        if mode == "delta":
+            new_events, final_seq = _delta_batch(new_events, high_seq)
         prompt = build_deep_dive_prompt(key, mode=mode, current=current, new_events=new_events)
         runtime_cfg = (
             rc_mod.load_runtime_config(env=self.provider_credentials)
@@ -416,7 +432,6 @@ class CompanyDeepDiveBuilder:
                     policy=RunPolicy.UNATTENDED,
                     use_istfin=self.enable_istfin,
                     use_wiki=True,
-                    allow_istfin_unattended=self.enable_istfin,
                     allowed_tools=self.allowed_tools,
                     skill_registry=builtin_skill_registry(),
                 )
@@ -436,7 +451,6 @@ class CompanyDeepDiveBuilder:
                 now=now,
             )
             async with self.db.begin() as conn:
-                final_seq = max(high_seq, await query.latest_entity_commit_seq(conn, entity_id))
                 stored = await query.write_company_deep_dive(
                     conn,
                     entity_id=entity_id,

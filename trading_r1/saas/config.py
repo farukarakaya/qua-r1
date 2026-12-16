@@ -9,93 +9,15 @@ import os
 import secrets
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Literal
 
 from dotenv import dotenv_values
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from trading_r1.contract.spec import ToolError
 from trading_r1.providers.profiles import load_profiles
 from trading_r1.state import credentials
 from trading_r1.state.config_file import CONFIG_ENV, config_from_env, validation_error
-from trading_r1.state.runtime_config import load_runtime_config
-
-DEFAULT_PILOT_TOOLS: tuple[str, ...] = (
-    "web.search",
-    "web.visit",
-    "web.compose_citations",
-    "core.update_plan",
-    "core.calc",
-    "data.market.prices",
-    "data.market.quotes",
-    "data.market.news",
-    "data.market.foreks_news",
-    "data.market.aligned_prices",
-    "data.market.bist",
-    "data.market.bist_corporate_actions",
-    "data.market.bist_screen",
-    "data.market.bist_sectors",
-    "data.market.istfin_news",
-    "data.market.istfin_disclosure",
-    "data.market.istfin_ratios",
-    "data.market.bist_dossier",
-    "data.market.bist_deep_dive",
-    "data.market.news_radar",
-    "data.macro.turkey",
-    "compute.valuation.wacc",
-    "compute.valuation.dcf",
-    "compute.valuation.dcf_sensitivity",
-    "compute.valuation.comps",
-    "compute.valuation.lbo",
-    "compute.modeling.three_statement",
-    "compute.risk.correlation",
-    "compute.risk.var",
-    "compute.risk.beta",
-    "compute.risk.volatility",
-    "compute.risk.drawdown",
-    "compute.risk.stress",
-    "compute.statistics.descriptive",
-    "compute.statistics.regression",
-    "compute.derivatives.binomial",
-    "compute.derivatives.black_scholes",
-    "compute.derivatives.implied_vol",
-    "compute.derivatives.position_greeks",
-    "compute.fixed_income.bond",
-    "compute.fixed_income.credit_ratios",
-    "compute.fixed_income.credit_spread",
-    "compute.fixed_income.horizon_return",
-    "compute.fixed_income.yield_curve",
-    "compute.portfolio.compare",
-    "compute.portfolio.backtest",
-    "compute.portfolio.decomposition",
-    "compute.portfolio.optimization",
-    "compute.portfolio.performance",
-    "compute.portfolio.rebalance",
-    "compute.portfolio.review",
-    "compute.technical.bollinger",
-    "compute.technical.macd",
-    "compute.technical.momentum",
-    "compute.technical.moving_average",
-    "compute.technical.rsi",
-    "data.equity.comps",
-    "data.equity.corporate_actions",
-    "data.equity.digest",
-    "data.equity.earnings",
-    "data.equity.estimates",
-    "data.equity.filings",
-    "data.equity.fundamentals",
-    "data.equity.ownership",
-    "data.equity.ratios",
-    "data.equity.reference",
-    "data.macro.series",
-    "data.macro.snapshot",
-    "data.market.digest",
-    "data.market.movers",
-    "data.market.positioning",
-    "data.market.rates",
-    "data.market.sectors",
-    "data.market.symbol_search",
-    "data.market.vol_term_structure",
-)
+from trading_r1.state.runtime_config import RuntimeConfig, load_runtime_config
 
 DEFAULT_WIKI_NEWS_FEEDS: tuple[str, ...] = (
     "https://www.foreks.com/rss",
@@ -109,13 +31,28 @@ DEFAULT_WIKI_NEWS_FEEDS: tuple[str, ...] = (
 _CREDENTIAL_KEYS = (
     "OPENAI_API_KEY",
     "OPENAI_BASE_URL",
+    "OPENROUTER_API_KEY",
     "ANTHROPIC_API_KEY",
     "GEMINI_API_KEY",
-    "TAURIC_API_KEY",
     "ISTFIN_API_KEY",
     "EVDS_API_KEY",
+    "GATEWAY_API_KEY",
+    "OPENCODE_API_KEY",
     "QUA_MODEL",
     "QUA_REASONING_EFFORT",
+)
+
+_RETIRED_YAML_KEYS = (
+    "engine_mode",
+    "per_run_token_limit",
+    "wiki_news_fetch_bodies",
+    "wiki_article_model_profile",
+    "wiki_briefs_queue",
+    "wiki_briefs_concurrency",
+    "wiki_brief_model_profile",
+    "wiki_cluster_model_profile",
+    "wiki_news_tier2_enabled",
+    "wiki_platform_daily_token_budget",
 )
 
 
@@ -173,14 +110,13 @@ class HostedConfig(BaseModel):
     firebase_auth_domain: str = ""
     dev_auth_enabled: bool = False
 
-    engine_mode: Literal["research", "stub"] = "research"
     model_profile: str = "gpt"
     reader_profile: str | None = None
     enable_istfin: bool = False
-    allowed_tools: tuple[str, ...] = DEFAULT_PILOT_TOOLS
+    # None enables all registered tools; set an explicit tuple to restrict the run catalog.
+    allowed_tools: tuple[str, ...] | None = None
 
     default_workspace_budget: int = Field(2_000_000, ge=0)
-    per_run_token_limit: int | None = Field(None, ge=1)
     per_run_tool_limit: int = Field(30, ge=1)
     per_run_timeout_s: int = Field(600, ge=5)
     conservative_cancel_cost: int = Field(1_000, ge=0)
@@ -216,6 +152,17 @@ class HostedConfig(BaseModel):
 
     static_dir: Path | None = Field(default_factory=_default_static_dir)
     provider_credentials: dict[str, str] = Field(default_factory=dict, repr=False)
+    runtime_config: RuntimeConfig = Field(default_factory=RuntimeConfig, exclude=True)
+
+    @field_validator("wiki_deep_dive_symbols")
+    @classmethod
+    def normalize_deep_dive_symbols(cls, symbols: tuple[str, ...]) -> tuple[str, ...]:
+        from trading_r1.saas.wiki.adapters import bist_key
+
+        try:
+            return tuple(dict.fromkeys(bist_key(s).removeprefix("XIST:") for s in symbols))
+        except ToolError as exc:
+            raise ValueError(str(exc)) from exc
 
     def effective_migrator_url(self) -> str:
         return self.migrator_database_url or self.database_url
@@ -244,20 +191,9 @@ class HostedConfig(BaseModel):
         references: set[str] = set()
         document = config_from_env(src, references=references)
         src = {**document.get("env", {}), **src}
-        if src.get(CONFIG_ENV):
-            load_runtime_config(env=src)
+        parsed_runtime = load_runtime_config(env=src, document=document)
         values = dict(document.get("saas", {}))
-        # Accept existing YAML files after removing full-article fetching and LLM briefs.
-        for retired in (
-            "wiki_news_fetch_bodies",
-            "wiki_article_model_profile",
-            "wiki_briefs_queue",
-            "wiki_briefs_concurrency",
-            "wiki_brief_model_profile",
-            "wiki_cluster_model_profile",
-            "wiki_news_tier2_enabled",
-            "wiki_platform_daily_token_budget",
-        ):
+        for retired in _RETIRED_YAML_KEYS:
             values.pop(retired, None)
         aliases = {
             "dev_auth_enabled": "QUA_SAAS_DEV_AUTH",
@@ -265,8 +201,7 @@ class HostedConfig(BaseModel):
             "queue_name": "QUA_SAAS_QUEUE",
         }
         for name in cls.model_fields:
-            # This legacy field does not set the hosted per-run workspace quota reservation.
-            if name in {"provider_credentials", "per_run_token_limit"}:
+            if name in {"provider_credentials", "runtime_config"}:
                 continue
             env_name = aliases.get(name, f"QUA_SAAS_{name.upper()}")
             if (raw := src.get(env_name)) is None or not raw.strip():
@@ -276,11 +211,10 @@ class HostedConfig(BaseModel):
             elif name == "static_dir":
                 values[name] = Path(raw.strip()).expanduser()
             else:
-                values[name] = raw.strip().lower() if name == "engine_mode" else raw.strip()
+                values[name] = raw.strip()
         creds = {
             k: v for k, v in src.items() if v and (k in _CREDENTIAL_KEYS or k.startswith("TR1_"))
         }
-        # Background scopes re-read YAML and need its non-SaaS referenced environment values.
         creds.update(
             {
                 name: src[name]
@@ -290,7 +224,7 @@ class HostedConfig(BaseModel):
         )
         if creds.get("TR1_PROVIDERS_CONFIG", "").strip() or creds.get(CONFIG_ENV):
             with credentials.scoped(creds):
-                profiles = load_profiles(env=src)
+                profiles = load_profiles(env=src, document=document)
             for profile in profiles.values():
                 if profile.api_key_env and (key := src.get(profile.api_key_env)):
                     creds[profile.api_key_env] = key
@@ -302,4 +236,6 @@ class HostedConfig(BaseModel):
             **configured.provider_credentials,
             **{k: v for k, v in creds.items() if v},
         }
-        return configured.model_copy(update={"provider_credentials": merged_creds})
+        return configured.model_copy(
+            update={"provider_credentials": merged_creds, "runtime_config": parsed_runtime}
+        )

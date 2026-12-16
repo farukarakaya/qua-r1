@@ -22,7 +22,6 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 from trading_r1.saas.db import utc_now
 from trading_r1.saas.wiki import models as db
-from trading_r1.saas.wiki.commits import _lock_commit_counter, allocate_commit_seq
 
 type SourceKey = tuple[str, str, str, str]
 type Row = dict[str, Any]
@@ -38,12 +37,10 @@ class EntityInput:
     name: str
     exchange: str | None = None
     ticker: str | None = None
-    isin: str | None = None
     currency: str | None = None
     sector: str | None = None
     financial_group: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
-    aliases: tuple[tuple[str, str], ...] = ()
     merge_existing: bool = False
 
 
@@ -64,7 +61,6 @@ class SourceRevisionInput:
     excerpt: str | None = None
     is_update: bool = False
     is_correction: bool = False
-    supersedes: SourceKey | None = None
     disclosure_type: str | None = None
     entity_keys: tuple[str, ...] = ()
 
@@ -87,7 +83,6 @@ class ObservationInput:
     inapplicable_reason: str | None = None
     period_start: date | None = None
     currency: str | None = None
-    derived_from: list[str] | None = None
     published_at: datetime | None = None
     observed_at: datetime | None = None
 
@@ -118,19 +113,7 @@ class EventInput:
     event_id: UUID | None = None
     observed_at: datetime | None = None
     confidence: Decimal = Decimal("1.00")
-    grouping_tier: str = "deterministic"
     disclosure_type: str | None = None
-    major_corporate_event: bool = False
-    material_risk: bool = False
-
-
-@dataclass(frozen=True, kw_only=True)
-class UniverseMembershipInput:
-    universe_key: str
-    member_key: str
-    effective_from: date
-    source_key: SourceKey
-    effective_to: date | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -141,7 +124,6 @@ class CoverageWindow:
     covered_from: datetime | None = None
     covered_through: datetime | None = None
     cursor_state: dict[str, Any] | None = None
-    scope_params: dict[str, Any] | None = None
     error_code: str | None = None
     error_message: str | None = None
 
@@ -155,7 +137,6 @@ class IngestBatch:
     source_revisions: tuple[SourceRevisionInput, ...] = ()
     observations: tuple[ObservationInput, ...] = ()
     events: tuple[EventInput, ...] = ()
-    universe_memberships: tuple[UniverseMembershipInput, ...] = ()
     checked_at: datetime | None = None
 
 
@@ -172,7 +153,7 @@ class IngestResult:
 @dataclass
 class _Changes:
     rows: dict[sa.Table, list[Row]] = field(default_factory=lambda: defaultdict(list))
-    observations: list[tuple[Row, UUID | None]] = field(default_factory=list)
+    observations: list[Row] = field(default_factory=list)
     invalidations: set[tuple[str, str, str]] = field(default_factory=set)
     dataset_invalidations: set[tuple[str, str]] = field(default_factory=set)
     cache_invalidations: set[tuple[str, str, str]] = field(default_factory=set)
@@ -223,7 +204,6 @@ async def _plan_entities(
         set(inputs)
         | {o.entity_key for o in batch.observations}
         | {e.entity_key for event in batch.events for e in event.entities}
-        | {key for m in batch.universe_memberships for key in (m.universe_key, m.member_key)}
         | {key for source in batch.source_revisions for key in source.entity_keys}
     )
     lookup = keys | {batch.coverage.subject_key} if batch.source_revisions else keys
@@ -235,7 +215,6 @@ async def _plan_entities(
         raise ValueError(f"Unknown wiki entities: {', '.join(sorted(missing))}")
 
     ids = {key: row["id"] for key, row in known.items()}
-    aliases: dict[tuple[str, str], UUID] = {}
     for key, item in inputs.items():
         prior = known.get(key)
         entity_id = ids.setdefault(key, uuid.uuid4())
@@ -243,7 +222,6 @@ async def _plan_entities(
             "entity_kind": item.entity_kind,
             "exchange": item.exchange,
             "ticker": item.ticker,
-            "isin": item.isin,
             "name": item.name,
             "currency": item.currency,
             "sector": item.sector,
@@ -251,7 +229,7 @@ async def _plan_entities(
             "metadata": item.metadata,
         }
         if prior is not None and item.merge_existing:
-            for field in ("isin", "sector", "financial_group"):
+            for field in ("sector", "financial_group"):
                 if values[field] is None:
                     values[field] = prior[field]
             if item.name == item.ticker:
@@ -268,20 +246,6 @@ async def _plan_entities(
                     created_at=prior["created_at"] if prior is not None else at,
                 )
             )
-        for alias in item.aliases:
-            if aliases.setdefault(alias, entity_id) != entity_id:
-                raise ValueError(f"Wiki alias has multiple entities: {alias!r}")
-
-    alias_keys = ("alias_kind", "alias_value")
-    existing = {
-        _key(row, alias_keys): row["entity_id"]
-        for row in await _load(conn, db.entity_aliases, alias_keys, set(aliases))
-    }
-    changes.rows[db.entity_aliases] = [
-        {"alias_kind": kind, "alias_value": value, "entity_id": entity_id}
-        for (kind, value), entity_id in aliases.items()
-        if existing.get((kind, value)) != entity_id
-    ]
     return ids
 
 
@@ -293,8 +257,6 @@ async def _plan_sources(
         set(inputs)
         | {o.source_key for o in batch.observations}
         | {s.source_key for event in batch.events for s in event.sources}
-        | {m.source_key for m in batch.universe_memberships}
-        | {s.supersedes for s in inputs.values() if s.supersedes is not None}
     )
     known: dict[SourceKey, Mapping[str, Any]] = {
         _key(row, _SOURCE_KEY): row
@@ -317,7 +279,7 @@ async def _plan_sources(
         rows = await conn.execute(
             sa.select(*columns, db.source_revisions.c.id)
             .where(sa.tuple_(*columns).in_(new_filings))
-            .distinct(*columns)
+            .ext(pg.distinct_on(*columns))
             .order_by(*columns, db.source_revisions.c.commit_seq.desc(), db.source_revisions.c.id)
         )
         latest = {_key(row, source_identity): row["id"] for row in rows.mappings()}
@@ -342,9 +304,7 @@ async def _plan_sources(
             excerpt=item.excerpt if item.retention_mode == "metadata_excerpt" else None,
             is_update=item.is_update,
             is_correction=item.is_correction,
-            supersedes_revision_id=(
-                changes.source_ids[item.supersedes] if item.supersedes else prior
-            ),
+            supersedes_revision_id=prior,
         )
         if item.source_kind == "kap_disclosure":
             _flag_kap_disclosure_cache(changes, item, prior_exists=prior is not None)
@@ -377,7 +337,6 @@ async def _plan_observations(
                 unit=item.unit,
                 currency=item.currency,
                 source_revision_id=sources[item.source_key]["id"],
-                derived_from=item.derived_from,
                 published_at=item.published_at or sources[item.source_key]["published_at"],
                 observed_at=item.observed_at or at,
             ),
@@ -386,14 +345,10 @@ async def _plan_observations(
         for item in batch.observations
     ]
     keys = {_key(row, db.OBSERVATION_KEY) for row, _ in candidates}
-    current_rows: dict[tuple[Any, ...], Mapping[str, Any]] = {}
-    historical_signatures: dict[tuple[Any, ...], set[tuple[Any, ...]]] = defaultdict(set)
-    for row in await _load(conn, db.observations, db.OBSERVATION_KEY, keys):
-        key = _key(row, db.OBSERVATION_KEY)
-        if row["superseded_by"] is None:
-            current_rows[key] = row
-        else:
-            historical_signatures[key].add(_key(row, _OBSERVATION_VALUE))
+    current_rows = {
+        _key(row, db.OBSERVATION_KEY): row
+        for row in await _load(conn, db.observations, db.OBSERVATION_KEY, keys)
+    }
 
     candidate_source_ids = {values["source_revision_id"] for values, _ in candidates}
     superseded_source_ids = {
@@ -426,84 +381,17 @@ async def _plan_observations(
                 and values["published_at"] < current_row["published_at"]
             )
             superseded_source = values["source_revision_id"] in superseded_source_ids
-            replayed_signature = signature in historical_signatures[key]
-            older_or_same_observation = values["observed_at"] <= current_row["observed_at"]
-            if (
-                (older_publication and not is_correction)
-                or (superseded_source and not is_correction)
-                or (
-                    replayed_signature
-                    and (
-                        batch.actor_kind == "backfill"
-                        or (not is_correction and older_or_same_observation)
-                    )
-                )
-            ):
+            if (older_publication or superseded_source) and not is_correction:
                 continue
-            historical_signatures[key].add(_key(current_row, _OBSERVATION_VALUE))
-            old_id = current_row["id"]
+            row_id = current_row["id"]
         else:
-            old_id = None
+            row_id = uuid.uuid4()
 
-        new_id = uuid.uuid4()
-        current_rows[key] = dict(values, id=new_id)
-        changes.observations.append((dict(values, id=new_id), old_id))
+        row_values = dict(values, id=row_id)
+        current_rows[key] = row_values
+        changes.observations.append(row_values)
         if batch.coverage.data_family == "daily_prices":
             changes.invalidations.add(("istfin", "daily_ratios", batch.coverage.subject_key))
-
-
-async def _plan_memberships(
-    conn: AsyncConnection,
-    batch: IngestBatch,
-    changes: _Changes,
-    ids: dict[str, UUID],
-    sources: dict[SourceKey, Mapping[str, Any]],
-) -> None:
-    key_fields = ("universe_entity_id", "member_entity_id", "effective_from")
-    inputs = {
-        (ids[m.universe_key], ids[m.member_key], m.effective_from): m
-        for m in batch.universe_memberships
-    }
-    known = {
-        _key(row, key_fields): row
-        for row in await _load(conn, db.universe_memberships, key_fields, set(inputs))
-    }
-    # A roster refresh holds the universe lock. The same constituent set can recur.
-    previous_sources = {
-        row["id"]: row["commit_seq"]
-        for row in await _load(
-            conn,
-            db.source_revisions,
-            ("id",),
-            {
-                (row["source_revision_id"],)
-                for key, row in known.items()
-                if row["effective_to"] != inputs[key].effective_to
-                and inputs[key].source_key[1] != "index_roster"
-                and "commit_seq" in sources[inputs[key].source_key]
-            },
-        )
-    }
-    for key, item in inputs.items():
-        prior = known.get(key)
-        source = sources[item.source_key]
-        if prior is not None and (
-            prior["effective_to"] == item.effective_to
-            or (
-                "commit_seq" in source
-                and item.source_key[1] != "index_roster"
-                and source["commit_seq"] < previous_sources[prior["source_revision_id"]]
-            )
-        ):
-            continue
-        changes.rows[db.universe_memberships].append(
-            dict(
-                zip(key_fields, key, strict=True),
-                effective_to=item.effective_to,
-                source_revision_id=source["id"],
-                id=prior["id"] if prior is not None else uuid.uuid4(),
-            )
-        )
 
 
 def _event_id(item: EventInput) -> UUID:
@@ -536,12 +424,10 @@ def _flag_kap_disclosure_cache(
 def _flag_disclosure(
     changes: _Changes,
     subjects: dict[str, UUID],
-    basis: str,
     disclosure_types: set[str],
     correction: bool,
 ) -> None:
-    del basis
-    for key, _entity_id in subjects.items():
+    for key in subjects:
         if "FR" in disclosure_types or correction:
             changes.invalidations.update(
                 (("borsapy", "financial_statements", key), ("istfin", "daily_ratios", key))
@@ -646,7 +532,6 @@ async def _plan_events(
             summary=item.summary,
             event_at=item.event_at,
             confidence=item.confidence,
-            grouping_tier=item.grouping_tier,
         )
         # Supporting news belongs to the event without replacing the filing's facts.
         supporting_news = item.primary_filing_key and item.event_kind == "news"
@@ -658,7 +543,6 @@ async def _plan_events(
                 values,
                 id=event_id,
                 observed_at=item.observed_at or at,
-                cluster_reviewed_seq=prior["cluster_reviewed_seq"] if prior is not None else None,
             )
         elif link_changed:
             event_rows[event_id] = {
@@ -673,14 +557,6 @@ async def _plan_events(
             for entity_id in entity_ids
             if (event_id, entity_id, "subject") in known_entities
         }
-        basis = _hash(
-            {
-                "event": str(event_id),
-                "title": item.title,
-                "summary": item.summary,
-                "sources": sorted(str(link["source_revision_id"]) for link in incoming_sources),
-            }
-        )
         kap_keys = {
             link.source_key for link in item.sources if link.source_key[1] == "kap_disclosure"
         }
@@ -692,7 +568,7 @@ async def _plan_events(
                 sources[key]["is_correction"] and changes.source_ids[key] in new_sources
                 for key in kap_keys
             )
-            _flag_disclosure(changes, subjects, basis, disclosure_types, correction)
+            _flag_disclosure(changes, subjects, disclosure_types, correction)
 
     changes.rows[db.events] = list(event_rows.values())
     changes.rows[db.event_entities] = list(entity_rows.values())
@@ -704,7 +580,6 @@ async def _plan_batch(conn: AsyncConnection, batch: IngestBatch, at: datetime) -
     ids = await _plan_entities(conn, batch, changes, at)
     sources = await _plan_sources(conn, batch, changes, at)
     await _plan_observations(conn, batch, changes, ids, sources, at)
-    await _plan_memberships(conn, batch, changes, ids, sources)
     await _plan_events(conn, batch, changes, ids, sources, at)
     new_ids = {row["id"] for row in changes.rows[db.source_revisions]}
     for source in batch.source_revisions:
@@ -716,7 +591,6 @@ async def _plan_batch(conn: AsyncConnection, batch: IngestBatch, at: datetime) -
             _flag_disclosure(
                 changes,
                 {key: ids[key] for key in subjects},
-                str(source_id),
                 {source.disclosure_type} if source.disclosure_type else set(),
                 source.is_correction,
             )
@@ -742,9 +616,7 @@ async def _upsert(conn: AsyncConnection, table: sa.Table, rows: list[Row]) -> No
 async def _write_changes(conn: AsyncConnection, changes: _Changes, seq: int) -> None:
     for table in (
         db.entities,
-        db.entity_aliases,
         db.source_revisions,
-        db.universe_memberships,
         db.events,
         db.event_entities,
         db.event_sources,
@@ -759,19 +631,19 @@ async def _write_changes(conn: AsyncConnection, changes: _Changes, seq: int) -> 
         else:
             await _upsert(conn, table, rows)
 
-    for row, old_id in changes.observations:
-        # Insert the successor inactive so both the unique index and immediate FK hold.
+    if changes.observations:
+        deduped = {
+            _key(row, db.OBSERVATION_KEY): dict(row, commit_seq=seq) for row in changes.observations
+        }
+        obs_rows = list(deduped.values())
+        insert = pg.insert(db.observations).values(obs_rows)
+        skip = frozenset({"id", *db.OBSERVATION_KEY})
         await conn.execute(
-            sa.insert(db.observations).values(dict(row, commit_seq=seq, superseded_by=old_id))
+            insert.on_conflict_do_update(
+                index_elements=list(db.OBSERVATION_KEY),
+                set_={key: insert.excluded[key] for key in obs_rows[0] if key not in skip},
+            )
         )
-        if old_id is not None:
-            obs = db.observations
-            await conn.execute(
-                sa.update(obs).where(obs.c.id == old_id).values(superseded_by=row["id"])
-            )
-            await conn.execute(
-                sa.update(obs).where(obs.c.id == row["id"]).values(superseded_by=None)
-            )
 
 
 async def _update_coverage(
@@ -788,7 +660,7 @@ async def _update_coverage(
     table = db.source_coverage
     values = {
         key: getattr(coverage, key)
-        for key in ("covered_from", "covered_through", "scope_params", "cursor_state")
+        for key in ("covered_from", "covered_through", "cursor_state")
         if getattr(coverage, key) is not None
     }
     insert = pg.insert(table).values(
@@ -859,28 +731,18 @@ class IngestionService:
         changes = await _plan_batch(conn, batch, checked_at)
         seq = changed_at = None
         if changes.changed:
-            # Recheck candidates under the ledger lock after concurrent ingestions commit.
-            await _lock_commit_counter(conn)
-            changes = await _plan_batch(conn, batch, checked_at)
-            if changes.changed:
-                changed_at = utc_now()
-                seq = await allocate_commit_seq(
-                    conn,
-                    actor_kind=batch.actor_kind,
-                    provider=batch.coverage.provider,
-                    summary=batch.summary,
-                    committed_at=changed_at,
-                )
-                await _write_changes(conn, changes, seq)
-                await _invalidate_coverage(conn, changes.invalidations, checked_at)
-                if changes.dataset_invalidations or changes.cache_invalidations:
-                    from trading_r1.saas.wiki import query
+            changed_at = utc_now()
+            seq = int(await conn.scalar(sa.select(db.commit_seq.next_value())))
+            await _write_changes(conn, changes, seq)
+            await _invalidate_coverage(conn, changes.invalidations, checked_at)
+            if changes.dataset_invalidations or changes.cache_invalidations:
+                from trading_r1.saas.wiki import query
 
-                    await query.invalidate_dataset_cache(
-                        conn,
-                        changes.dataset_invalidations | changes.cache_invalidations,
-                        checked_at,
-                    )
+                await query.invalidate_dataset_cache(
+                    conn,
+                    changes.dataset_invalidations | changes.cache_invalidations,
+                    checked_at,
+                )
 
         if update_coverage:
             await _update_coverage(

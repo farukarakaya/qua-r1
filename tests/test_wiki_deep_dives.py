@@ -3,21 +3,24 @@
 
 from __future__ import annotations
 
+import io
 import json
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 from trading_r1.assembly import build_run_registry, builtin_skill_registry, catalog_tool_registry
+from trading_r1.cli import saas
 from trading_r1.runtime.dispatch import dispatch
 from trading_r1.runtime.prompts import build_system_prompt
 from trading_r1.runtime.skill_registry import SkillSessionState
 from trading_r1.runtime.sources import source_scope
-from trading_r1.runtime.taxonomy import classify_issues, classify_skill
+from trading_r1.runtime.taxonomy import classify_issues
 from trading_r1.runtime.tool_registry import ToolSessionState
-from trading_r1.saas.config import DEFAULT_PILOT_TOOLS, HostedConfig
-from trading_r1.saas.wiki import deep_dives
+from trading_r1.saas.config import HostedConfig
+from trading_r1.saas.wiki import crawler, deep_dives, jobs
 from trading_r1.tools.data.wiki_port import wiki_scope
 from trading_r1.tools.web.cache import FetchCache
 
@@ -253,11 +256,11 @@ class WikiDeepDiveTests(unittest.IsolatedAsyncioTestCase):
         skills = builtin_skill_registry()
         base = catalog_tool_registry(use_wiki=True)
         self.assertEqual(classify_issues(base, skills), [])
-        self.assertIn("data.market.bist_deep_dive", DEFAULT_PILOT_TOOLS)
+        self.assertIsNotNone(base.get("data_market_bist_deep_dive"))
 
         update_skill = skills.get("bist-deep-dive-update")
         self.assertIsNotNone(update_skill)
-        self.assertEqual(classify_skill(update_skill), ("workflow", "equity"))
+        self.assertEqual(update_skill.domain, "equity")
 
         prompt = build_system_prompt(base, skill_registry=skills)
         self.assertIn("data_market_bist_deep_dive", prompt)
@@ -366,7 +369,7 @@ class WikiDeepDiveTests(unittest.IsolatedAsyncioTestCase):
         }
         builder = deep_dives.CompanyDeepDiveBuilder(
             _FakeEngine(),
-            model_profile="vllm",
+            model_profile="gpt",
             runner=fake_runner,
             now=NOW,
         )
@@ -380,11 +383,9 @@ class WikiDeepDiveTests(unittest.IsolatedAsyncioTestCase):
                 deep_dives.query, "read_active_deep_dive", new=AsyncMock(return_value=None)
             ),
             patch.object(
-                deep_dives.query, "latest_entity_commit_seq", new=AsyncMock(return_value=15)
+                deep_dives.query, "latest_entity_commit_seq", new=AsyncMock(side_effect=[15, 16])
             ),
-            patch.object(
-                deep_dives.query, "read_entity_events_since", new=AsyncMock(return_value=([], []))
-            ),
+            patch.object(deep_dives.query, "read_build_events", new=AsyncMock(return_value=[])),
             patch.object(
                 deep_dives.query,
                 "write_company_deep_dive",
@@ -398,6 +399,7 @@ class WikiDeepDiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res.version, 1)
         self.assertEqual(seen_verify, [True])
         write_mock.assert_awaited_once()
+        self.assertEqual(write_mock.await_args.kwargs["as_of_commit_seq"], 15)
 
         # Re-running with no new events skips without calling the runner.
         with (
@@ -412,13 +414,55 @@ class WikiDeepDiveTests(unittest.IsolatedAsyncioTestCase):
             patch.object(
                 deep_dives.query, "latest_entity_commit_seq", new=AsyncMock(return_value=15)
             ),
-            patch.object(
-                deep_dives.query, "read_entity_events_since", new=AsyncMock(return_value=([], []))
-            ),
+            patch.object(deep_dives.query, "read_build_events", new=AsyncMock(return_value=[])),
         ):
             skipped = await builder.build("XIST:ENKAI")
         self.assertEqual(skipped.status, "skipped")
         self.assertEqual(len(seen_verify), 1)
+
+    async def test_periodic_refresh_includes_enabled_deep_dives_once(self):
+        db = MagicMock()
+        db.dispose = AsyncMock()
+        conn = db.connect.return_value.__aenter__.return_value
+        rows = MagicMock()
+        rows.mappings.return_value = []
+        conn.execute = AsyncMock(return_value=rows)
+        for enabled in (True, False):
+            cfg = HostedConfig(
+                wiki_deep_dive_enabled=enabled,
+                wiki_deep_dive_symbols=("ENKAI", "MPARK"),
+                enable_istfin=True,
+            )
+            client = AsyncMock()
+            with (
+                patch.object(jobs, "create_hosted_async_engine", return_value=db),
+                patch.object(
+                    crawler, "_refresh_index_members", return_value=(["XIST:ENKAI"], None)
+                ),
+            ):
+                summary = await jobs._run_periodic_fetch(cfg, client, NOW)
+            self.assertEqual(summary.active_members, 1)
+            batches = {c.args[2]: c.args[1] for c in client.enqueue_async.await_args_list}
+            expected = ["XIST:ENKAI", "XIST:MPARK"] if enabled else ["XIST:ENKAI"]
+            self.assertEqual(batches["kap_disclosures"], expected)
+            self.assertEqual(batches["financial_statements"], expected)
+
+    def test_delta_batches_preserve_material_events_and_commit_boundaries(self):
+        events = [{"event_kind": "filing", "commit_seq": i} for i in range(1, 26)]
+        events.append({"event_kind": "earnings", "commit_seq": 25})
+        events.extend({"event_kind": "news", "commit_seq": i} for i in range(26, 60))
+        events.append({"event_kind": "filing", "commit_seq": 60})
+        batch, seq = deep_dives._delta_batch(events, 60)
+        self.assertEqual(batch, events[:26])
+        self.assertEqual(seq, 25)
+        remaining = [event for event in events if event["commit_seq"] > seq]
+        self.assertEqual(deep_dives._delta_batch(remaining, 60), ([events[-1]], 60))
+
+    def test_symbols_normalize_aliases_and_reject_invalid_entries(self):
+        cfg = HostedConfig(wiki_deep_dive_symbols=(" mpark.is ", "ENKAI", "XIST:MPARK"))
+        self.assertEqual(cfg.wiki_deep_dive_symbols, ("MPARK", "ENKAI"))
+        with self.assertRaisesRegex(ValueError, "wiki_deep_dive_symbols"):
+            HostedConfig.from_env({"QUA_SAAS_WIKI_DEEP_DIVE_SYMBOLS": "ENKAI,BAD!,MPARK"})
 
     def test_hosted_config_defaults_and_env_override_for_deep_dives(self) -> None:
         cfg = HostedConfig.from_env(
@@ -430,3 +474,61 @@ class WikiDeepDiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(cfg.wiki_deep_dive_enabled)
         self.assertEqual(cfg.wiki_deep_dive_symbols, ("ENKAI", "NTGAZ", "MPARK"))
         self.assertFalse(HostedConfig().wiki_deep_dive_enabled)
+
+
+class DeepDiveCliTests(unittest.TestCase):
+    def test_sweep_queues_due_builds_and_counts_only_new_jobs(self):
+        cfg = HostedConfig(
+            database_url="postgresql://localhost/test",
+            wiki_deep_dive_enabled=True,
+            wiki_deep_dive_symbols=("ENKAI", "MPARK", "THYAO"),
+            wiki_deep_dive_queue="custom",
+        )
+        client = MagicMock()
+        client.enqueue_async = AsyncMock(
+            side_effect=[jobs.DBOSQueueDeduplicatedError("id", "custom", "key"), None]
+        )
+        db = _FakeEngine()
+        db.dispose = AsyncMock()
+        output = io.StringIO()
+        with (
+            patch.object(saas, "load_env_map", return_value={}),
+            patch.object(HostedConfig, "from_env", return_value=cfg),
+            patch.object(jobs, "DBOSClient", return_value=client),
+            patch.object(jobs, "create_hosted_async_engine", return_value=db),
+            patch.object(
+                jobs.query,
+                "resolve_entity_key",
+                side_effect=[("ENKAI", None), ("MPARK", {"id": uuid4()}), ("THYAO", None)],
+            ),
+            patch.object(jobs.query, "read_active_deep_dive", return_value={"as_of_commit_seq": 3}),
+            patch.object(jobs.query, "latest_entity_commit_seq", return_value=3),
+            patch.object(jobs.query, "read_build_events", return_value=[]),
+            redirect_stdout(output),
+        ):
+            self.assertEqual(saas.main(["deep-dive", "--sweep"]), 0)
+        calls = client.enqueue_async.await_args_list
+        self.assertEqual(
+            [c.args[1:] for c in calls], [("XIST:ENKAI", "full"), ("XIST:THYAO", "full")]
+        )
+        self.assertEqual(calls[1].args[0]["queue_name"], "custom")
+        self.assertEqual(calls[1].args[0]["deduplication_id"], "deep-dive:XIST:THYAO:full:0")
+        self.assertIn("checked=3 queued=1", output.getvalue())
+        client.destroy.assert_called_once()
+        db.dispose.assert_awaited_once()
+
+    def test_sweep_and_manual_build_arguments_are_exclusive(self):
+        for args in (
+            [],
+            ["--sweep", "ENKAI"],
+            ["--sweep", "--profile", "gpt"],
+            ["--sweep", "--full"],
+            ["--sweep", "--delta"],
+        ):
+            with (
+                self.subTest(args=args),
+                redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit) as error,
+            ):
+                saas.main(["deep-dive", *args])
+            self.assertEqual(error.exception.code, 2)

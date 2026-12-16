@@ -28,7 +28,6 @@ from trading_r1.saas.wiki.ingestion import (
     IngestBatch,
     ObservationInput,
     SourceRevisionInput,
-    UniverseMembershipInput,
     _hash,
 )
 from trading_r1.tools.data import bist
@@ -86,6 +85,10 @@ _STATEMENT_URL = (
 )
 
 
+def fold_tr(text: str) -> str:
+    return " ".join(text.replace("İ", "i").replace("I", "ı").lower().split())
+
+
 def bist_key(symbol: str) -> str:
     symbol = symbol.strip().upper()
     ticker = bist.bist_ticker(symbol) or symbol
@@ -111,7 +114,6 @@ def bist_entity(
         currency="TRY",
         sector=sector,
         financial_group=financial_group,
-        aliases=(("ticker", ticker),),
         merge_existing=True,
     )
 
@@ -179,8 +181,8 @@ def is_material_kap_disclosure(item: Row) -> bool:
         return True
     if disclosure_type != "ODA":
         return False
-    title = str(item.get("title") or "").casefold()
-    return any(marker.casefold() in title for marker in _MATERIAL_ODA_TITLES)
+    title = fold_tr(str(item.get("title") or ""))
+    return any(fold_tr(marker) in title for marker in _MATERIAL_ODA_TITLES)
 
 
 def condense_disclosure_content(content_blocks: list[Row], limit: int = 2500) -> str:
@@ -436,14 +438,13 @@ def resolve_bist_reporting_group(
     *,
     financial_group: str | None = None,
     sector: str | None = None,
-    explicit_group: bool = False,
     get_info: Callable[[str], Mapping[str, Any]] | None = None,
     get_kap_details: Callable[[str], Mapping[str, Any]] | None = None,
     get_financial_index_members: Callable[[], Collection[str]] | None = None,
 ) -> tuple[str | None, str | None]:
     """Resolve BIST reporting group ('UFRS' vs 'XI_29') without guessing on missing metadata."""
-    if financial_group in ("XI_29", "UFRS") and (
-        explicit_group or not (financial_group == "UFRS" and _ambiguous_financial_sector(sector))
+    if financial_group in ("XI_29", "UFRS") and not (
+        financial_group == "UFRS" and _ambiguous_financial_sector(sector)
     ):
         return financial_group, sector
 
@@ -741,88 +742,10 @@ def _provider_failure(provider: str, family: str) -> ToolError:
     )
 
 
-def normalize_bist_index_roster(
-    index_symbol: str,
-    members: list[Row],
-    *,
-    as_of_date: date | None = None,
-    existing_members: Mapping[str, date] | None = None,
-    actor_kind: str = "on_demand",
-    checked_at: datetime | None = None,
-) -> IngestBatch:
-    key = bist_key(index_symbol)
-    if not members:
-        raise ToolError(f"borsapy returned no index constituents for {key}.")
-    checked_at = checked_at or utc_now()
-    as_of_date = as_of_date or _day(checked_at)
-    existing = existing_members or {}
-    ticker = key.removeprefix("XIST:")
-    index = replace(
-        bist_entity(key, name="BIST 100" if ticker == "XU100" else f"BIST {ticker} index"),
-        entity_kind="index",
-    )
-    entities = {}
-    for member in members:
-        symbol = member.get("symbol")
-        if not isinstance(symbol, str):
-            raise ToolError(f"borsapy returned an invalid index constituent for {key}.")
-        member_key = bist_key(symbol)
-        if member_key == key:
-            raise ToolError(f"borsapy returned {key} as its own constituent.")
-        name = member.get("name")
-        entities[member_key] = bist_entity(
-            member_key, name=name.strip() if isinstance(name, str) else None
-        )
-    active = sorted(entities)
-    if any(start > as_of_date for start in existing.values()):
-        raise ToolError(f"The index roster date precedes an active membership for {key}.")
-    raw = {"members": [{"symbol": item, "name": entities[item].name} for item in active]}
-    source = replace(
-        _source(
-            "borsapy",
-            "index_roster",
-            key,
-            f"{index.name} constituents",
-            raw,
-            url=_PRICE_URL.format(ticker=ticker),
-        ),
-        reuse_policy="licensed_shared",
-    )
-    return IngestBatch(
-        actor_kind=actor_kind,
-        summary=f"Index roster for {key}",
-        coverage=CoverageWindow(
-            provider="borsapy",
-            data_family="index_roster",
-            subject_key=key,
-            covered_from=_stamp(as_of_date),
-            covered_through=checked_at,
-        ),
-        checked_at=checked_at,
-        entities=(index, *(entities[item] for item in active)),
-        source_revisions=(source,),
-        universe_memberships=tuple(
-            UniverseMembershipInput(
-                universe_key=key,
-                member_key=item,
-                effective_from=existing.get(item, as_of_date),
-                effective_to=None if item in entities else as_of_date,
-                source_key=source.key,
-            )
-            for item in sorted(entities.keys() | existing.keys())
-        ),
-    )
-
-
-async def fetch_bist_index_roster_batch(
-    index_symbol: str = "XIST:XU100",
-    *,
-    existing_members: Mapping[str, date] | None = None,
-    fetch: Callable[[str], Awaitable[list[Row]]] | None = None,
-) -> IngestBatch:
+async def fetch_bist_index_components(index_symbol: str = "XIST:XU100") -> list[Row]:
+    """Fetch current constituent rows ({symbol, name}) for a BIST index."""
     key = bist_key(index_symbol)
     ticker = key.removeprefix("XIST:")
-    checked_at = utc_now()
 
     def load(bp: Any) -> list[Row]:
         from borsapy._providers.bist_index import BistIndexProvider
@@ -833,19 +756,34 @@ async def fetch_bist_index_roster_batch(
         with BistIndexProvider() as provider:
             provider._cache = Cache()
             index._bist_index = provider
-            return index.components
+            return list(index.components or [])
 
     try:
-        members = (
-            await fetch(key) if fetch is not None else await bist.run(key, "index roster", load)
-        )
-        return normalize_bist_index_roster(
-            key, members, existing_members=existing_members, checked_at=checked_at
-        )
+        members = await bist.run(key, "index components", load)
     except ToolError:
         raise
     except Exception:
-        raise _provider_failure("borsapy", "index roster") from None
+        raise _provider_failure("borsapy", "index components") from None
+    rows: list[Row] = []
+    seen: set[str] = set()
+    for member in members:
+        symbol = member.get("symbol")
+        if not isinstance(symbol, str):
+            continue
+        member_key = bist_key(symbol)
+        if member_key == key or member_key in seen:
+            continue
+        seen.add(member_key)
+        name = member.get("name")
+        rows.append(
+            {
+                "symbol": member_key,
+                "name": name.strip() if isinstance(name, str) and name.strip() else None,
+            }
+        )
+    if not rows:
+        raise ToolError(f"borsapy returned no index constituents for {key}.")
+    return rows
 
 
 async def fetch_istfin_kap_batch(
@@ -980,8 +918,6 @@ async def _fetch_statements(
     key: str,
     financial_group: str | None,
     sector: str | None,
-    *,
-    explicit_group: bool = False,
 ) -> tuple[list[Row], list[Row], list[Row], str | None, str | None]:
     ticker = key.removeprefix("XIST:")
 
@@ -1002,7 +938,6 @@ async def _fetch_statements(
             ticker,
             financial_group=financial_group,
             sector=sector,
-            explicit_group=explicit_group,
             get_info=lambda sym: bp.Ticker(sym).info.todict(),
             get_kap_details=lambda sym: get_kap_provider().get_company_details(sym),
             get_financial_index_members=financial_members,
@@ -1060,31 +995,20 @@ async def fetch_bist_statements_batch(
     *,
     financial_group: str | None = None,
     sector: str | None = None,
-    explicit_group: bool = False,
     fetch: Callable[
         [str, str | None, str | None],
-        Awaitable[
-            tuple[list[Row], list[Row], list[Row], str | None, str | None]
-            | tuple[list[Row], list[Row], str | None, str | None]
-        ],
+        Awaitable[tuple[list[Row], list[Row], list[Row], str | None, str | None]],
     ]
     | None = None,
 ) -> IngestBatch:
     checked_at = utc_now()
     key = bist_key(symbol)
     try:
-        fetched = (
+        income, balance, cash_flow, group, sector = (
             await fetch(key, financial_group, sector)
             if fetch is not None
-            else await _fetch_statements(
-                key, financial_group, sector, explicit_group=explicit_group
-            )
+            else await _fetch_statements(key, financial_group, sector)
         )
-        if len(fetched) == 5:
-            income, balance, cash_flow, group, sector = fetched
-        else:
-            income, balance, group, sector = fetched
-            cash_flow = []
         quarterly = normalize_bist_statements(
             key,
             financial_group=group,

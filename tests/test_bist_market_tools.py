@@ -4,7 +4,7 @@ import datetime as dt
 import sys
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import Mock, patch
 
 from trading_r1.contract.spec import ToolError
 from trading_r1.runtime.sources import source_batch, source_scope
@@ -12,18 +12,12 @@ from trading_r1.tools.data import bist
 from trading_r1.tools.data.market import news, quotes, symbol_search
 
 
-def _tauric() -> MagicMock:
-    api = MagicMock(limits=[])
-    api.__aenter__.return_value = api
-    return api
-
-
 def _borsapy(**methods: object) -> SimpleNamespace:
     return SimpleNamespace(indices=lambda: ["XU100"], **methods)
 
 
 class BistMarketTests(unittest.IsolatedAsyncioTestCase):
-    async def test_quotes_deduplicate_bist_aliases_without_tauric(self) -> None:
+    async def test_quotes_deduplicate_bist_aliases(self) -> None:
         ticker = Mock(
             return_value=SimpleNamespace(
                 info={
@@ -39,10 +33,7 @@ class BistMarketTests(unittest.IsolatedAsyncioTestCase):
                 }
             )
         )
-        with (
-            patch.dict(sys.modules, {"borsapy": _borsapy(Ticker=ticker)}),
-            patch.object(quotes, "Tauric", side_effect=AssertionError("unexpected Tauric call")),
-        ):
+        with patch.dict(sys.modules, {"borsapy": _borsapy(Ticker=ticker)}):
             req = quotes.MarketQuotesRequest(symbols=["thyao.is", "security:XIST:THYAO"])
             result = await quotes.SPEC.handler(req)
         ticker.assert_called_once_with("THYAO")
@@ -58,17 +49,14 @@ class BistMarketTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_bist_index_uses_index_info_and_does_not_assume_currency(self) -> None:
         index = Mock(return_value=SimpleNamespace(info={"last": 10000, "prev_close": 9900}))
-        with (
-            patch.dict(sys.modules, {"borsapy": _borsapy(Index=index)}),
-            patch.object(quotes, "Tauric", side_effect=AssertionError("unexpected Tauric call")),
-        ):
+        with patch.dict(sys.modules, {"borsapy": _borsapy(Index=index)}):
             result = await quotes.SPEC.handler(quotes.MarketQuotesRequest(symbols=["XIST:XU100"]))
         index.assert_called_once_with("XU100")
         quote = result.output.quotes["XIST:XU100"]
         self.assertEqual((quote.price, quote.previous_close), (10000, 9900))
         self.assertIsNone(quote.currency)
 
-    async def test_mixed_quotes_batch_only_non_bist_and_isolate_bist_failures(self) -> None:
+    async def test_quotes_isolate_bist_failures_and_report_unsupported_symbols(self) -> None:
         stamp = dt.datetime(2024, 6, 3, 9, 8, 7, tzinfo=dt.UTC).timestamp()
 
         def ticker(symbol: str) -> SimpleNamespace:
@@ -76,44 +64,15 @@ class BistMarketTests(unittest.IsolatedAsyncioTestCase):
                 raise RuntimeError("private provider details")
             return SimpleNamespace(info={"last": 50, "timestamp": stamp})
 
-        api = _tauric()
-        api.post = AsyncMock(
-            return_value={
-                "quotes": {"security:AAPL": {"price": 250, "session_date": "2024-06-02"}},
-                "errors": {"crypto:BTC-USDT": {"message": "not covered"}},
-            }
-        )
-        api.limits = ["AAPL: delayed"]
-        with (
-            patch.dict(sys.modules, {"borsapy": _borsapy(Ticker=ticker)}),
-            patch.object(quotes, "Tauric", return_value=api),
-        ):
-            req = quotes.MarketQuotesRequest(symbols=["XIST:THYAO", "AAPL", "GARAN.IS", "BTC-USD"])
+        with patch.dict(sys.modules, {"borsapy": _borsapy(Ticker=ticker)}):
+            req = quotes.MarketQuotesRequest(symbols=["XIST:THYAO", "AAPL", "GARAN.IS"])
             result = await quotes.SPEC.handler(req)
-        api.post.assert_awaited_once_with(
-            "/quotes", {"instruments": ["security:AAPL", "crypto:BTC-USDT"]}
-        )
-        self.assertEqual(list(result.output.quotes), ["XIST:THYAO", "AAPL"])
+        self.assertEqual(list(result.output.quotes), ["XIST:THYAO"])
         self.assertEqual(result.output.quotes["XIST:THYAO"].as_of, "2024-06-03T09:08:07Z")
-        self.assertEqual(result.output.left_out["BTC-USD"], "not covered")
+        self.assertIn("BIST", result.output.left_out["AAPL"])
         self.assertIn("XIST:GARAN", result.output.left_out["GARAN.IS"])
         self.assertNotIn("private provider details", result.output.left_out["GARAN.IS"])
-        self.assertIn("AAPL: delayed", result.output.notes)
         self.assertEqual(result.provenance.as_of, "2024-06-03")
-        self.assertIn("Tauric", result.provenance.source)
-        self.assertIn(bist.SOURCE, result.provenance.source)
-
-    async def test_tauric_outage_does_not_prevent_bist_quotes(self) -> None:
-        ticker = Mock(return_value=SimpleNamespace(info={"last": 50}))
-        with (
-            patch.dict(sys.modules, {"borsapy": _borsapy(Ticker=ticker)}),
-            patch.object(quotes, "Tauric", side_effect=ToolError("No Tauric credentials")),
-        ):
-            result = await quotes.SPEC.handler(
-                quotes.MarketQuotesRequest(symbols=["THYAO.IS", "AAPL"])
-            )
-        self.assertEqual(list(result.output.quotes), ["XIST:THYAO"])
-        self.assertEqual(result.output.left_out, {"AAPL": "No Tauric credentials"})
         self.assertEqual(result.provenance.source, bist.SOURCE)
 
     async def test_news_uses_utc_dates_and_registers_kap_links(self) -> None:
@@ -145,7 +104,6 @@ class BistMarketTests(unittest.IsolatedAsyncioTestCase):
         bibliography = Mock(add_citation=Mock(side_effect=[12, 13]))
         with (
             patch.dict(sys.modules, {"borsapy": SimpleNamespace(Ticker=ticker)}),
-            patch.object(news, "Tauric", side_effect=AssertionError("unexpected Tauric call")),
             source_scope(bibliography),
             source_batch() as cited,
         ):
@@ -170,14 +128,13 @@ class BistMarketTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cited, [(bibliography, 12), (bibliography, 13)])
         self.assertEqual(result.provenance.as_of, "2024-06-10")
 
-    async def test_bist_news_rejects_sentiment_before_fetching(self) -> None:
+    async def test_news_rejects_non_bist_symbol_before_fetching(self) -> None:
         ticker = Mock(side_effect=AssertionError("unexpected BIST call"))
         with (
             patch.dict(sys.modules, {"borsapy": SimpleNamespace(Ticker=ticker)}),
-            patch.object(news, "Tauric", side_effect=AssertionError("unexpected Tauric call")),
-            self.assertRaisesRegex(ToolError, "sentiment filter"),
+            self.assertRaisesRegex(ToolError, "BIST"),
         ):
-            await news.SPEC.handler(news.NewsRequest(symbol="XIST:THYAO", sentiment="neutral"))
+            await news.SPEC.handler(news.NewsRequest(symbol="AAPL"))
         ticker.assert_not_called()
 
     async def test_explicit_bist_search_matches_kap_stock_names_and_tickers(self) -> None:
@@ -186,12 +143,7 @@ class BistMarketTests(unittest.IsolatedAsyncioTestCase):
             {"ticker": "THYAO", "name": "TÜRK HAVA YOLLARI A.O.", "city": "İSTANBUL"},
             {"ticker": "THYAO", "name": "TÜRK HAVA YOLLARI A.O.", "city": "İSTANBUL"},
         ]
-        with (
-            patch.dict(sys.modules, {"borsapy": SimpleNamespace(search_companies=companies)}),
-            patch.object(
-                symbol_search, "Tauric", side_effect=AssertionError("unexpected Tauric call")
-            ),
-        ):
+        with patch.dict(sys.modules, {"borsapy": SimpleNamespace(search_companies=companies)}):
             for alias, expected in [("xist:Türk Hava", "Türk Hava"), ("THY.is", "THY")]:
                 result = await symbol_search.SPEC.handler(
                     symbol_search.SymbolSearchRequest(query=alias)
@@ -213,12 +165,7 @@ class BistMarketTests(unittest.IsolatedAsyncioTestCase):
                 {"symbol": "XU100", "description": "BIST 100", "exchange": "BIST"},
             ]
         )
-        with (
-            patch.dict(sys.modules, {"borsapy": _borsapy(search=search)}),
-            patch.object(
-                symbol_search, "Tauric", side_effect=AssertionError("unexpected Tauric call")
-            ),
-        ):
+        with patch.dict(sys.modules, {"borsapy": _borsapy(search=search)}):
             req = symbol_search.SymbolSearchRequest(query="XIST:XU", asset_type="index")
             result = await symbol_search.SPEC.handler(req)
         search.assert_called_once_with(
@@ -230,7 +177,7 @@ class BistMarketTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result.provenance.source, bist.SOURCE)
 
-    async def test_missing_borsapy_never_falls_back_to_tauric(self) -> None:
+    async def test_missing_borsapy_fails_explicitly(self) -> None:
         cases = [
             (quotes, quotes.MarketQuotesRequest(symbols=["THYAO.IS"])),
             (news, news.NewsRequest(symbol="THYAO.IS")),
@@ -240,45 +187,6 @@ class BistMarketTests(unittest.IsolatedAsyncioTestCase):
             with (
                 self.subTest(tool=tool.SPEC.name),
                 patch.dict(sys.modules, {"borsapy": None}),
-                patch.object(tool, "Tauric", side_effect=AssertionError("unexpected Tauric call")),
                 self.assertRaisesRegex(ToolError, "Could not import borsapy"),
             ):
                 await tool.SPEC.handler(req)
-
-    async def test_unqualified_symbols_and_searches_still_use_tauric(self) -> None:
-        key = "security:THYAO"
-        api = _tauric()
-        api.post = AsyncMock(return_value={"quotes": {key: {"price": 100}}})
-        api.get = AsyncMock(
-            side_effect=[
-                {
-                    "data": [
-                        {
-                            "title": "Tauric article",
-                            "id": 42,
-                            "annotations": {"summary": "A legacy summary."},
-                        }
-                    ]
-                },
-                {"data": [{"key": key, "name": "Tauric listing"}]},
-            ]
-        )
-        with (
-            patch.object(bist, "run", side_effect=AssertionError("unexpected BIST call")),
-            patch.object(quotes, "Tauric", return_value=api),
-            patch.object(news, "Tauric", return_value=api),
-            patch.object(symbol_search, "Tauric", return_value=api),
-        ):
-            q = await quotes.SPEC.handler(quotes.MarketQuotesRequest(symbols=["THYAO"]))
-            n = await news.SPEC.handler(news.NewsRequest(symbol="THYAO", sentiment="neutral"))
-            s = await symbol_search.SPEC.handler(symbol_search.SymbolSearchRequest(query="THYAO"))
-        api.post.assert_awaited_once_with("/quotes", {"instruments": [key]})
-        self.assertEqual(api.get.await_args_list[0].args, ("/news",))
-        self.assertEqual(api.get.await_args_list[0].kwargs["instrument"], key)
-        self.assertEqual(api.get.await_args_list[0].kwargs["sentiment"], "neutral")
-        api.get.assert_awaited_with("/instruments", q="THYAO", limit=8)
-        self.assertEqual(q.output.quotes["THYAO"].price, 100)
-        self.assertEqual(n.output.items[0].title, "Tauric article")
-        self.assertEqual(n.output.items[0].id, 42)
-        self.assertEqual(n.output.items[0].summary, "A legacy summary.")
-        self.assertEqual(s.output.matches[0].symbol, "THYAO")

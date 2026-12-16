@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from trading_r1.runtime.evidence import EvidenceRecord, lineage
-from trading_r1.runtime.session.store import SessionStore, is_completed, is_cut_off
+from trading_r1.runtime.run_state import Termination
 
 DATA_EARLIER = "This turn fetched no data; its figures come from earlier in the conversation."
 DISCLAIMER = "For research and education only, not investment advice."
@@ -130,10 +130,11 @@ def _text_of(traj: dict[str, Any]) -> str:
     return traj.get("text") or ""
 
 
-def _reportable(turn: dict[str, Any]) -> bool:
-    """A turn that finished, or one a limit stopped having written something."""
-    ended = turn["termination"]
-    return is_completed(ended) or (is_cut_off(ended) and bool(_text_of(turn["trajectory"])))
+def _is_cut_off(ended: str) -> bool:
+    try:
+        return Termination(ended).cut_off
+    except ValueError:
+        return False
 
 
 def _row(record: dict[str, Any], call: str, ok: bool = True) -> DataRow:
@@ -174,7 +175,7 @@ def snapshot_from_turn(
     """Build a frozen ReportSnapshot from one turn's trajectory and session evidence."""
     ended = str(termination or trajectory.get("termination") or "")
     answer, sources = split_references(_text_of(trajectory))
-    if ended and is_cut_off(ended):
+    if ended and _is_cut_off(ended):
         answer = f"*Cut off before it finished.*\n\n{answer}"
     records = {r["id"]: r for r in evidence if r.get("id")}
     rows: list[DataRow] = []
@@ -202,40 +203,4 @@ def snapshot_from_turn(
         elapsed_s=trajectory.get("elapsed_s"),
         cited=tuple(c["url"] for c in trajectory.get("citations") or [] if c.get("url")),
         raw=trajectory,
-    )
-
-
-def snapshot_from_session(
-    store: SessionStore, session_id: str, turn: int | None = None
-) -> ReportSnapshot | None:
-    """The report of ``turn`` (the last answered turn by default), or None if there is none."""
-    answered = [
-        t
-        for t in store.turns(session_id)
-        if t.get("type") == "turn" and t.get("trajectory") and _reportable(t)
-    ]
-    chosen = (
-        (answered[-1] if turn is None else next((t for t in answered if t["turn"] == turn), None))
-        if answered
-        else None
-    )
-    if chosen is None:
-        return None
-    traj = chosen["trajectory"]
-    config = chosen.get("config") or {}
-    earlier = any(
-        (t.get("trajectory") or {}).get("tool_log")
-        for t in store.turns(session_id)
-        if t.get("type") == "turn" and t["turn"] < chosen["turn"]
-    )
-    return snapshot_from_turn(
-        question=chosen.get("question", ""),
-        trajectory=traj,
-        evidence=store.evidence(session_id),
-        mode=str(config.get("mode") or ""),
-        model=str(config.get("model") or ""),
-        created=str(chosen.get("at") or ""),
-        version=str(config.get("version") or ""),
-        termination=str(chosen["termination"]),
-        data_earlier=earlier,
     )

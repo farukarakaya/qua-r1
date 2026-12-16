@@ -13,7 +13,6 @@ from trading_r1.cli import main
 from trading_r1.cli import saas as saas_cli
 from trading_r1.providers import ModelProfile, get_profile
 from trading_r1.providers.anthropic import _blocks
-from trading_r1.providers.profiles import default_backbone_choice
 from trading_r1.saas.config import HostedConfig
 from trading_r1.saas.engine import EngineRunRequest, HostedResearchEngine
 from trading_r1.state import credentials
@@ -124,12 +123,9 @@ class YamlConfigurationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["env"]["TR1_HOME"], str(self.directory / "state"))
         self.assertEqual(cfg.static_dir, self.directory / "public")
 
-    def test_existing_environment_mode_and_home_paths_keep_their_meaning(self):
+    def test_home_paths_expand_in_hosted_config(self):
         with patch.dict(os.environ, {"HOME": str(self.directory)}):
-            cfg = HostedConfig.from_env(
-                {"QUA_SAAS_ENGINE_MODE": "STUB", "QUA_SAAS_STATIC_DIR": "~/assets"}
-            )
-        self.assertEqual(cfg.engine_mode, "stub")
+            cfg = HostedConfig.from_env({"QUA_SAAS_STATIC_DIR": "~/assets"})
         self.assertEqual(cfg.static_dir, self.directory / "assets")
 
     def test_runtime_yaml_merges_defaults_and_obeys_environment_overrides(self):
@@ -140,28 +136,21 @@ class YamlConfigurationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cfg.reader.max_tokens, rc.ReaderConfig().max_tokens)
         self.assertEqual(cfg.limits.max_rounds, 25)
 
-    def test_explicit_legacy_json_layers_below_inline_yaml_in_hosted_scopes(self):
+    def test_explicit_legacy_providers_json_layers_below_inline_yaml_in_hosted_scopes(self):
         (self.directory / "providers.json").write_text(
             '{"profiles":{"analyst":{"model":"legacy-model","context_window":64000}}}'
-        )
-        (self.directory / "runtime.json").write_text(
-            '{"reader":{"char_budget":10000,"max_tokens":1024}}'
         )
         self.file.write_text(
             YAML.replace(
                 "env:\n",
-                "env:\n  TR1_PROVIDERS_CONFIG: ./providers.json\n"
-                "  TR1_RUNTIME_CONFIG: ./runtime.json\n",
+                "env:\n  TR1_PROVIDERS_CONFIG: ./providers.json\n",
             )
         )
         cfg = HostedConfig.from_env({}, config_file=self.file)
         with credentials.scoped(cfg.provider_credentials):
             profile = get_profile("analyst")
-            runtime = rc.load_runtime_config(env=cfg.provider_credentials)
         self.assertEqual(profile.model, "vendor/analyst")
         self.assertEqual(profile.context_window, 64000)
-        self.assertEqual(runtime.reader.char_budget, 18000)
-        self.assertEqual(runtime.reader.max_tokens, 1024)
 
     def test_yaml_environment_references_survive_background_credential_scopes(self):
         self.file.write_text(
@@ -234,20 +223,6 @@ class YamlConfigurationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.file.write_text("saas:\n  session_secret: ${SESSION_SECRET:-fallback}\n")
         self.assertEqual(read_config(self.file, env={})["saas"]["session_secret"], "fallback")
-
-    def test_terminal_cli_uses_inline_yaml_models_and_runtime(self):
-        with (
-            patch.dict(os.environ, {}, clear=True),
-            patch("sys.argv", ["trading-r1", "--config", str(self.file)]),
-            patch("trading_r1.cli.terminal._tui", return_value=0) as launch,
-        ):
-            with self.assertRaises(SystemExit) as result:
-                main()
-            self.assertEqual(result.exception.code, 0)
-            self.assertEqual(get_profile().model, "vendor/analyst")
-            self.assertEqual(rc.load_runtime_config().reader.char_budget, 18000)
-            self.assertEqual(os.environ["TR1_HOME"], str(self.directory / "state"))
-        launch.assert_called_once()
 
     def test_cli_routes_yaml_to_saas_and_host_port_flags_override_it(self):
         with (
@@ -340,7 +315,10 @@ class YamlConfigurationTests(unittest.IsolatedAsyncioTestCase):
     def test_reference_example_covers_all_supported_server_runtime_and_profile_fields(self):
         reference = Path(__file__).resolve().parents[1] / "qua.example.yaml"
         document = read_config(reference, env={})
-        self.assertEqual(set(document["saas"]), set(HostedConfig.model_fields))
+        self.assertEqual(
+            set(document["saas"]),
+            {name for name, field in HostedConfig.model_fields.items() if not field.exclude},
+        )
         defaults = rc.RuntimeConfig().model_dump()
         self.assertEqual(set(document["runtime"]), set(defaults))
         for section in defaults:
@@ -396,19 +374,6 @@ class YamlConfigurationTests(unittest.IsolatedAsyncioTestCase):
             self.assertRaises(ConfigurationError),
         ):
             read_config(self.file)
-
-    def test_profiles_default_backbone_respects_explicit_env(self):
-        custom_providers = self.directory / "providers.json"
-        custom_providers.write_text('{"default": "gemini"}\n')
-        with (
-            patch("trading_r1.providers.profiles.persisted_backbone", return_value=None),
-            patch.dict(os.environ, {"TR1_PROVIDERS_CONFIG": str(custom_providers)}, clear=False),
-        ):
-            self.assertEqual(
-                default_backbone_choice(env={"TR1_PROVIDERS_CONFIG": str(custom_providers)}),
-                ("gemini", "file"),
-            )
-            self.assertEqual(default_backbone_choice(env={}), (None, None))
 
     def test_anthropic_blocks_skips_empty_data_b64_payloads(self):
         native = {"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}}

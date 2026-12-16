@@ -20,7 +20,7 @@ from tests.saas_pg_helpers import provision_test_workspace, setup_test_postgres
 from trading_r1.assembly import builtin_skill_registry, catalog_tool_registry
 from trading_r1.runtime.taxonomy import classify_issues
 from trading_r1.saas.app import create_hosted_app
-from trading_r1.saas.config import DEFAULT_PILOT_TOOLS, HostedConfig
+from trading_r1.saas.config import HostedConfig
 from trading_r1.saas.db import (
     create_hosted_async_engine,
     normalize_sqlalchemy_url,
@@ -46,7 +46,6 @@ class WikiStage1UnitTests(unittest.IsolatedAsyncioTestCase):
         spec = self.registry.get(name.replace(".", "_"))
         self.assertIsNotNone(spec)
         self.assertEqual(spec.display_name, name)
-        self.assertIn(name, DEFAULT_PILOT_TOOLS)
 
     async def test_istfin_news_writes_through_only_with_wiki_scope(self) -> None:
         port = AsyncMock(spec=WikiPort)

@@ -7,23 +7,16 @@ import re
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-from trading_r1.report.snapshot import DATA_EARLIER, DISCLAIMER, split_references
-
-_DATA_TABLE = re.compile(
-    r"\n\n## Data\n\n\| Record \| Call \| Source \| As of \|\n\|---\|---\|---\|---\|"
-    r"(?:\n\| [^\n]* \|)+\Z"
-)
+from trading_r1.report.snapshot import DISCLAIMER, split_references
 
 
 def reader_markdown(markdown: str, *, inline: bool, disclaimer: bool = True) -> str:
-    """The stored body as a reader sees it: without the data table, and without the trailing
-    disclaimer when the reader renders its own localized one."""
+    """Stored report markdown with optional reference-section and disclaimer stripping."""
     suffix = "\n\n" + DISCLAIMER
     text = markdown.rstrip()
     if not text.endswith(suffix):
         return markdown
     body = text.removesuffix(suffix)
-    body = _DATA_TABLE.sub("", body.removesuffix("\n\n## Data\n\n" + DATA_EARLIER))
     if inline:
         body, _ = split_references(body)
     return body.rstrip() + (suffix if disclaimer else "") + "\n"
@@ -67,7 +60,7 @@ def market_publications(provenances: Iterable[Mapping[str, Any]]) -> list[dict[s
         subject = provenance.get("subject") or ""
         for part in re.split(r" \+ |, ", provenance.get("source") or ""):
             publisher = re.sub(r" \(?via (?:borsapy|IstFin)\)?$", "", part)
-            if publisher in {"", "Stock wiki", "Workspace wiki notes", "Tauric news"}:
+            if not publisher:
                 continue
             if publisher == "KAP":
                 if match := re.fullmatch(r"KAP (\d+)", subject):

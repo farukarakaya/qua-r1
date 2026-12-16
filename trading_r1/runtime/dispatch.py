@@ -14,8 +14,6 @@ from __future__ import annotations
 
 import json
 import time
-import uuid
-from collections.abc import Awaitable, Callable
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
@@ -31,7 +29,6 @@ from trading_r1.runtime.chaining import (
     referenced_ids,
     resolve_references,
 )
-from trading_r1.runtime.session import recorder
 from trading_r1.runtime.sources import source_batch
 from trading_r1.runtime.tool_events import ToolEmit, tool_event_scope
 from trading_r1.runtime.tool_registry import ToolRegistry, ToolSessionState
@@ -152,35 +149,6 @@ def _error_result(
     )
 
 
-async def _recorded(
-    name: str,
-    args: dict[str, Any],
-    call_id: str | None,
-    run: Callable[[], Awaitable[DispatchResult]],
-) -> DispatchResult:
-    """``run()`` as a call in the session record, when one is bound: a ``tool.call`` line before,
-    a ``tool.result`` after, also when the call is cancelled (status ``interrupted``)."""
-    rec = recorder.current()
-    if rec is None:
-        return await run()
-    call = call_id or f"c{uuid.uuid4().hex[:8]}"
-    event = rec.tool_call(name, call, args)
-    try:
-        with recorder.tool_scope(call, event):
-            result = await run()
-    except BaseException:
-        rec.tool_result(call, event, "interrupted")
-        raise
-    if not result.ok:
-        error = {"code": str(result.payload.get("error", "")), "message": result.text}
-        rec.tool_result(call, event, "error", error=error)
-    elif result.evidence_id:
-        rec.tool_result(call, event, "ok", artifact=result.evidence_id)
-    else:
-        rec.tool_result(call, event, "ok", result=result.text)
-    return result
-
-
 async def dispatch(
     name: str,
     args: dict[str, Any],
@@ -191,29 +159,16 @@ async def dispatch(
     emit: ToolEmit | None = None,
     record: bool = True,
 ) -> DispatchResult:
-    """Execute a registered tool by name. Always returns a DispatchResult.
-
-    ``session_state`` drives reference chaining and records the result as evidence (``record``
-    false for a call made inside another tool, whose own result is the evidence); ``call_id``
-    (the provider's) scopes the tool's progress events. The call and its result are written to
-    the session record when one is bound (``runtime/session/recorder.py``), except for a call made
-    inside another tool.
-    """
-
-    async def run() -> DispatchResult:
-        return await _dispatch(
-            name,
-            args,
-            registry=registry,
-            session_state=session_state,
-            call_id=call_id,
-            emit=emit,
-            record=record,
-        )
-
-    if not record:
-        return await run()
-    return await _recorded(name, args, call_id, run)
+    """Execute a registered tool by name. Always returns a DispatchResult."""
+    return await _dispatch(
+        name,
+        args,
+        registry=registry,
+        session_state=session_state,
+        call_id=call_id,
+        emit=emit,
+        record=record,
+    )
 
 
 async def _dispatch(
@@ -366,14 +321,12 @@ async def dispatch_json_args(
     try:
         args = json.loads(args_json) if args_json else {}
     except json.JSONDecodeError as err:
-        raw, why = {"_raw": args_json}, str(err)
-
-        async def failed() -> DispatchResult:
-            return _error_result(
-                name, raw, f"could not parse arguments as JSON: {why}", "args_not_json"
-            )
-
-        return await _recorded(name, raw, call_id, failed)
+        return _error_result(
+            name,
+            {"_raw": args_json},
+            f"could not parse arguments as JSON: {err}",
+            "args_not_json",
+        )
     return await dispatch(
         name, args, registry=registry, session_state=session_state, call_id=call_id, emit=emit
     )

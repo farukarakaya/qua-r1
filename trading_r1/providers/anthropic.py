@@ -26,7 +26,6 @@ import anthropic
 from trading_r1.providers.base import (
     AssistantTurn,
     Completion,
-    DeltaCallback,
     Provider,
     ToolCall,
     function_schemas,
@@ -34,12 +33,11 @@ from trading_r1.providers.base import (
     tag_native,
     tool_arguments,
 )
-from trading_r1.providers.client import profile_headers, set_header
+from trading_r1.providers.client import profile_headers
 from trading_r1.providers.profiles import ModelProfile
 from trading_r1.providers.usage import record
 
 _BETAS = ["thinking-binding-controls-2026-08-01"]
-_VERSION = "2023-06-01"
 _FINISH = {
     "end_turn": "stop",
     "stop_sequence": "stop",
@@ -191,29 +189,14 @@ class AnthropicProvider(Provider):
     # a 400: "prompt is too long: N tokens > M maximum"
     overflow_signatures = ("prompt is too long",)
 
-    def models_request(self) -> tuple[str, dict[str, str]]:
-        base = (self.profile.base_url or "https://api.anthropic.com").rstrip("/")
-        key = self.profile.resolve_api_key()
-        headers = profile_headers(self.profile)
-        set_header(headers, "x-api-key", key)
-        set_header(headers, "anthropic-version", _VERSION)
-        return f"{base}/v1/models", headers
-
-    async def context_window(self) -> int | None:
-        """``max_input_tokens`` on the model record."""
-        record_ = await (self.client or _build_client(self.profile)).models.retrieve(
-            self.profile.model
-        )
-        return getattr(record_, "max_input_tokens", None)
-
     async def generate(
         self,
         messages: list[dict[str, Any]],
         *,
         tools: list[dict[str, Any]] | None = None,
         max_tokens: int,
-        on_delta: DeltaCallback | None = None,
     ) -> AssistantTurn:
+        owned = self.client is None
         cl = self.client or _build_client(self.profile)
         system, history = _to_messages(self.profile, messages)
         kwargs: dict[str, Any] = {
@@ -225,22 +208,20 @@ class AnthropicProvider(Provider):
                 "display": "summarized",
                 "block_binding": {"prefix_mismatch_behavior": "drop_block"},
             },
-            "cache_control": {"type": "ephemeral"},  # the stable prefix is cached
+            "cache_control": {"type": "ephemeral"},
             "betas": _BETAS,
         }
         if system:
             kwargs["system"] = system
         if tools:
             kwargs["tools"] = _to_tools(tools)
-        # Always streamed: a long answer must not hit the SDK's non-streaming time limit.
-        async with cl.beta.messages.stream(**kwargs) as stream:
-            async for event in stream:
-                if on_delta is not None and event.type == "content_block_delta":
-                    if event.delta.type == "thinking_delta":
-                        on_delta("reasoning", event.delta.thinking)
-                    elif event.delta.type == "text_delta":
-                        on_delta("content", event.delta.text)
-            final = await stream.get_final_message()
+        try:
+            # Always streamed: a long answer must not hit the SDK's non-streaming time limit.
+            async with cl.beta.messages.stream(**kwargs) as stream:
+                final = await stream.get_final_message()
+        finally:
+            if owned:
+                await cl.close()
         _record(self.profile, final)
         return _turn_from_message(self.profile, final)
 
@@ -251,9 +232,10 @@ class AnthropicProvider(Provider):
         max_tokens: int,
         response_schema: dict[str, Any] | None = None,
     ) -> Completion:
+        owned = self.client is None
         cl = self.client or _build_client(self.profile)
         system, history = _to_messages(self.profile, messages)
-        output: dict[str, Any] = {"effort": "low"}  # extraction and summaries need no deep thought
+        output: dict[str, Any] = {"effort": "low"}
         if response_schema is not None:
             output["format"] = {"type": "json_schema", "schema": response_schema}
         kwargs: dict[str, Any] = {
@@ -264,8 +246,12 @@ class AnthropicProvider(Provider):
         }
         if system:
             kwargs["system"] = system
-        async with cl.messages.stream(**kwargs) as stream:
-            final = await stream.get_final_message()
+        try:
+            async with cl.messages.stream(**kwargs) as stream:
+                final = await stream.get_final_message()
+        finally:
+            if owned:
+                await cl.close()
         _record(self.profile, final)
         text = "".join(b.text for b in final.content if b.type == "text")
         return Completion(text, _FINISH.get(final.stop_reason or "", "error"))

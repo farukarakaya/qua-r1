@@ -16,15 +16,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 CONFIG_ENV = "TR1_CONFIG"
 _REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z_0-9]*)(?::-([^}]*))?\}")
-_PATH_ENV = {
-    "TR1_HOME",
-    "TR1_REPORTS_DIR",
-    "TR1_SETTINGS_FILE",
-    "TR1_SKILLS_DIR",
-    "TR1_RUNTIME_CONFIG",
-    "TR1_PROVIDERS_CONFIG",
-    "TR1_LOG_FILE",
-}
+_PATH_ENV = frozenset({"TR1_HOME", "TR1_PROVIDERS_CONFIG", "TR1_SKILLS_DIR"})
 
 
 class ConfigurationError(ValueError):
@@ -123,16 +115,16 @@ def read_config(
             del data["env"][name]
             continue
         value = str(value).lower() if isinstance(value, bool) else str(value)
-        if name == "TR1_SKILLS_DIR" and value:
-            parts = [
-                str((path.parent / Path(part).expanduser()).resolve())
-                for part in value.split(os.pathsep)
-                if part
-            ]
-            value = os.pathsep.join(parts)
-        elif name in _PATH_ENV and value:
-            candidate = Path(value).expanduser()
-            value = str((path.parent / candidate).resolve())
+        if name in _PATH_ENV and value:
+            if name == "TR1_SKILLS_DIR":
+                parts = [
+                    str((path.parent / Path(p).expanduser()).resolve())
+                    for p in value.split(os.pathsep)
+                    if p
+                ]
+                value = os.pathsep.join(parts)
+            else:
+                value = str((path.parent / Path(value).expanduser()).resolve())
         data["env"][name] = value
     if isinstance(value := data["saas"].get("static_dir"), str) and value:
         data["saas"]["static_dir"] = str((path.parent / Path(value).expanduser()).resolve())

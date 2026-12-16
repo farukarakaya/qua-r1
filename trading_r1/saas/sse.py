@@ -15,11 +15,10 @@ import sqlalchemy as sa
 from fastapi import HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from trading_r1.saas.auth import check_workspace_membership
 from trading_r1.saas.config import HostedConfig
 from trading_r1.saas.db import workspace_tx
 from trading_r1.saas.events import format_sse
-from trading_r1.saas.models import run_events, runs
+from trading_r1.saas.models import memberships, run_events, runs, workspaces
 
 _TERMINAL = frozenset({"completed", "failed", "interrupted", "cancelled"})
 
@@ -87,8 +86,23 @@ async def stream_run_events(
     last_ping = started
     last_auth = started
 
-    async def _next_batch() -> tuple[list[Any], Any]:
+    async def _next_batch(check_auth: bool) -> tuple[bool, list[Any], Any]:
         async with workspace_tx(engine, workspace_id) as conn:
+            if check_auth:
+                role = await conn.scalar(
+                    sa.select(memberships.c.role)
+                    .select_from(
+                        memberships.join(workspaces, workspaces.c.id == memberships.c.workspace_id)
+                    )
+                    .where(
+                        memberships.c.workspace_id == workspace_id,
+                        memberships.c.user_id == user_id,
+                        memberships.c.revoked_at.is_(None),
+                        workspaces.c.state == "active",
+                    )
+                )
+                if role is None:
+                    return False, [], None
             status = await conn.scalar(
                 sa.select(runs.c.status).where(
                     runs.c.workspace_id == workspace_id,
@@ -107,7 +121,7 @@ async def stream_run_events(
                     .limit(100)
                 )
             ).all()
-            return list(rows), status
+            return True, list(rows), status
 
     while True:
         now = time.monotonic()
@@ -116,16 +130,13 @@ async def stream_run_events(
         if request is not None and await request.is_disconnected():
             break
 
-        if now - last_auth >= config.sse_membership_check_s:
+        check_auth = now - last_auth >= config.sse_membership_check_s
+        if check_auth:
             last_auth = now
-            role = await check_workspace_membership(engine, workspace_id, user_id)
-            if role is None:
-                break
 
-        rows, status = await _next_batch()
-        if not rows and status is not None and str(status) in _TERMINAL:
-            # Re-read events once after seeing terminal status in case finalize committed mid-tx.
-            rows, _ = await _next_batch()
+        authorized, rows, status = await _next_batch(check_auth)
+        if not authorized:
+            break
 
         if rows:
             saw_done = False

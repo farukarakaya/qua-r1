@@ -7,7 +7,7 @@ from trading_r1.assembly import build_run_registry, builtin_skill_registry, cata
 from trading_r1.contract.spec import ToolError
 from trading_r1.runtime.dispatch import dispatch
 from trading_r1.runtime.skill_registry import SkillSessionState
-from trading_r1.runtime.taxonomy import classify_issues, classify_skill
+from trading_r1.runtime.taxonomy import classify_issues
 from trading_r1.runtime.tool_registry import ToolSessionState
 from trading_r1.tools.compute.arithmetic import safe_eval
 from trading_r1.tools.data.market import aligned_prices
@@ -21,11 +21,10 @@ class BistPortfolioTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(classify_issues(base, skills), [])
         skill = skills.get("bist-portfolio")
         self.assertIsNotNone(skill)
-        self.assertEqual(classify_skill(skill), ("workflow", "portfolio"))
+        self.assertEqual(skill.domain, "portfolio")
         required = {
             "data_macro_turkey",
             "data_market_bist_sectors",
-            "data_market_rates",
             "data_market_bist_screen",
             "data_market_bist",
             "data_market_aligned_prices",

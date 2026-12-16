@@ -731,8 +731,7 @@ textarea {
   overflow-wrap: normal;
 }
 
-.qua-markdown .qua-table th,
-.qua-markdown .qua-table-date {
+.qua-markdown .qua-table th {
   white-space: nowrap;
 }
 
@@ -756,19 +755,6 @@ textarea {
 
 .qua-cite:hover {
   border-color: var(--qua-accent);
-}
-
-.qua-steps {
-  padding-inline-start: 20px;
-  color: var(--qua-muted);
-  font-size: 13px;
-  display: grid;
-  gap: 4px;
-}
-
-.qua-steps [aria-current="step"] {
-  color: var(--qua-accent);
-  font-weight: 680;
 }
 
 .qua-alert {
@@ -1485,55 +1471,6 @@ textarea:focus-visible {
 .qua-report-reader {
   display: grid;
   gap: 12px;
-}
-
-.qua-verdict-header {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 12px 20px;
-  padding: 12px 14px;
-  border: 1px solid var(--qua-border);
-  border-radius: 8px;
-  background: var(--qua-nav);
-}
-
-.qua-verdict-item {
-  display: grid;
-  gap: 2px;
-}
-
-.qua-verdict-label {
-  font-size: 11px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--qua-muted);
-}
-
-.qua-verdict-value {
-  font-size: 14px;
-  color: var(--qua-text);
-}
-
-.qua-verdict-rating {
-  color: var(--qua-accent);
-}
-
-.qua-demo-banner {
-  display: grid;
-  gap: 4px;
-  padding: 12px 14px;
-  border: 2px solid var(--qua-warning);
-  border-radius: 8px;
-  background: var(--qua-warning-soft);
-  color: var(--qua-warning);
-  font-size: 13px;
-}
-
-.qua-demo-banner-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
 }
 
 .qua-report-toolbar {

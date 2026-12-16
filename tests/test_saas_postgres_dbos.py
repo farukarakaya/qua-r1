@@ -24,11 +24,17 @@ from uuid import UUID
 import httpx
 import sqlalchemy as sa
 import sqlalchemy.exc
+from alembic import command
+from alembic.config import Config
 from dbos import DBOSClient
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from tests.saas_pg_helpers import setup_test_postgres
-from trading_r1.saas import routes as saas_routes
+from tests.saas_pg_helpers import (
+    StubResearchEngine,
+    setup_test_postgres,
+    start_worker_async,
+    stop_worker_async,
+)
 from trading_r1.saas.app import create_hosted_app
 from trading_r1.saas.config import HostedConfig
 from trading_r1.saas.db import (
@@ -37,8 +43,8 @@ from trading_r1.saas.db import (
     utc_now,
     workspace_tx,
 )
-from trading_r1.saas.engine import HostedResearchEngine, StubResearchEngine
-from trading_r1.saas.migrate import provision_workspace
+from trading_r1.saas.engine import HostedResearchEngine
+from trading_r1.saas.migrate import _MIGRATIONS_DIR, provision_workspace, run_migrations
 from trading_r1.saas.models import (
     evidence_records,
     reports,
@@ -51,12 +57,11 @@ from trading_r1.saas.models import (
     workspace_ideas,
     workspace_quota_periods,
 )
+from trading_r1.saas.routers import common as saas_routes
 from trading_r1.saas.worker import (
     WorkerRuntime,
     execute_run_async,
-    start_worker_async,
     stop_worker,
-    stop_worker_async,
     workflow_id_for,
 )
 from trading_r1.state import credentials
@@ -99,6 +104,118 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
     def tearDownClass(cls) -> None:
         stop_worker()
 
+    def test_legacy_migration_preserves_sessions_and_wiki_history(self) -> None:
+        base_url = sa.make_url(normalize_sqlalchemy_url(self._admin_url))
+        database = f"qua_upgrade_{uuid.uuid4().hex}"
+        admin = sa.create_engine(base_url, isolation_level="AUTOCOMMIT")
+        self.addCleanup(admin.dispose)
+        with admin.connect() as conn:
+            conn.exec_driver_sql(f"CREATE DATABASE {database}")
+
+        def drop_database() -> None:
+            with admin.connect() as conn:
+                conn.exec_driver_sql(f"DROP DATABASE {database}")
+
+        self.addCleanup(drop_database)
+        url = base_url.set(database=database)
+        engine = sa.create_engine(url)
+        self.addCleanup(engine.dispose)
+        config = Config()
+        config.set_main_option("script_location", str(_MIGRATIONS_DIR))
+        with engine.begin() as conn:
+            config.attributes["connection"] = conn
+            command.upgrade(config, "0011_company_deep_dives")
+
+        database_url = url.render_as_string(hide_password=False)
+        workspace_id, user_id = provision_workspace(
+            database_url,
+            slug="legacy-research",
+            name="Legacy Research",
+            owner_issuer="dev",
+            owner_subject="legacy-researcher",
+            owner_name="Researcher",
+        )
+        now = utc_now()
+        session_id = uuid.uuid4()
+        with engine.begin() as conn:
+            conn.execute(
+                sessions.insert().values(
+                    workspace_id=workspace_id,
+                    id=session_id,
+                    title="Existing research",
+                    created_by=user_id,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            conn.exec_driver_sql("""
+                UPDATE wiki.commit_counter SET next_seq = 50 WHERE id = 1;
+                INSERT INTO wiki.commits (commit_seq, actor_kind, summary, committed_at)
+                VALUES (4, 'crawler', 'old', now()), (5, 'crawler', 'current', now());
+                INSERT INTO wiki.entities (id, entity_kind, canonical_key, ticker, name,
+                                           created_at, updated_at)
+                VALUES ('10000000-0000-0000-0000-000000000000', 'company', 'XIST:ENKAI',
+                        'ENKAI', 'Enka', now(), now());
+                INSERT INTO wiki.source_revisions (
+                    id, provider, source_kind, external_id, revision_key, content_sha256,
+                    reuse_policy, retention_mode, title, observed_at, commit_seq
+                ) VALUES ('20000000-0000-0000-0000-000000000000', 'kap', 'filing', 'filing',
+                          '1', 'hash', 'public_factual', 'full_structured', 'Filing', now(), 4);
+                INSERT INTO wiki.observations (
+                    id, entity_id, metric_key, period_type, period_end, reporting_basis, status,
+                    value_numeric, unit, source_revision_id, observed_at, superseded_by, commit_seq
+                )
+                SELECT observation.id::uuid, '10000000-0000-0000-0000-000000000000',
+                       'revenue', 'quarter', DATE '2026-09-30', 'reported', 'available',
+                       observation.value, 'TRY', '20000000-0000-0000-0000-000000000000',
+                       now(), observation.superseded_by::uuid, observation.commit_seq
+                FROM (VALUES
+                    ('30000000-0000-0000-0000-000000000000', 10,
+                     '40000000-0000-0000-0000-000000000000', 4),
+                    ('40000000-0000-0000-0000-000000000000', 20, NULL, 5)
+                ) AS observation(id, value, superseded_by, commit_seq)
+            """)
+
+        run_migrations(database_url)
+        run_migrations(database_url)
+
+        with engine.begin() as conn:
+            self.assertEqual(
+                conn.scalar(sa.select(sessions.c.title).where(sessions.c.id == session_id)),
+                "Existing research",
+            )
+            self.assertEqual(
+                conn.exec_driver_sql("SELECT value_numeric FROM wiki.observations").all(), [(20,)]
+            )
+            self.assertEqual(
+                conn.exec_driver_sql("SELECT value_numeric FROM wiki.observation_history").all(),
+                [(10,)],
+            )
+            seq = conn.exec_driver_sql("SELECT nextval('wiki.commit_seq')").scalar_one()
+            self.assertEqual(seq, 50)
+            conn.execute(
+                sa.text("""
+                    INSERT INTO wiki.observations (
+                        id, entity_id, metric_key, period_type, period_end, reporting_basis,
+                        status, value_numeric, unit, source_revision_id, observed_at, commit_seq
+                    )
+                    SELECT :id, entity_id, metric_key, period_type, period_end, reporting_basis,
+                           status, 25, unit, source_revision_id, observed_at, :seq
+                    FROM wiki.observations
+                    ON CONFLICT (entity_id, metric_key, period_type, period_end, reporting_basis)
+                    DO UPDATE SET value_numeric = EXCLUDED.value_numeric,
+                                  commit_seq = EXCLUDED.commit_seq
+                """),
+                {"id": uuid.uuid4(), "seq": seq},
+            )
+            self.assertEqual(
+                conn.exec_driver_sql("SELECT value_numeric FROM wiki.observations").all(),
+                [(25,)],
+            )
+            self.assertEqual(
+                conn.exec_driver_sql("SELECT count(*) FROM wiki.commits").scalar_one(), 2
+            )
+
     def _config(self, **overrides: object) -> HostedConfig:
         base: dict[str, object] = {
             "database_url": self._api_url,
@@ -108,8 +225,6 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
             "cookie_secure": False,
             "dev_auth_enabled": True,
             "app_origin": "http://testserver",
-            "engine_mode": "stub",
-            "per_run_token_limit": 5_000,
             "conservative_cancel_cost": 400,
             "queue_concurrency": 4,
             "workspace_concurrency": 2,
@@ -158,9 +273,10 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
         engine_factory: object | None = None,
         queue_poll_interval_s: float = 0.05,
     ) -> AsyncIterator[None]:
-        kwargs: dict[str, object] = {"queue_poll_interval_s": queue_poll_interval_s}
-        if engine_factory is not None:
-            kwargs["engine_factory"] = engine_factory
+        kwargs: dict[str, object] = {
+            "queue_poll_interval_s": queue_poll_interval_s,
+            "engine_factory": engine_factory or (lambda _c: StubResearchEngine()),
+        }
         await start_worker_async(cfg, **kwargs)  # type: ignore[arg-type]
         try:
             yield
@@ -450,7 +566,7 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
     async def test_03_idempotency_concurrency_and_quota_admission(self) -> None:
         ws, _ = self._provision("idem", "alice-03", "Idem Ws", budget=25_000)
         ws_tight, _ = self._provision("tight", "alice-03", "Tight Ws", budget=4_000)
-        cfg = self._config(per_run_token_limit=5_000)
+        cfg = self._config()
 
         async with self._client_ctx(cfg) as client:
             csrf, _ = await self._dev_login(client, subject="alice-03", display_name="Alice")
@@ -531,7 +647,7 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
     async def test_04_dbos_worker_sse_sources_reports_and_followup(self) -> None:
         ws_a, _ = self._provision("run-a", "alice-04", "Alpha Run")
         ws_b, _ = self._provision("run-b", "alice-04", "Beta Run")
-        cfg = self._config(engine_mode="stub")
+        cfg = self._config()
         admin_engine = create_hosted_async_engine(self._admin_url)
 
         try:
@@ -609,11 +725,10 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(expired_res.status_code, 410)
                 self.assertEqual(expired_res.json()["detail"]["code"], "cursor_expired")
 
-                # Verify sources, evidence, JSON report, and Markdown download.
+                # Verify sources, JSON report, and Markdown download.
                 src_res = await client.get(f"/api/v1/workspaces/{ws_a}/runs/{rid_a}/sources")
                 self.assertEqual(src_res.status_code, 200)
                 self.assertEqual(len(src_res.json()["sources"]), 1)
-                self.assertEqual(src_res.json()["evidence"][0]["id"], "e1")
 
                 rep_json = await client.get(f"/api/v1/workspaces/{ws_a}/runs/{rid_a}/report")
                 self.assertEqual(rep_json.status_code, 200)
@@ -621,7 +736,6 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Research brief", report_obj["body_markdown"])
                 self.assertEqual(len(report_obj["citations"]), 1)
                 self.assertEqual(len(report_obj["data_summary"]), 1)
-                self.assertEqual(report_obj["summary"]["ticker"], "XIST:THYAO")
 
                 rep_md = await client.get(
                     f"/api/v1/workspaces/{ws_a}/runs/{rid_a}/report?format=markdown"
@@ -649,7 +763,6 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
                     await client.get(f"/api/v1/workspaces/{ws_a}/runs/{rid_t2}/sources")
                 ).json()
                 self.assertEqual([s["index"] for s in src_t2["sources"]], [1, 2])
-                self.assertEqual(src_t2["evidence"][0]["id"], "e2")
 
                 usage = (await client.get(f"/api/v1/workspaces/{ws_a}/usage")).json()
                 self.assertEqual(usage["reserved"], 0)
@@ -659,7 +772,7 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_05_cooperative_cancellation_running_and_queued(self) -> None:
         ws, _ = self._provision("can", "alice-05", "Cancel Ws")
-        cfg = self._config(engine_mode="stub", conservative_cancel_cost=450)
+        cfg = self._config(conservative_cancel_cost=450)
 
         async with (
             self._worker_ctx(cfg, queue_poll_interval_s=0.05),
@@ -719,7 +832,7 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_06_worker_crash_recovery_and_retry(self) -> None:
         ws, _ = self._provision("rec", "alice-06", "Recovery Ws")
-        cfg = self._config(engine_mode="stub", conservative_cancel_cost=300)
+        cfg = self._config(conservative_cancel_cost=300)
         admin_engine = create_hosted_async_engine(self._admin_url)
 
         try:
@@ -818,7 +931,7 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_07_invites_soft_revocation_last_owner_reinvite_and_audit(self) -> None:
         ws, owner_uid = self._provision("team", "alice-07", "Team Ws")
-        cfg = self._config(engine_mode="stub", sse_membership_check_s=0.6)
+        cfg = self._config(sse_membership_check_s=0.6)
 
         async with (
             self._worker_ctx(cfg, queue_poll_interval_s=0.05),
@@ -1074,12 +1187,10 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
             )
 
         cfg = self._config(
-            engine_mode="research",
-            model_profile="tauric",
-            per_run_token_limit=30_000,
+            model_profile="gpt",
             enable_istfin=True,
             allowed_tools=("web.search", "web.visit", "core.calc", "data.market.istfin_news"),
-            provider_credentials={"TAURIC_API_KEY": "tenant-tauric-secret"},
+            provider_credentials={"OPENAI_API_KEY": "tenant-openai-secret"},
         )
 
         def _engine_factory(_cfg: HostedConfig) -> HostedResearchEngine:
@@ -1151,10 +1262,8 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
         }
         updated = {**idea, "name": "Earnings review", "instructions": "Check margin drivers."}
         cfg = self._config(
-            engine_mode="research",
-            model_profile="tauric",
-            per_run_token_limit=30_000,
-            provider_credentials={"TAURIC_API_KEY": "ideas-fixture-key"},
+            model_profile="gpt",
+            provider_credentials={"OPENAI_API_KEY": "ideas-fixture-key"},
         )
         user_messages = []
 
@@ -1356,9 +1465,7 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
         fake = types.SimpleNamespace(
             chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=complete))
         )
-        cfg = self._config(
-            engine_mode="research", model_profile="tauric", per_run_token_limit=30_000
-        )
+        cfg = self._config(model_profile="gpt")
 
         async def pending(client, path):
             async with asyncio.timeout(5):
@@ -1743,11 +1850,10 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
                     usage = (await client.get(f"/api/v1/workspaces/{ws}/usage")).json()
                     self.assertEqual(usage["reserved"], 0)
 
-    async def test_12_unlimited_per_run_token_limit_default(self) -> None:
-        self.assertIsNone(HostedConfig(database_url=self._api_url).per_run_token_limit)
+    async def test_12_workspace_quota_admission_and_settlement(self) -> None:
         ws_empty, _ = self._provision("empty", "alice-12", "Empty Ws", budget=0)
         ws_ok, _ = self._provision("unlim", "alice-12", "Unlimited Ws", budget=10_000)
-        cfg = self._config(per_run_token_limit=None)
+        cfg = self._config()
 
         async with self._client_ctx(cfg) as client:
             csrf, _ = await self._dev_login(client, subject="alice-12", display_name="Alice")
@@ -1778,7 +1884,7 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_13_session_hard_delete_permissions_cascade_and_usage_preservation(self) -> None:
         ws, _ = self._provision("del", "alice-13", "Delete Ws", budget=50_000)
-        cfg = self._config(engine_mode="stub", conservative_cancel_cost=400)
+        cfg = self._config(conservative_cancel_cost=400)
         admin_engine = create_hosted_async_engine(self._admin_url)
 
         try:
@@ -1975,11 +2081,9 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
             chat=types.SimpleNamespace(completions=_FakeCompletions())
         )
         cfg = self._config(
-            engine_mode="research",
-            model_profile="tauric",
-            per_run_token_limit=None,
+            model_profile="gpt",
             allowed_tools=("web.search", "core.calc"),
-            provider_credentials={"TAURIC_API_KEY": "tenant-tauric-secret"},
+            provider_credentials={"OPENAI_API_KEY": "tenant-openai-secret"},
         )
 
         def _engine_factory(_cfg: HostedConfig) -> HostedResearchEngine:

@@ -132,10 +132,6 @@ export interface RunRecord {
   started_at: string | null;
   cancel_requested_at?: string | null;
   finished_at: string | null;
-  status_url: string;
-  events_url: string;
-  sources_url: string;
-  report_url: string | null;
 }
 
 export interface SessionDetailResponse {
@@ -152,13 +148,6 @@ export interface RunSource {
   first_run_id: string;
 }
 
-export interface EvidenceSummary {
-  id: string;
-  tool: string;
-  provenance: Record<string, unknown>;
-  recorded_at: string;
-}
-
 export interface Publication {
   title: string;
   url: string;
@@ -167,22 +156,12 @@ export interface Publication {
 export interface RunSourcesResponse {
   publications: Publication[];
   sources: RunSource[];
-  evidence: EvidenceSummary[];
-}
-
-export interface ReportSummary {
-  ticker?: string;
-  rating?: string;
-  confidence?: string;
-  price?: string;
-  as_of?: string;
 }
 
 export interface ReportPayload {
   workspace_id: string;
   run_id: string;
   body_markdown: string;
-  summary?: ReportSummary | null;
   model: string;
   mode: string;
   elapsed_s: number | null;

@@ -13,11 +13,12 @@ from uuid import UUID
 import sqlalchemy as sa
 from alembic import command
 from alembic.config import Config
+from alembic.migration import MigrationContext
 from dbos._serialization import DefaultSerializer
 from dbos._sys_db import SystemDatabase
 from sqlalchemy.dialects import postgresql as pg
 
-from trading_r1.saas.db import normalize_sqlalchemy_url, utc_now
+from trading_r1.saas.db import current_period_start, normalize_sqlalchemy_url, utc_now
 from trading_r1.saas.models import memberships, users, workspace_quota_periods, workspaces
 
 _ROLE_RE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
@@ -42,11 +43,22 @@ def run_migrations(database_url: str) -> None:
     sa_url = normalize_sqlalchemy_url(database_url)
     cfg = Config()
     cfg.set_main_option("script_location", str(_MIGRATIONS_DIR))
-    cfg.set_main_option("sqlalchemy.url", sa_url)
     engine = sa.create_engine(sa_url, future=True)
     try:
         with engine.connect() as conn:
+            conn.execute(sa.text("SELECT pg_advisory_xact_lock(hashtext('qua.alembic_version'))"))
             cfg.attributes["connection"] = conn
+            version = MigrationContext.configure(
+                conn, opts={"version_table_schema": "qua"}
+            ).get_current_heads()
+            # The squashed initial schema reused the original revision ID.
+            if version == ("0001_initial_qua_saas",) and conn.scalar(
+                sa.text(
+                    "SELECT to_regclass('wiki.commit_seq') IS NOT NULL "
+                    "AND to_regclass('wiki.commit_counter') IS NULL"
+                )
+            ):
+                command.stamp(cfg, "0012_wiki_cache_schema")
             command.upgrade(cfg, "head")
             conn.commit()
     finally:
@@ -127,6 +139,9 @@ def apply_role_grants(
                 sa.text(
                     f"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA wiki TO {worker}"
                 )
+            )
+            conn.execute(
+                sa.text(f"GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA wiki TO {worker}")
             )
             conn.execute(sa.text(f"GRANT SELECT, INSERT, UPDATE ON qua.users TO {api}"))
             conn.execute(
@@ -216,7 +231,7 @@ def provision_workspace(
     sa_url = normalize_sqlalchemy_url(admin_url)
     engine = sa.create_engine(sa_url, future=True)
     now = utc_now()
-    period_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    period_start = current_period_start(now)
     wid = uuid.uuid4()
     uid = uuid.uuid4()
     try:

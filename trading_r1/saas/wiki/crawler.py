@@ -15,7 +15,7 @@ import uuid
 import xml.etree.ElementTree as ET
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -27,9 +27,9 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from trading_r1.contract.spec import ToolError
 from trading_r1.saas.db import utc_now
+from trading_r1.saas.wiki import adapters, query
 from trading_r1.saas.wiki import models as db
-from trading_r1.saas.wiki import query
-from trading_r1.saas.wiki.freshness import is_refresh_due
+from trading_r1.saas.wiki.freshness import is_coverage_fresh, is_refresh_due
 from trading_r1.saas.wiki.ingestion import (
     CoverageWindow,
     EventEntityInput,
@@ -105,7 +105,6 @@ class NewsCrawlSummary:
     feeds_failed: int
     articles_seen: int
     changed_commits: tuple[int, ...] = ()
-    dirty_entities: tuple[str, ...] = ()
     bodies_failed: int = 0
 
 
@@ -443,9 +442,7 @@ def _extract_kap_id(text: str) -> str | None:
 
 def _build_entity_matcher(
     entity_rows: list[Mapping[str, Any]],
-    alias_rows: list[Mapping[str, Any]],
 ) -> tuple[dict[str, str], list[tuple[re.Pattern[str], str]]]:
-    by_id = {row["id"]: row["canonical_key"] for row in entity_rows}
     ticker_map: dict[str, str] = {}
     name_patterns: list[tuple[re.Pattern[str], str]] = []
     seen_names: set[tuple[str, str]] = set()
@@ -463,15 +460,6 @@ def _build_entity_matcher(
         if ticker := row.get("ticker"):
             ticker_map[str(ticker).upper()] = canonical_key
         add_name(row.get("name"), canonical_key)
-
-    for row in alias_rows:
-        canonical_key = by_id.get(row["entity_id"])
-        if canonical_key is None:
-            continue
-        if row["alias_kind"] == "ticker":
-            ticker_map[str(row["alias_value"]).upper()] = canonical_key
-        elif row["alias_kind"] == "name_norm":
-            add_name(row["alias_value"], canonical_key)
     return ticker_map, name_patterns
 
 
@@ -495,16 +483,14 @@ def build_news_batch(
     result: FeedFetchResult,
     *,
     entity_rows: list[Mapping[str, Any]],
-    alias_rows: list[Mapping[str, Any]],
     prior_cursor: Mapping[str, Any] | None,
     bodies_pending: Mapping[str, int] | None = None,
     checked_at: datetime,
-) -> tuple[IngestBatch, set[str]]:
+) -> IngestBatch:
     """Convert one fetched feed into a Tier 1 deterministic ``IngestBatch``."""
-    ticker_map, name_patterns = _build_entity_matcher(entity_rows, alias_rows)
+    ticker_map, name_patterns = _build_entity_matcher(entity_rows)
     revisions: list[SourceRevisionInput] = []
     events_by_key: dict[str, EventInput] = {}
-    dirty_entities: set[str] = set()
     latest_pub: datetime | None = None
 
     for article in result.articles:
@@ -512,7 +498,6 @@ def build_news_batch(
             latest_pub = article.published_at
         text = f"{article.title} {article.body or article.excerpt or ''}"
         entity_keys = _match_entities(text, ticker_map, name_patterns)
-        dirty_entities.update(entity_keys)
         kap_id = _extract_kap_id(f"{text} {article.canonical_url}")
         primary_key = f"kap:{kap_id}" if kap_id else None
 
@@ -561,7 +546,6 @@ def build_news_batch(
                 entities=merged_entities,
                 sources=merged_sources,
                 observed_at=checked_at,
-                grouping_tier="deterministic",
             )
         else:
             event_id = (
@@ -579,7 +563,6 @@ def build_news_batch(
                 entities=entities,
                 sources=(source_link,),
                 observed_at=checked_at,
-                grouping_tier="deterministic",
             )
 
     cursor_state: dict[str, Any] = {"digest_version": _DIGEST_VERSION}
@@ -597,7 +580,7 @@ def build_news_batch(
     if latest_pub is not None:
         cursor_state["last_published_at"] = latest_pub.isoformat()
 
-    batch = IngestBatch(
+    return IngestBatch(
         actor_kind="crawler",
         summary=f"Crawl RSS feed {result.feed_url}",
         coverage=CoverageWindow(
@@ -611,7 +594,6 @@ def build_news_batch(
         events=tuple(events_by_key.values()),
         checked_at=checked_at,
     )
-    return batch, dirty_entities
 
 
 async def crawl_news_feeds(
@@ -625,18 +607,15 @@ async def crawl_news_feeds(
     """Fetch and idempotently ingest headlines, excerpts and Foreks bodies from each RSS feed."""
     ingestion = IngestionService()
     changed_commits: list[int] = []
-    dirty_entities: set[str] = set()
     feeds_failed = 0
     articles_seen = 0
     bodies_failed = 0
     seen_urls: set[str] = set()
     read_body = body_fetcher or _default_body_fetcher
+    since = (now or utc_now()) - timedelta(days=7)
 
     async with worker_db.connect() as conn, conn.begin():
         entity_rows = [dict(r) for r in (await conn.execute(sa.select(db.entities))).mappings()]
-        alias_rows = [
-            dict(r) for r in (await conn.execute(sa.select(db.entity_aliases))).mappings()
-        ]
         latest = (
             sa.select(
                 db.source_revisions.c.external_id,
@@ -654,6 +633,8 @@ async def crawl_news_feeds(
             .where(
                 db.source_revisions.c.provider == _RSS_PROVIDER,
                 db.source_revisions.c.source_kind == "news_article",
+                db.source_revisions.c.observed_at >= since,
+                db.source_revisions.c.url.ilike("%foreks.com%"),
             )
             .subquery()
         )
@@ -737,10 +718,9 @@ async def crawl_news_feeds(
             )
             bodies_failed += failed
             articles_seen += len(result.articles)
-            batch, dirty = build_news_batch(
+            batch = build_news_batch(
                 result,
                 entity_rows=entity_rows,
-                alias_rows=alias_rows,
                 prior_cursor=prior_cursor,
                 bodies_pending=pending,
                 checked_at=now or utc_now(),
@@ -749,7 +729,6 @@ async def crawl_news_feeds(
                 ingest_result = await ingestion.ingest_batch(conn, batch)
             if ingest_result.commit_seq is not None:
                 changed_commits.append(ingest_result.commit_seq)
-                dirty_entities.update(dirty)
 
     if bodies_failed:
         _LOG.warning("wiki news body fetch failed for %d article(s)", bodies_failed)
@@ -759,44 +738,107 @@ async def crawl_news_feeds(
         feeds_failed=feeds_failed,
         articles_seen=articles_seen,
         changed_commits=tuple(changed_commits),
-        dirty_entities=tuple(sorted(dirty_entities)),
         bodies_failed=bodies_failed,
     )
+
+
+async def _refresh_index_members(
+    worker_db: AsyncEngine,
+    *,
+    index_key: str,
+    now: datetime,
+    fetch_index: Callable[[str], Awaitable[list[dict[str, Any]]]] | None = None,
+) -> tuple[list[str], str | None]:
+    async with worker_db.connect() as conn:
+        members, cached = await query.read_cached_index_members(conn, index_key)
+    if (
+        cached is not None
+        and members
+        and is_coverage_fresh(
+            "index_components",
+            cached["fetched_at"],
+            now=now,
+            invalidated_at=cached.get("invalidated_at"),
+        ).fresh
+    ):
+        return members, None
+    try:
+        rows = await (fetch_index or adapters.fetch_bist_index_components)(index_key)
+    except Exception as exc:
+        err = (
+            str(exc)
+            if isinstance(exc, ToolError)
+            else f"Index refresh failed ({type(exc).__name__})."
+        )
+        return members, err
+    entities = tuple(
+        adapters.bist_entity(
+            adapters.bist_key(row["symbol"]),
+            name=row.get("name") if isinstance(row.get("name"), str) else None,
+        )
+        for row in rows
+        if isinstance(row.get("symbol"), str)
+    )
+    async with worker_db.begin() as conn:
+        await query.upsert_dataset_cache(
+            conn,
+            provider="borsapy",
+            dataset="index_components",
+            canonical_key=index_key,
+            params={},
+            payload={"rows": rows},
+            as_of=now.astimezone(bist.istanbul()).date().isoformat(),
+            fetched_at=now,
+        )
+        if entities:
+            await IngestionService().ingest_batch(
+                conn,
+                IngestBatch(
+                    actor_kind="fetcher",
+                    summary=f"Index members for {index_key}",
+                    coverage=CoverageWindow(
+                        provider="borsapy",
+                        data_family="index_components",
+                        subject_key=index_key,
+                    ),
+                    entities=entities,
+                    checked_at=now,
+                ),
+                update_coverage=False,
+            )
+    return sorted(entity.canonical_key for entity in entities), None
 
 
 async def run_periodic_bist_fetch(
     worker_db: AsyncEngine,
     *,
     enable_istfin: bool,
+    extra_symbols: Collection[str] = (),
     enqueue_refresh: EnqueueRefresh | None = None,
     refresher: SourceRefresher | None = None,
+    fetch_index: Callable[[str], Awaitable[list[dict[str, Any]]]] | None = None,
     now: datetime | None = None,
 ) -> PeriodicFetchSummary:
-    """Refresh XU100 membership if due and schedule or run stale member fetches."""
+    """Refresh stale sources for XU100 members and additional covered companies."""
     current = now or utc_now()
     coord = refresher or SourceRefresher(worker_db, enable_istfin=enable_istfin)
-    roster_error = await coord.refresh_subject(
-        "XIST:XU100",
-        "index_roster",
-        asyncio.get_running_loop().time() + 12,
-        actor_kind="fetcher",
+    member_keys, roster_error = await _refresh_index_members(
+        worker_db, index_key="XIST:XU100", now=current, fetch_index=fetch_index
     )
 
-    today = current.astimezone(bist.istanbul()).date()
+    subjects = sorted(set(member_keys).union(map(adapters.bist_key, extra_symbols)))
     enabled_families = [
         family
         for family in _PERIODIC_FAMILIES
         if enable_istfin or SOURCE_PROVIDERS[family] != "istfin"
     ]
     async with worker_db.connect() as conn:
-        members = await query.resolve_active_members(conn, "XIST:XU100", today)
-        member_keys = sorted(members)
         cov_rows: dict[tuple[str, str], dict[str, Any]] = {}
-        if member_keys:
+        if subjects:
             rows = (
                 await conn.execute(
                     sa.select(db.source_coverage).where(
-                        db.source_coverage.c.subject_key.in_(member_keys),
+                        db.source_coverage.c.subject_key.in_(subjects),
                         db.source_coverage.c.data_family.in_(enabled_families),
                     )
                 )
@@ -810,7 +852,7 @@ async def run_periodic_bist_fetch(
     for family in enabled_families:
         stale = [
             key
-            for key in member_keys
+            for key in subjects
             if is_refresh_due(family, cov_rows.get((key, family), {}), now=current).due
         ]
         queued_by_family[family] = len(stale)
@@ -827,27 +869,6 @@ async def run_periodic_bist_fetch(
                 deadline = asyncio.get_running_loop().time() + BACKGROUND_REFRESH_TIMEOUT_S
                 await coord.refresh_subject(key, family, deadline, actor_kind="fetcher")
 
-    async with worker_db.begin() as conn:
-        await IngestionService().ingest_batch(
-            conn,
-            IngestBatch(
-                actor_kind="fetcher",
-                summary="Periodic BIST fetch cycle",
-                coverage=CoverageWindow(
-                    provider="borsapy",
-                    data_family="periodic_fetch",
-                    subject_key="XIST:XU100",
-                    covered_through=current,
-                    cursor_state={
-                        "active_members": len(member_keys),
-                        "queued": queued_by_family,
-                    },
-                    error_code="wiki_roster_error" if roster_error else None,
-                    error_message=roster_error,
-                ),
-                checked_at=current,
-            ),
-        )
     return PeriodicFetchSummary(
         active_members=len(member_keys),
         queued_by_family=queued_by_family,

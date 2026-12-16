@@ -9,7 +9,7 @@ import json
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-from trading_r1.runtime.session.recorder import _CARRIED, _KEY_SHAPES, _REDACTED, redact, secrets
+from trading_r1.runtime.redact import redact, redact_url
 
 HOSTED_EVENT_ALLOWLIST: frozenset[str] = frozenset(
     {
@@ -22,6 +22,7 @@ HOSTED_EVENT_ALLOWLIST: frozenset[str] = frozenset(
         "tool_progress",
         "tool_result",
         "compaction",
+        "clarification_changed",
         "error",
         "done",
     }
@@ -72,10 +73,7 @@ def _safe_url(value: Any) -> str:
     if port is not None:
         netloc = f"{netloc}:{port}"
     sanitized = urlunsplit((scheme, netloc, parts.path, parts.query, parts.fragment))
-    for secret in sorted(secrets(), key=len, reverse=True):
-        sanitized = sanitized.replace(secret, _REDACTED)
-    sanitized = _KEY_SHAPES.sub(_REDACTED, sanitized)
-    return _CARRIED.sub(lambda m: f"{next(g for g in m.groups() if g)}{_REDACTED}", sanitized)
+    return redact_url(sanitized)
 
 
 def _safe_args(args: Any) -> dict[str, Any]:
@@ -171,6 +169,8 @@ def sanitize_event(kind: str, data: dict[str, Any]) -> tuple[str, dict[str, Any]
                 int(data["tokens_after"]) if data.get("tokens_after") is not None else None
             ),
         }
+    if kind == "clarification_changed":
+        return kind, {"status": str(data.get("status") or "")}
     if kind == "error":
         return kind, {
             "code": str(data.get("code") or "provider_unavailable"),

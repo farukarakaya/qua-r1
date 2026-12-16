@@ -176,8 +176,6 @@ sessions = sa.Table(
     sa.Column("created_by", pg.UUID(as_uuid=True), nullable=False),
     sa.Column("context_version", sa.BigInteger, nullable=False, server_default=sa.text("0")),
     sa.Column("next_evidence_num", sa.BigInteger, nullable=False, server_default=sa.text("1")),
-    sa.Column("compaction_summary", pg.JSONB, nullable=True),
-    sa.Column("compaction_through_seq", sa.BigInteger, nullable=True),
     sa.Column("decision_checkpoint", pg.JSONB, nullable=True),
     sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
     sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
@@ -240,7 +238,7 @@ runs = sa.Table(
         name="ck_runs_status",
     ),
     sa.CheckConstraint(
-        "usage_status IN ('pending', 'reported', 'estimated', 'unknown')",
+        "usage_status IN ('pending', 'reported', 'unknown')",
         name="ck_runs_usage_status",
     ),
     sa.ForeignKeyConstraint(
@@ -336,7 +334,6 @@ session_sources = sa.Table(
         ),
     ),
     sa.Column("revision_tag", sa.Text),
-    sa.Column("published_at", sa.DateTime(timezone=True), nullable=True),
     sa.Column("as_of", sa.Text, nullable=True),
     sa.Column("evidence_id", sa.Text, nullable=True),
     sa.Column("first_run_id", pg.UUID(as_uuid=True), nullable=False),
@@ -448,7 +445,6 @@ reports = sa.Table(
     sa.Column("body_markdown", sa.Text, nullable=False),
     sa.Column("citations", pg.JSONB, nullable=False),
     sa.Column("data_summary", pg.JSONB, nullable=False),
-    sa.Column("summary", pg.JSONB(none_as_null=True), nullable=True),
     sa.Column("model", sa.Text, nullable=False),
     sa.Column("mode", sa.Text, nullable=False),
     sa.Column("elapsed_s", sa.Float, nullable=True),

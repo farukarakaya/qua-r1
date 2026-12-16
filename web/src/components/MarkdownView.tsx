@@ -142,18 +142,7 @@ function renderBlock(
                 {(row) => (
                   <tr>
                     <For each={row}>
-                      {(cell) => {
-                        const [first] = cell;
-                        const isDate =
-                          cell.length === 1 &&
-                          first.kind === "text" &&
-                          /^\d{4}-\d{2}-\d{2}(?:, failed)?$/.test(first.text);
-                        return (
-                          <td classList={{ "qua-table-date": isDate }}>
-                            {renderInlineList(cell, onSelectCitation, getSources)}
-                          </td>
-                        );
-                      }}
+                      {(cell) => <td>{renderInlineList(cell, onSelectCitation, getSources)}</td>}
                     </For>
                   </tr>
                 )}

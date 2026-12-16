@@ -1,16 +1,15 @@
 [project]
 name = "trading-r1"
 version = "0.1.3"
-description = "The terminal for financial research and analysis: an agent over market data, web research and compute tools for valuation, risk, portfolio, fixed income and derivatives."
+description = "Qua hosted financial research platform: an agent over Turkish market data, web research, and quantitative compute tools."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"
-license-files = ["LICENSE", "trading_r1/report/fonts/OFL-*.txt"]
+license-files = ["LICENSE"]
 authors = [{ name = "Tauric Research" }]
-keywords = ["finance", "research", "agent", "terminal", "llm", "valuation", "quantitative"]
+keywords = ["finance", "research", "agent", "llm", "valuation", "quantitative", "bist"]
 classifiers = [
     "Development Status :: 4 - Beta",
-    "Environment :: Console",
     "Intended Audience :: Financial and Insurance Industry",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.14",
@@ -31,10 +30,6 @@ dependencies = [
     "numpy>=2.5.4",
     "scipy>=1.18.1",
     "anthropic>=2.4.0",
-    "markdown-it-py>=4.2.0",
-    "cronsim>=2.7",
-    "reportlab>=5.1.0",
-    "svgelements>=1.9.6",
     "borsapy @ git+https://github.com/farukarakaya/borsapy.git@a7078e15691a30f61b023037b9dedf06e90e9315",
     "dbos>=3.7.0",
     "sqlalchemy[asyncio]>=2.1.9",
@@ -47,14 +42,15 @@ dependencies = [
 allow-direct-references = true
 
 [project.urls]
-Homepage = "https://github.com/TauricResearch/Trading-R1"
-Issues = "https://github.com/TauricResearch/Trading-R1/issues"
+Homepage = "https://github.com/farukarakaya/qua-r1"
+Issues = "https://github.com/farukarakaya/qua-r1/issues"
 
 [project.scripts]
 trading-r1 = "trading_r1.cli:main"
 
 [dependency-groups]
 dev = [
+    "markdown-it-py>=4.2.0",
     "ruff>=0.17.3",
 ]
 
@@ -64,17 +60,6 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["trading_r1"]
-
-# The Bun TUI ships inside the wheel (at trading_r1/_tui/) so an installed `trading-r1` can
-# launch the interactive UI. Only the runtime files: src, the configs bun reads
-# (package.json/tsconfig/bunfig) and the lockfile for first-run install. node_modules stays out
-# (deps install on first run).
-[tool.hatch.build.targets.wheel.force-include]
-"tui/src" = "trading_r1/_tui/src"
-"tui/package.json" = "trading_r1/_tui/package.json"
-"tui/tsconfig.json" = "trading_r1/_tui/tsconfig.json"
-"tui/bunfig.toml" = "trading_r1/_tui/bunfig.toml"
-"tui/bun.lock" = "trading_r1/_tui/bun.lock"
 
 [tool.ruff]
 line-length = 100

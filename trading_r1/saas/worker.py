@@ -6,11 +6,11 @@
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
 import contextlib
 import dataclasses
 import logging
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass
 from datetime import timedelta
@@ -24,8 +24,8 @@ from sqlalchemy.dialects import postgresql as pg
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from trading_r1 import __version__
-from trading_r1.providers.usage import TokenBudget, TokenBudgetExceeded, bounded, metered
-from trading_r1.runtime.session.recorder import failure_text, redact
+from trading_r1.providers.usage import metered
+from trading_r1.runtime.redact import failure_text, redact
 from trading_r1.runtime.sources import source_event_revision
 from trading_r1.saas.attachments import attachment_to_content_block, hydrate_history_messages
 from trading_r1.saas.config import HostedConfig
@@ -40,8 +40,6 @@ from trading_r1.saas.engine import (
     EngineRunOutcome,
     EngineRunRequest,
     HostedResearchEngine,
-    ResearchEngine,
-    StubResearchEngine,
     _total_tokens,
 )
 from trading_r1.saas.events import PROVIDER_FAILURE_MESSAGE, sanitize_event, sanitize_questions
@@ -57,6 +55,7 @@ from trading_r1.saas.models import (
     workspace_quota_periods,
 )
 from trading_r1.saas.wiki.jobs import (
+    create_wiki_client,
     register_crawl_workflows,
     register_deep_dive_workflows,
     register_refresh_workflow,
@@ -110,11 +109,10 @@ def build_research_engine(
     config: HostedConfig,
     *,
     worker_db: AsyncEngine | None = None,
-) -> ResearchEngine:
-    if config.engine_mode == "stub":
-        return StubResearchEngine()
+) -> HostedResearchEngine:
     return HostedResearchEngine(
         worker_db=worker_db,
+        runtime_config=config.runtime_config,
     )
 
 
@@ -236,18 +234,21 @@ async def _persist_live_items(
     """Persist evidence records and session sources before the run events that reference them."""
     if not items:
         return
-    sess_row = (
-        (
-            await conn.execute(
-                sa.select(sessions.c.next_evidence_num)
-                .where(sessions.c.workspace_id == workspace_id, sessions.c.id == session_id)
-                .with_for_update()
+    has_evidence = any(item_type == "evidence" for item_type, _ in items)
+    next_ev_num = 1
+    if has_evidence:
+        sess_row = (
+            (
+                await conn.execute(
+                    sa.select(sessions.c.next_evidence_num)
+                    .where(sessions.c.workspace_id == workspace_id, sessions.c.id == session_id)
+                    .with_for_update()
+                )
             )
+            .mappings()
+            .one()
         )
-        .mappings()
-        .one()
-    )
-    next_ev_num = int(sess_row["next_evidence_num"])
+        next_ev_num = int(sess_row["next_evidence_num"])
     now = utc_now()
     ev_rows: list[dict[str, Any]] = []
     events_batch: list[tuple[str, dict[str, Any]]] = []
@@ -292,7 +293,6 @@ async def _persist_live_items(
                         source_index=int(data.get("index") or 0),
                         url=str(data["url"]),
                         title=str(data.get("title") or data["url"]),
-                        published_at=None,
                         as_of=data.get("as_of"),
                         evidence_id=None,
                         revision_tag=revision_tag,
@@ -403,17 +403,7 @@ async def _finish_unfinished_run(
         if cancelled
         else "Worker stopped before saving a report. Retry to start a new run."
     )
-    charge = 0
-    if started:
-        reserved = int(run_row["reserved_amount"])
-        if reserved > 0:
-            charge = (
-                reserved
-                if config.engine_mode == "research"
-                else min(reserved, config.conservative_cancel_cost)
-            )
-        else:
-            charge = config.conservative_cancel_cost
+    charge = config.conservative_cancel_cost if started else 0
     await _settle_quota(
         conn,
         workspace_id=workspace_id,
@@ -487,12 +477,7 @@ async def _claim_or_recover(
             runs.c.status == "completed",
             runs.c.session_seq < run_row["session_seq"],
         )
-        through_seq = sess_row["compaction_through_seq"]
         history: list[dict[str, Any]] = []
-        if sess_row["compaction_summary"]:
-            history.extend(list(sess_row["compaction_summary"]))
-        if through_seq is not None:
-            completed_q = completed_q.where(runs.c.session_seq > int(through_seq))
         completed_q = completed_q.order_by(runs.c.session_seq.asc())
         for (msgs,) in (await conn.execute(completed_q)).all():
             if isinstance(msgs, list):
@@ -627,7 +612,12 @@ async def _claim_or_recover(
         )
 
         profile_snap = dict(run_row["profile_snapshot"] or {})
-        reserved_amt = int(run_row["reserved_amount"])
+        raw_allowed = profile_snap.get("allowed_tools")
+        allowed_tools = (
+            tuple(raw_allowed)
+            if raw_allowed is not None
+            else (tuple(config.allowed_tools) if config.allowed_tools is not None else None)
+        )
         return EngineRunRequest(
             workspace_id=str(workspace_id),
             session_id=str(session_id),
@@ -643,10 +633,9 @@ async def _claim_or_recover(
             model_profile=str(profile_snap.get("profile") or config.model_profile),
             reader_profile=profile_snap.get("reader_profile") or config.reader_profile,
             enable_istfin=bool(profile_snap.get("enable_istfin", config.enable_istfin)),
-            allowed_tools=tuple(profile_snap.get("allowed_tools") or config.allowed_tools),
+            allowed_tools=allowed_tools,
             per_run_timeout_s=config.per_run_timeout_s,
             per_run_tool_limit=config.per_run_tool_limit,
-            per_run_token_limit=reserved_amt if reserved_amt > 0 else config.per_run_token_limit,
             provider_credentials=dict(config.provider_credentials),
             attachments=run_att_blocks,
             requested_by=str(run_row["requested_by"]),
@@ -676,7 +665,6 @@ async def _finalize_run(
     id_remap: dict[str, str],
     error_code: str | None = None,
     error_message: str | None = None,
-    token_budget: TokenBudget | None = None,
 ) -> str:
     now = utc_now()
     async with workspace_tx(db, workspace_id) as conn:
@@ -787,7 +775,6 @@ async def _finalize_run(
                     source_index=src_idx,
                     url=src_url,
                     title=str(src["title"]),
-                    published_at=None,
                     as_of=src.get("as_of"),
                     evidence_id=mapped_ref,
                     revision_tag=rev_tag,
@@ -813,16 +800,8 @@ async def _finalize_run(
 
         usage_map = outcome.token_usage if (outcome and outcome.token_usage) else live_usage
         reported = outcome.reported_tokens if outcome else _total_tokens(live_usage)
-        if token_budget is not None and token_budget.attempted:
-            settled = max(reported, token_budget.charged)
-            usage_status = "unknown" if token_budget.unknown else "reported"
-        elif reported == 0 and (usage_map or final_status in ("cancelled", "failed")):
-            reserved = int(run_row["reserved_amount"])
-            settled = (
-                min(reserved, config.conservative_cancel_cost)
-                if reserved > 0
-                else config.conservative_cancel_cost
-            )
+        if reported == 0 and (usage_map or final_status in ("cancelled", "failed")):
+            settled = config.conservative_cancel_cost
             usage_status = "unknown"
         else:
             settled = reported
@@ -866,7 +845,6 @@ async def _finalize_run(
                     body_markdown=outcome.report_markdown,
                     citations=citations,
                     data_summary=data_summary,
-                    summary=outcome.report_summary,
                     model=outcome.model
                     or str((run_row["profile_snapshot"] or {}).get("profile") or ""),
                     mode=str(run_row["mode"]),
@@ -936,7 +914,8 @@ async def execute_run_async(runtime: WorkerRuntime, workspace_id: str, run_id: s
     rid = UUID(run_id)
     db = create_hosted_async_engine(
         runtime.config.effective_worker_url(),
-        poolclass=sa.pool.NullPool,
+        pool_size=4,
+        max_overflow=12,
     )
     try:
         claimed = await _claim_or_recover(db, runtime.config, wid, rid)
@@ -982,43 +961,30 @@ async def execute_run_async(runtime: WorkerRuntime, workspace_id: str, run_id: s
             on_evidence=on_evidence,
             wait_for_answers=partial(_wait_for_answers, db, wid, rid, runtime.config.cancel_poll_s),
         )
-        if (
-            runtime.engine_factory is build_research_engine
-            and runtime.config.engine_mode == "research"
-        ):
+        if runtime.engine_factory is build_research_engine:
             engine = build_research_engine(runtime.config, worker_db=db)
         else:
             engine = runtime.engine_factory(runtime.config)
-        limit = (
-            claimed.per_run_token_limit
-            if claimed.per_run_token_limit is not None
-            else runtime.config.per_run_token_limit
-        )
         outcome = None
         error_code = error_message = None
         final_status = "failed"
-        budget_ctx = bounded(limit) if limit is not None else contextlib.nullcontext(None)
-        with metered() as live_usage, budget_ctx as token_budget:
+        poll_interval = runtime.config.cancel_poll_s
+        flush_interval = min(poll_interval, 0.25)
+        with metered() as live_usage:
             task = asyncio.create_task(engine.execute(req, on_event))
+            last_cancel_check = time.monotonic()
             try:
                 while not task.done():
-                    await asyncio.sleep(min(runtime.config.cancel_poll_s, 0.15))
+                    await asyncio.sleep(flush_interval)
                     batch = drain()
                     if batch:
                         await _flush_live_batch(db, wid, sid, rid, batch, id_remap)
-                    if await _is_cancel_requested(db, wid, rid):
-                        final_status = "cancelled"
-                        break
-                    if (
-                        limit is not None
-                        and max(
-                            token_budget.charged if token_budget is not None else 0,
-                            _total_tokens(live_usage),
-                        )
-                        > limit
-                    ):
-                        error_code = "token_limit_exceeded"
-                        break
+                    now_mono = time.monotonic()
+                    if now_mono - last_cancel_check >= poll_interval:
+                        last_cancel_check = now_mono
+                        if await _is_cancel_requested(db, wid, rid):
+                            final_status = "cancelled"
+                            break
             finally:
                 if not task.done():
                     task.cancel()
@@ -1026,11 +992,6 @@ async def execute_run_async(runtime: WorkerRuntime, workspace_id: str, run_id: s
 
         if final_status == "cancelled":
             error_code, error_message = "cancelled", "Run cancelled by user."
-        elif error_code or isinstance(
-            None if task.cancelled() else task.exception(), TokenBudgetExceeded
-        ):
-            error_code = "token_limit_exceeded"
-            error_message = "Run reached its token limit."
         elif task.cancelled():
             final_status, error_code, error_message = "cancelled", "cancelled", "Run cancelled."
         elif (exc := task.exception()) is not None:
@@ -1042,7 +1003,6 @@ async def execute_run_async(runtime: WorkerRuntime, workspace_id: str, run_id: s
             outcome = task.result()
             final_status = outcome.status
             error_code = outcome.error_code
-            # Engine messages may contain upstream details. The hosted API publishes safe copy.
             if final_status == "cancelled" and error_code == "cancelled":
                 error_message = "Run cancelled."
             elif error_code:
@@ -1059,7 +1019,6 @@ async def execute_run_async(runtime: WorkerRuntime, workspace_id: str, run_id: s
             id_remap=id_remap,
             error_code=error_code,
             error_message=error_message,
-            token_budget=token_budget,
         )
     except Exception as exc:
         _LOG.error(
@@ -1068,7 +1027,7 @@ async def execute_run_async(runtime: WorkerRuntime, workspace_id: str, run_id: s
             failure_text(exc),
             exc_info=True,
         )
-        raise RuntimeError("Qua could not persist the research run.") from None
+        raise RuntimeError("Qua could not persist the research run.") from exc
     finally:
         await db.dispose()
 
@@ -1171,12 +1130,7 @@ def _init_dbos(
     run_dbos_migrations: bool,
 ) -> DBOS:
     global _ACTIVE_RUNTIME
-    wiki_client = DBOSClient(
-        system_database_url=normalize_sqlalchemy_url(config.effective_worker_url()),
-        application_name="qua-saas",
-        lazy=True,
-        retry_connection_errors=False,
-    )
+    wiki_client = create_wiki_client(config)
     _ACTIVE_RUNTIME = WorkerRuntime(config, engine_factory, wiki_client)
 
     dbos_cfg: DBOSConfig = {
@@ -1235,9 +1189,6 @@ def start_worker(
                 queue, global_concurrency=concurrency, polling_interval_sec=queue_poll_interval_s
             )
         assert _ACTIVE_RUNTIME is not None
-        # Remove the retired brief recovery schedule from existing deployments.
-        with contextlib.suppress(Exception):
-            DBOS.delete_schedule("qua_wiki_brief_recovery")
         if config.wiki_crawl_enabled and _ACTIVE_RUNTIME.crawl_workflows is not None:
             news_wf, fetch_wf, radar_wf = _ACTIVE_RUNTIME.crawl_workflows
             DBOS.apply_schedules(
@@ -1305,29 +1256,6 @@ def start_worker(
     return instance
 
 
-async def start_worker_async(
-    config: HostedConfig,
-    *,
-    engine_factory: Any = build_research_engine,
-    run_dbos_migrations: bool = False,
-    queue_poll_interval_s: float = 0.25,
-) -> DBOS:
-    """Async counterpart to :func:`start_worker` when an event loop is already running."""
-    loop = asyncio.get_running_loop()
-    with concurrent.futures.ThreadPoolExecutor(
-        max_workers=1, thread_name_prefix="qua-dbos"
-    ) as pool:
-        return await loop.run_in_executor(
-            pool,
-            lambda: start_worker(
-                config,
-                engine_factory=engine_factory,
-                run_dbos_migrations=run_dbos_migrations,
-                queue_poll_interval_s=queue_poll_interval_s,
-            ),
-        )
-
-
 def stop_worker() -> None:
     """Shut down DBOS cleanly and clear active runtime state."""
     global _ACTIVE_RUNTIME, _RECONCILER
@@ -1342,12 +1270,3 @@ def stop_worker() -> None:
     if runtime is not None and runtime.wiki_client is not None:
         with contextlib.suppress(Exception):
             runtime.wiki_client.destroy()
-
-
-async def stop_worker_async() -> None:
-    """Async counterpart to :func:`stop_worker` without touching the default executor."""
-    loop = asyncio.get_running_loop()
-    with concurrent.futures.ThreadPoolExecutor(
-        max_workers=1, thread_name_prefix="qua-dbos"
-    ) as pool:
-        await loop.run_in_executor(pool, stop_worker)

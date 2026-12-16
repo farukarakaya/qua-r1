@@ -44,11 +44,6 @@ class WikiFreshnessTests(unittest.TestCase):
                 behind = is_coverage_fresh(family, monday, now=monday, covered_through=friday)
                 self.assertFalse(behind.fresh)
                 self.assertEqual(behind.reason, "missing_latest_session")
-                self.assertFalse(
-                    is_coverage_fresh(
-                        family, monday - timedelta(minutes=15), now=monday, intraday=True
-                    ).fresh
-                )
 
     def test_disclosure_window_switches_at_istanbul_market_hours(self) -> None:
         friday_open = datetime(2026, 11, 27, 7, tzinfo=UTC)
@@ -310,12 +305,6 @@ class WikiAdapterTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(
             adapters.resolve_bist_reporting_group(
-                "BASGZ", financial_group="UFRS", sector="MALİ KURULUŞLAR", explicit_group=True
-            ),
-            ("UFRS", "MALİ KURULUŞLAR"),
-        )
-        self.assertEqual(
-            adapters.resolve_bist_reporting_group(
                 "AKBNK",
                 financial_group="UFRS",
                 sector="MALİ KURULUŞLAR",
@@ -418,7 +407,7 @@ class WikiAdapterTests(unittest.IsolatedAsyncioTestCase):
         ]
         batch = await adapters.fetch_bist_statements_batch(
             "THYAO",
-            fetch=AsyncMock(return_value=(rows, [], "XI_29", "Transportation")),
+            fetch=AsyncMock(return_value=(rows, [], [], "XI_29", "Transportation")),
         )
         by_key = {
             (obs.period_type, obs.period_end, obs.metric_key): obs for obs in batch.observations
@@ -441,7 +430,7 @@ class WikiAdapterTests(unittest.IsolatedAsyncioTestCase):
         ]
         annual_only = await adapters.fetch_bist_statements_batch(
             "THYAO",
-            fetch=AsyncMock(return_value=(fy_only, [], "XI_29", "Transportation")),
+            fetch=AsyncMock(return_value=(fy_only, [], [], "XI_29", "Transportation")),
         )
         self.assertFalse(any(obs.period_type == "quarter" for obs in annual_only.observations))
         self.assertTrue(
@@ -573,10 +562,7 @@ class WikiAdapterTests(unittest.IsolatedAsyncioTestCase):
             "event_at": now,
             "observed_at": now,
             "confidence": Decimal("1.00"),
-            "grouping_tier": "deterministic",
             "primary_filing_key": None,
-            "cluster_reviewed_seq": 5,
-            "is_major": False,
         }
 
         class _FakeResult:
@@ -606,16 +592,11 @@ class WikiAdapterTests(unittest.IsolatedAsyncioTestCase):
         )
         planned = changes.rows[models.events]
         self.assertEqual(len(planned), 2)
-        self.assertEqual({len(row) for row in planned}, {len(planned[0])})
-        by_id = {row["id"]: row for row in planned}
-        self.assertEqual(by_id[ev_existing_id]["cluster_reviewed_seq"], 5)
-        self.assertIsNone(
-            next(row for rid, row in by_id.items() if rid != ev_existing_id)["cluster_reviewed_seq"]
-        )
+        self.assertEqual({tuple(sorted(row)) for row in planned}, {tuple(sorted(planned[0]))})
         compiled = (
             postgresql.insert(models.events).values(planned).compile(dialect=postgresql.dialect())
         )
-        self.assertIn("cluster_reviewed_seq", str(compiled))
+        self.assertIn("INSERT INTO wiki.events", str(compiled))
 
     async def test_crawler_guards_feed_requests_and_matches_turkish_names(self) -> None:
         with self.assertRaises(ToolError) as err:
@@ -631,8 +612,7 @@ class WikiAdapterTests(unittest.IsolatedAsyncioTestCase):
                     "ticker": None,
                     "name": "Türkiye İş Bankası",
                 }
-            ],
-            [],
+            ]
         )
         matched = crawler._match_entities("TÜRKİYE İŞ BANKASI açıkladı", tickers, patterns)
         self.assertEqual(matched, ("XIST:ISCTR",))

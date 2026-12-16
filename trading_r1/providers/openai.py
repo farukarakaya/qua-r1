@@ -18,14 +18,10 @@ verbatim, which keeps the encrypted reasoning chain intact across tool calls.
 
 from __future__ import annotations
 
-import base64
-from contextlib import nullcontext
 from typing import Any
 
 from trading_r1.providers.base import (
     AssistantTurn,
-    Completion,
-    DeltaCallback,
     Provider,
     ToolCall,
     function_schemas,
@@ -160,82 +156,12 @@ class OpenAIProvider(Provider):
     # a 400 with code `context_length_exceeded`
     overflow_signatures = ("exceeds the context window", "context_length_exceeded")
 
-    async def _complete_structured(
-        self,
-        content: list[dict[str, Any]],
-        *,
-        instructions: str,
-        response_schema: dict[str, Any],
-    ) -> Completion:
-        client = (
-            client_for(self.profile)
-            if self.client is None
-            else nullcontext(self.client.with_options(max_retries=0))
-        )
-        async with client as cl:
-            response = await cl.responses.create(
-                model=self.profile.model,
-                instructions=instructions,
-                input=[{"role": "user", "content": content}],
-                store=False,
-                text={
-                    "format": {
-                        "type": "json_schema",
-                        "name": "output",
-                        "strict": True,
-                        "schema": response_schema,
-                    }
-                },
-            )
-        record_openai(self.profile.name, response)
-        return Completion(
-            response.output_text, "stop" if response.status == "completed" else "error"
-        )
-
-    async def complete_pdf(
-        self,
-        pdf: bytes,
-        *,
-        instructions: str,
-        prompt: str,
-        response_schema: dict[str, Any],
-    ) -> Completion:
-        """Send a whole PDF inline in one structured Responses call, without retries or tools."""
-        data = base64.b64encode(pdf).decode("ascii")
-        return await self._complete_structured(
-            [
-                {
-                    "type": "input_file",
-                    "filename": "source.pdf",
-                    "file_data": f"data:application/pdf;base64,{data}",
-                },
-                {"type": "input_text", "text": prompt},
-            ],
-            instructions=instructions,
-            response_schema=response_schema,
-        )
-
-    async def complete_json(
-        self,
-        prompt: str,
-        *,
-        instructions: str,
-        response_schema: dict[str, Any],
-    ) -> Completion:
-        """Send text in one structured Responses call, without retries or tools."""
-        return await self._complete_structured(
-            [{"type": "input_text", "text": prompt}],
-            instructions=instructions,
-            response_schema=response_schema,
-        )
-
     async def generate(
         self,
         messages: list[dict[str, Any]],
         *,
         tools: list[dict[str, Any]] | None = None,
         max_tokens: int,
-        on_delta: DeltaCallback | None = None,
     ) -> AssistantTurn:
         owned = self.client is None
         cl = self.client or client_for(self.profile)
@@ -257,16 +183,7 @@ class OpenAIProvider(Provider):
             kwargs["tools"] = responses_tools
 
         try:
-            if on_delta is None:
-                resp = await cl.responses.create(**kwargs)
-            else:
-                async with cl.responses.stream(**kwargs) as stream:
-                    async for ev in stream:
-                        if ev.type == "response.reasoning_summary_text.delta":
-                            on_delta("reasoning", ev.delta)
-                        elif ev.type == "response.output_text.delta":
-                            on_delta("content", ev.delta)
-                    resp = await stream.get_final_response()
+            resp = await cl.responses.create(**kwargs)
         finally:
             if owned:
                 await cl.close()

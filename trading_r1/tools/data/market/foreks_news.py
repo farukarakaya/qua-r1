@@ -25,8 +25,7 @@ from trading_r1.contract.spec import Output, Provenance, Result, ToolError, Tool
 from trading_r1.contract.units import Code
 from trading_r1.tools.data import articles, bist
 from trading_r1.tools.data.articles import NEWS_PAGE, Article
-from trading_r1.tools.data.common import Symbol
-from trading_r1.tools.data.tauric import provenance
+from trading_r1.tools.data.common import Symbol, provenance
 
 _FEED_URL = "https://www.foreks.com/rss"
 _MAX_BYTES = 1024 * 1024

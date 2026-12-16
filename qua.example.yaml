@@ -1,38 +1,21 @@
 # Copyright 2026 Tauric Research
 # SPDX-License-Identifier: Apache-2.0
-# Qua YAML configuration reference. Copy to qua.yaml and omit unused sections/keys.
-# Precedence: defaults < legacy JSON < YAML < .env < shell (CLI flags win).
-# Use ${NAME} for required env vars or ${NAME:-fallback} for defaults. Relative paths resolve from this file.
+# Qua SaaS YAML configuration reference. Copy to qua.yaml and omit unused sections/keys.
+# Precedence: defaults < YAML < .env < shell (CLI flags win).
+# Use ${NAME} for required env vars or ${NAME:-fallback} for defaults.
 
 env:
-  # Terminal state and backend connection. null leaves the existing environment unchanged.
-  TR1_HOME: null
-  TR1_REPORTS_DIR: null
-  TR1_API_URL: null
-  TR1_PORT: 8765
-  TR1_PROFILE: null
-  TR1_MODE: null
-  TR1_SKILLS_DIR: null
-  TR1_LOG_LEVEL: WARNING
-  TR1_LOG_FILE: null
-
-  # Optional legacy JSON files. Inline profiles/runtime below override their values.
-  TR1_SETTINGS_FILE: null
-  TR1_PROVIDERS_CONFIG: null
-  TR1_RUNTIME_CONFIG: null
-
   # Credentials. Resolve from the shell or an explicit --env-file; do not commit real values.
   OPENAI_API_KEY: ${OPENAI_API_KEY:-}
   OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
   GEMINI_API_KEY: ${GEMINI_API_KEY:-}
   ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
-  TAURIC_API_KEY: ${TAURIC_API_KEY:-}
   ISTFIN_API_KEY: ${ISTFIN_API_KEY:-}
   EVDS_API_KEY: ${EVDS_API_KEY:-}
   GATEWAY_API_KEY: ${GATEWAY_API_KEY:-}
   OPENCODE_API_KEY: ${OPENCODE_API_KEY:-}
 
-  # Optional model environment overrides. Values here are defaults below .env/shell overrides.
+  # Optional OpenAI model overrides.
   OPENAI_BASE_URL: null
   QUA_MODEL: null
   QUA_REASONING_EFFORT: null
@@ -41,8 +24,8 @@ env:
   TR1_GPT_BASE_URL: null
   TR1_GPT_API_KEY: null
 
-# Profile examples (placeholder models; select via TR1_PROFILE or saas.*_model_profile).
-# Set role: backbone|reader|ocr and provider: chat|openai-responses|gemini|anthropic.
+# Profile examples (placeholder models; select via saas.*_model_profile).
+# Set role: backbone|reader and provider: chat|openai-responses|gemini|anthropic.
 profiles:
   custom-analyst:
     model: vendor/your-model-id
@@ -58,54 +41,27 @@ profiles:
       presence_penalty: 0.0
     reasoning_effort: null
     extra_body: {}
-    # Extra HTTP headers for model requests. `session_header` names the header that carries
-    # the active conversation ID (for example x-opencode-session for OpenCode Go).
     headers: {}
     session_header: null
     adapter: null
     provider: chat
     role: backbone
     reader_profile: custom-reader
-    display:
-      kind: cloud
-      provider_label: Custom API
-      order: 100
 
-  # A separate reader model, sharing the same gateway and credential.
   custom-reader:
     extends: custom-analyst
     role: reader
     model: vendor/your-reader-model-id
     reader_profile: null
 
-  # Another OpenAI-compatible endpoint, independent from the analyst.
-  wiki-brief:
-    provider: chat
-    base_url: https://gateway.example/v1
-    model: your-brief-model-id
-    api_key_env: GATEWAY_API_KEY
-
-  # PDF imports use this dedicated profile, independently from the analyst.
-  # Uncomment to customize the existing gpt-ocr profile.
-  # gpt-ocr:
-  #   provider: openai-responses
-  #   role: ocr
-  #   model: your-pdf-capable-model-id
-  #   base_url: https://ocr.example/v1
-  #   api_key_env: TR1_GPT_OCR_API_KEY
-
-# Runtime controls for terminal/local research and shared provider/tool operations.
-# SaaS per_run_timeout_s and per_run_tool_limit take precedence over runtime.limits
-# for hosted analyst runs. Hosted job quotas use saas settings, not runtime.jobs.
-# runtime.service controls the local loopback backend, not SaaS queue concurrency.
+# Shared runtime limits for analyst, reader, web retrieval, and market data calls.
+# saas.per_run_timeout_s and saas.per_run_tool_limit take precedence over runtime.limits.
 runtime:
-  # Main analyst output allowance and truncation escalation.
   generation:
     max_tokens: 16384
     max_tokens_ceiling: 65536
     max_tokens_escalation_factor: 2
 
-  # Run duration, rounds, tool calls and retry ceilings.
   limits:
     per_call_timeout_s: 600.0
     run_timeout_s: 2700
@@ -117,20 +73,17 @@ runtime:
     max_regenerate_retries: 3
     wrap_up_reserve_s: 240
 
-  # Delay between transient retries.
   backoff:
     base_delay_s: 1.0
     max_delay_s: 30.0
     jitter: true
 
-  # Context compaction and the context-window assumption when a model states none.
   recovery:
     auto_compact: true
     compaction_threshold: 0.8
     compaction_keep_recent_tool_results: 12
     context_window: 262144
 
-  # Web-page extraction size, output allowance and concurrency.
   reader:
     max_tokens: 8192
     max_concurrency: 5
@@ -138,22 +91,10 @@ runtime:
     pdf_max_pages_per_read: 12
     pdf_max_verbatim_chars: 40000
 
-  # Optional numerical verification stage. Adds model/tool work.
   verify:
     enabled: false
     max_rounds: 4
 
-  # Optional review against source evidence.
-  grounding:
-    enabled: false
-
-  # Local-model readiness probes.
-  probe:
-    timeout_s: 3.0
-    attempts: 3
-    pause_s: 2.0
-
-  # Web retrieval timeouts, retries and concurrency.
   fetch:
     timeout_s: 30.0
     quick_timeout_s: 8.0
@@ -166,152 +107,43 @@ runtime:
     parse_timeout_s: 25.0
     pdf_parse_timeout_s: 60.0
 
-  # Market-provider HTTP timeouts and retries.
   data:
     connect_timeout_s: 10.0
     read_timeout_s: 60.0
     attempts: 4
 
-  # Local scheduled-research limits and retained sessions.
-  jobs:
-    run_tokens: 1500000
-    daily_tokens: 6000000
-    concurrency: 2
-    late_grace_s: 1800.0
-    min_interval_s: 900.0
-    sessions_kept: 30
-
-  # Local backend run concurrency and user-question timeout.
-  service:
-    max_research_runs: 3
-    ask_user_timeout_s: 300.0
-
-  # Local report delivery limits.
-  delivery:
-    send_timeout_s: 30.0
-    max_attachment_bytes: 5000000
-
-# Hosted SaaS API, analyst worker and stock-wiki workers.
-# These preserve current defaults; enable IstFin/crawling explicitly when ready.
-# saas dev runs API + worker and uses local dev auth. api/worker are separate processes.
+# Hosted SaaS API, analyst worker, and BIST cache / radar / deep-dive workers.
 saas:
-  # PostgreSQL connections. Separate migrator/worker URLs are optional.
   database_url: ${QUA_SAAS_DATABASE_URL:-}
   migrator_database_url: null
   worker_database_url: null
 
-  # API network and browser assets. CLI --host/--port override api_host/api_port.
   api_host: 127.0.0.1
   api_port: 8080
   app_origin: http://127.0.0.1:8080
-  # Path to the built web UI. null serves only the API; omit to auto-detect the build.
   static_dir: ./web/dist
 
-  # Browser session authentication. Use an environment reference for session_secret.
   session_secret: ${QUA_SAAS_SESSION_SECRET:-}
   cookie_name: qua_session
   cookie_secure: true
   session_ttl_s: 86400
   dev_auth_enabled: false
 
-  # Production sign-in: Firebase email link. saas dev uses development authentication instead.
-  # The API key is the public web key. Auth domain defaults to <project>.firebaseapp.com.
   firebase_project_id: ''
   firebase_api_key: ''
   firebase_auth_domain: ''
 
-  # Analyst/reader selection, provider availability, allowed tools. stub is for development tests.
-  engine_mode: research
   model_profile: gpt
   reader_profile: null
   enable_istfin: false
-  allowed_tools:
-  - web.search
-  - web.visit
-  - web.compose_citations
-  - core.update_plan
-  - core.calc
-  - data.market.prices
-  - data.market.quotes
-  - data.market.news
-  - data.market.foreks_news
-  - data.market.aligned_prices
-  - data.market.bist
-  - data.market.bist_corporate_actions
-  - data.market.bist_screen
-  - data.market.bist_sectors
-  - data.market.istfin_news
-  - data.market.istfin_disclosure
-  - data.market.istfin_ratios
-  - data.market.bist_dossier
-  - data.market.bist_deep_dive
-  - data.market.news_radar
-  - data.macro.turkey
-  - compute.valuation.wacc
-  - compute.valuation.dcf
-  - compute.valuation.dcf_sensitivity
-  - compute.valuation.comps
-  - compute.valuation.lbo
-  - compute.modeling.three_statement
-  - compute.risk.correlation
-  - compute.risk.var
-  - compute.risk.beta
-  - compute.risk.volatility
-  - compute.risk.drawdown
-  - compute.risk.stress
-  - compute.statistics.descriptive
-  - compute.statistics.regression
-  - compute.derivatives.binomial
-  - compute.derivatives.black_scholes
-  - compute.derivatives.implied_vol
-  - compute.derivatives.position_greeks
-  - compute.fixed_income.bond
-  - compute.fixed_income.credit_ratios
-  - compute.fixed_income.credit_spread
-  - compute.fixed_income.horizon_return
-  - compute.fixed_income.yield_curve
-  - compute.portfolio.compare
-  - compute.portfolio.backtest
-  - compute.portfolio.decomposition
-  - compute.portfolio.optimization
-  - compute.portfolio.performance
-  - compute.portfolio.rebalance
-  - compute.portfolio.review
-  - compute.technical.bollinger
-  - compute.technical.macd
-  - compute.technical.momentum
-  - compute.technical.moving_average
-  - compute.technical.rsi
-  - data.equity.comps
-  - data.equity.corporate_actions
-  - data.equity.digest
-  - data.equity.earnings
-  - data.equity.estimates
-  - data.equity.filings
-  - data.equity.fundamentals
-  - data.equity.ownership
-  - data.equity.ratios
-  - data.equity.reference
-  - data.macro.series
-  - data.macro.snapshot
-  - data.market.digest
-  - data.market.movers
-  - data.market.positioning
-  - data.market.rates
-  - data.market.sectors
-  - data.market.symbol_search
-  - data.market.vol_term_structure
+  # null enables all registered tools; pass a list to restrict the tool catalog.
+  allowed_tools: null
 
-  # Workspace research quota and per-run operational limits.
-  # per_run_token_limit is a compatibility field; leave null. Hosted reservations
-  # are computed from workspace quota, not this field.
   default_workspace_budget: 2000000
-  per_run_token_limit: null
   per_run_tool_limit: 30
   per_run_timeout_s: 600
   conservative_cancel_cost: 1000
 
-  # Durable research queue and shared wiki queues.
   queue_name: qua_research
   queue_concurrency: 8
   workspace_concurrency: 2
@@ -322,8 +154,6 @@ saas:
 
   # Background RSS news and BIST refresh. Cron schedules use Europe/Istanbul time.
   wiki_crawl_enabled: false
-  # The worker reads RSS headlines and excerpts over HTTP. Add the news sitemap for wire stories;
-  # list feeds in priority order because an article seen twice in one pass is ingested once.
   wiki_news_feeds:
   - https://www.foreks.com/rss
   - https://www.foreks.com/sitemap-news.xml
@@ -333,15 +163,12 @@ saas:
   - https://www.cnbce.com/rss
   wiki_news_poll_cron: '*/15 * * * *'
   wiki_periodic_fetch_cron: 30 18 * * 1-5
-  # Curate the catalyst radar after the morning and evening news cycles.
   wiki_radar_cron: 30 9,18 * * 1-5
 
-  # Wiki analyst model profile for shared ingestion and summaries.
   wiki_model_profile: gpt
-  # Optional separate profile for catalyst radar curation. null uses wiki_model_profile.
   wiki_radar_model_profile: null
 
-  # Opt-in prebuilt structural BIST deep dives and event-driven delta updates.
+  # Prebuilt structural BIST deep dives and event-driven delta updates.
   wiki_deep_dive_enabled: false
   wiki_deep_dive_queue: qua_wiki_deep_dive
   wiki_deep_dive_concurrency: 1
@@ -350,16 +177,12 @@ saas:
   wiki_deep_dive_full_rebuild_days: 365
   wiki_deep_dive_cron: 0 20 * * 1-5
 
-  # Worker identity and cancellation polling.
   executor_id: qua-worker-1
   cancel_poll_s: 0.5
 
-  # Browser research event streaming and access checks.
   sse_poll_s: 0.25
   sse_max_stream_s: 300.0
   sse_heartbeat_s: 10.0
   sse_membership_check_s: 15.0
 
-  # Advanced explicit credential overlay. Prefer env and profile api_key_env references.
   provider_credentials: {}
-

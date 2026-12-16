@@ -1,7 +1,7 @@
 # Copyright 2026 Tauric Research
 # SPDX-License-Identifier: Apache-2.0
 
-"""Separate hosted FastAPI application factory (distinct from local loopback ``service/app.py``)."""
+"""Hosted FastAPI application factory."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from trading_r1 import __version__
 from trading_r1.saas.auth import FirebaseVerifier
 from trading_r1.saas.config import HostedConfig
 from trading_r1.saas.db import create_hosted_async_engine, normalize_sqlalchemy_url
-from trading_r1.saas.routes import router
+from trading_r1.saas.routers import router
 
 _CSP = (
     "default-src 'self'; "

@@ -20,7 +20,7 @@ from sqlalchemy.pool import NullPool
 
 from trading_r1.contract.spec import ToolError
 from trading_r1.saas.config import HostedConfig
-from trading_r1.saas.db import create_hosted_async_engine, utc_now
+from trading_r1.saas.db import create_hosted_async_engine, normalize_sqlalchemy_url, utc_now
 from trading_r1.saas.wiki import adapters, query
 from trading_r1.saas.wiki import models as wiki_models
 from trading_r1.saas.wiki.crawler import (
@@ -51,6 +51,15 @@ PERIODIC_FETCH_WORKFLOW_NAME = "qua_wiki_periodic_fetch"
 RADAR_WORKFLOW_NAME = "qua_wiki_catalyst_radar"
 DEEP_DIVE_WORKFLOW_NAME = "qua_wiki_deep_dive_build"
 DEEP_DIVE_SWEEP_WORKFLOW_NAME = "qua_wiki_deep_dive_sweep"
+
+
+def create_wiki_client(config: HostedConfig) -> DBOSClient:
+    return DBOSClient(
+        system_database_url=normalize_sqlalchemy_url(config.effective_worker_url()),
+        application_name="qua-saas",
+        lazy=True,
+        retry_connection_errors=False,
+    )
 
 
 async def enqueue_refresh_batch(
@@ -238,6 +247,9 @@ async def _run_periodic_fetch(
             return await run_periodic_bist_fetch(
                 db,
                 enable_istfin=config.enable_istfin,
+                extra_symbols=config.wiki_deep_dive_symbols
+                if config.wiki_deep_dive_enabled
+                else (),
                 enqueue_refresh=refresh_hook,
                 now=as_of,
             )
@@ -271,8 +283,7 @@ async def enqueue_deep_dive(
         "queue_name": queue,
         "deduplication_id": dedup_key,
     }
-    with suppress(DBOSQueueDeduplicatedError):
-        await client.enqueue_async(options, adapters.bist_key(symbol), mode)
+    await client.enqueue_async(options, adapters.bist_key(symbol), mode)
 
 
 async def _run_deep_dive_build(
@@ -293,7 +304,7 @@ async def _run_deep_dive_build(
         await db.dispose()
 
 
-async def _run_deep_dive_sweep(
+async def run_deep_dive_sweep(
     config: HostedConfig, client: DBOSClient | None, as_of: datetime | None = None
 ) -> int:
     if not config.wiki_deep_dive_enabled or not config.wiki_deep_dive_symbols or client is None:
@@ -314,8 +325,8 @@ async def _run_deep_dive_sweep(
                     current = await query.read_active_deep_dive(conn, entity_id)
                     seq = await query.latest_entity_commit_seq(conn, entity_id)
                     after_seq = int(current["as_of_commit_seq"]) if current else 0
-                    new_events, _ = await query.read_entity_events_since(
-                        conn, entity_id, after_commit_seq=after_seq
+                    new_events = await query.read_build_events(
+                        conn, entity_id, after_commit_seq=after_seq, through_commit_seq=seq
                     )
                     mode = decide_deep_dive_mode(
                         current,
@@ -325,14 +336,15 @@ async def _run_deep_dive_sweep(
                     )
             if mode is None:
                 continue
-            await enqueue_deep_dive(
-                client,
-                config.wiki_deep_dive_queue,
-                symbol=key,
-                mode=mode,
-                dedup_key=f"deep-dive:{key}:{mode}:{seq}",
-            )
-            queued += 1
+            with suppress(DBOSQueueDeduplicatedError):
+                await enqueue_deep_dive(
+                    client,
+                    config.wiki_deep_dive_queue,
+                    symbol=key,
+                    mode=mode,
+                    dedup_key=f"deep-dive:{key}:{mode}:{seq}",
+                )
+                queued += 1
         return queued
     finally:
         await db.dispose()
@@ -354,7 +366,7 @@ def register_deep_dive_workflows(
 
     @DBOS.step(name="qua_wiki_run_deep_dive_sweep", retries_allowed=True)
     def run_sweep_step(scheduled_time: datetime | None = None) -> int:
-        return asyncio.run(_run_deep_dive_sweep(config, client, scheduled_time))
+        return asyncio.run(run_deep_dive_sweep(config, client, scheduled_time))
 
     @DBOS.workflow(name=DEEP_DIVE_SWEEP_WORKFLOW_NAME)
     def deep_dive_sweep_workflow(

@@ -151,27 +151,8 @@ def metered() -> Iterator[Usage]:
         _meter.reset(token)
 
 
-# the counts of the calls made inside a :func:`captured` scope, one entry per call
-_capture: ContextVar[list[dict[str, int]] | None] = ContextVar("tr1_usage_capture", default=None)
-
-
-@contextlib.contextmanager
-def captured() -> Iterator[list[dict[str, int]]]:
-    """Collect the token counts of the calls made inside the scope (``prompt_tokens`` and
-    ``completion_tokens`` of each call the endpoint reported)."""
-    calls: list[dict[str, int]] = []
-    token = _capture.set(calls)
-    try:
-        yield calls
-    finally:
-        _capture.reset(token)
-
-
 def record(profile: str, prompt: int | None, completion: int | None) -> None:
-    """Add one call's counts to the active meter (a count the endpoint did not report is 0;
-    the call is still counted)."""
-    if (calls := _capture.get()) is not None and (prompt is not None or completion is not None):
-        calls.append({"prompt_tokens": prompt or 0, "completion_tokens": completion or 0})
+    """Add one call's counts to the active meter."""
     if (request_usage := _request_usage.get()) is not None:
         request_usage.append(
             prompt + completion if prompt is not None and completion is not None else None

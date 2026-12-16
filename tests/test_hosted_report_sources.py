@@ -3,20 +3,20 @@
 
 from unittest import TestCase
 
-from trading_r1.report.snapshot import DISCLAIMER, DataRow, ReportSnapshot, Source
+from trading_r1.report.snapshot import DISCLAIMER, ReportSnapshot, Source
 from trading_r1.saas.public_sources import market_publications, reader_markdown
 from trading_r1.tools.web.cache import Citation
 from trading_r1.tools.web.references import validate_and_append_references
 
 
 class HostedReportSourcesTest(TestCase):
-    def test_legacy_report_keeps_author_data_and_clickable_citation(self):
+    def test_report_markdown_strips_references_inline_and_keeps_them_on_download(self):
         answer = "## Data\n\nRevenue increased [2]."
         snapshot = ReportSnapshot(
             "",
             answer,
             (Source(2, "Filing", "https://www.kap.org.tr/"),),
-            (DataRow("e1", "calc()", "", "", True),),
+            (),
             "",
             "",
             "",
@@ -30,7 +30,6 @@ class HostedReportSourcesTest(TestCase):
         self.assertNotIn(DISCLAIMER, reader)
         download = reader_markdown(snapshot.markdown(), inline=False)
         self.assertIn("## References", download)
-        self.assertNotIn("calc()", download)
 
     def test_market_publishers_are_deduplicated_and_keep_individual_filings(self):
         quote = {"source": "borsapy (TradingView BIST) + borsapy (FX)"}

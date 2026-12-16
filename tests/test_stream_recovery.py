@@ -3,7 +3,6 @@
 import asyncio
 import json
 import unittest
-from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -35,30 +34,6 @@ _SUFFIXED_TOOL_REPLY = (
 
 def api_error(message=_BROKEN):
     return APIError(message, _REQUEST, body=None)
-
-
-class Stream:
-    def __init__(self, output, *, error=None):
-        self.output = output
-        self.error = error
-
-    async def __aiter__(self):
-        if self.error:
-            yield SimpleNamespace(type="response.function_call_arguments.delta", delta='{"ex')
-            yield SimpleNamespace(type="response.output_text.delta", delta="discard this")
-        elif not self.output:
-            yield SimpleNamespace(type="response.output_text.delta", delta="The answer ")
-            yield SimpleNamespace(type="response.output_text.delta", delta="is four.")
-
-    async def get_final_response(self):
-        if self.error:
-            raise self.error
-        return SimpleNamespace(
-            status="completed",
-            output=self.output,
-            usage=None,
-            output_text="" if self.output else "The answer is four.",
-        )
 
 
 class StreamRecoveryTests(unittest.IsolatedAsyncioTestCase):
@@ -97,12 +72,10 @@ class StreamRecoveryTests(unittest.IsolatedAsyncioTestCase):
         agent = Agent(
             profile=_PROFILE,
             registry=catalog_tool_registry(),
-            stream_tokens=False,
             client=SimpleNamespace(responses=SimpleNamespace(create=create)),
         )
-        events = []
-        await agent.run("Report", on_event=lambda k, d: events.append((k, d)))
-        self.assertEqual([d["content"] for k, d in events if k == "last_message"], ["Final."])
+        result = await agent.run("Report")
+        self.assertEqual(result["text"], "Final.")
         self.assertEqual(create.await_count, 2)
 
     async def run_wrap_up(self, first_reply, retry_reply):
@@ -131,18 +104,14 @@ class StreamRecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_wrap_up_retries_text_tool_commands(self):
         for command in (_RAW_TOOL_REPLY, _SUFFIXED_TOOL_REPLY):
             with self.subTest(command=command):
-                result, events = await self.run_wrap_up(
+                result, _ = await self.run_wrap_up(
                     AssistantTurn(content=command), AssistantTurn(content="The answer is four.")
                 )
                 self.assertEqual(result["termination"], "budget_report")
                 self.assertEqual(result["text"], "The answer is four.")
-                self.assertEqual(
-                    [d["content"] for k, d in events if k == "last_message"],
-                    ["The answer is four."],
-                )
 
     async def test_wrap_up_cannot_publish_a_tool_command_after_retries(self):
-        result, events = await self.run_wrap_up(
+        result, _ = await self.run_wrap_up(
             AssistantTurn(content=_SUFFIXED_TOOL_REPLY),
             AssistantTurn(
                 content="Preparing citations.",
@@ -152,7 +121,6 @@ class StreamRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["termination"], "max_rounds")
         self.assertEqual(result["text"], "")
         self.assertIn("tool command instead of an answer", result["error"])
-        self.assertFalse(any(k == "last_message" for k, _ in events))
 
     async def run_fixture(self, failures):
         tool = SimpleNamespace(
@@ -169,26 +137,27 @@ class StreamRecoveryTests(unittest.IsolatedAsyncioTestCase):
         )
         requests = []
 
-        @asynccontextmanager
-        async def stream(**kwargs):
+        async def create(**kwargs):
             requests.append(kwargs["input"])
             attempt = len(requests)
             if attempt == 1:
-                yield Stream([tool])
-            elif attempt <= 1 + failures:
-                yield Stream([], error=api_error())
-            else:
-                yield Stream([])
+                return SimpleNamespace(
+                    status="completed", output=[tool], usage=None, output_text=""
+                )
+            if attempt <= 1 + failures:
+                raise api_error()
+            return SimpleNamespace(
+                status="completed", output=[], usage=None, output_text="The answer is four."
+            )
 
         agent = Agent(
             profile=_PROFILE,
             registry=catalog_tool_registry(),
-            stream_tokens=True,
             config=RuntimeConfig(
                 limits=LimitsConfig(max_transient_retries=2),
                 backoff=BackoffConfig(base_delay_s=0, max_delay_s=0),
             ),
-            client=SimpleNamespace(responses=SimpleNamespace(stream=stream)),
+            client=SimpleNamespace(responses=SimpleNamespace(create=create)),
         )
         events = []
         result = await agent.run(
@@ -198,21 +167,16 @@ class StreamRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(json.dumps(request), json.dumps(requests[1]))
             self.assertEqual(sum(x.get("type") == "function_call_output" for x in request), 1)
         self.assertEqual(sum(k == "tool_call" for k, _ in events), 1)
-        self.assertFalse(any(k == "ask_user" for k, _ in events))
-        self.assertNotIn("discard this", json.dumps(result["messages"]))
         return result, events, len(requests)
 
     async def test_disconnect_after_tool_retries_without_replaying_tool(self):
-        _, events, count = await self.run_fixture(failures=1)
+        result, events, count = await self.run_fixture(failures=1)
         self.assertEqual(count, 3)
-        self.assertIn("The answer ", [d["text"] for k, d in events if k == "token"])
-        self.assertEqual(
-            [d["content"] for k, d in events if k == "last_message"], ["The answer is four."]
-        )
+        self.assertEqual(result["text"], "The answer is four.")
         self.assertFalse(any(k == "error" for k, _ in events))
 
     async def test_persistent_disconnect_uses_bounded_budget(self):
-        _, events, count = await self.run_fixture(failures=4)
+        result, events, count = await self.run_fixture(failures=4)
         self.assertEqual(count, 4)
         self.assertEqual(sum(k == "error" for k, _ in events), 1)
-        self.assertFalse(any(k == "last_message" for k, _ in events))
+        self.assertEqual(result["text"], "")

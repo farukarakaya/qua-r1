@@ -2,33 +2,32 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, qua-saas]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
 jobs:
-  smoke:
-    runs-on: ${{ matrix.os }}
+  ci:
+    runs-on: ubuntu-latest
     env:
       UV_PYTHON: ${{ matrix.python }}
     strategy:
       fail-fast: false
       matrix:
         python: ["3.12", "3.14"]
-        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.3.3
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
       - run: uv python install ${{ matrix.python }}
       - run: uv sync --locked
+      - run: npm ci
+        working-directory: web
       - run: make lint
+      - run: make test
       - run: make smoke
-      - run: bun test
-        working-directory: tui
-      - run: uv tool install . && trading-r1 --version
-      - if: runner.os == 'Linux'
-        run: make test
-      - if: runner.os == 'macOS'
-        run: uv run --locked python -m unittest discover -s tests -p test_documents.py

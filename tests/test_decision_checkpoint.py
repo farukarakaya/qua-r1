@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
-import tempfile
 import unittest
 from dataclasses import asdict
 from unittest.mock import AsyncMock
@@ -16,8 +15,6 @@ from trading_r1.providers.profiles import ModelProfile
 from trading_r1.runtime.agent import Agent
 from trading_r1.runtime.checkpoint import DecisionCheckpoint, DecisionNotes
 from trading_r1.runtime.evidence import EvidenceStore
-from trading_r1.runtime.session import recorder
-from trading_r1.runtime.session.store import SessionStore
 from trading_r1.runtime.sources import cite_source, source_scope
 from trading_r1.tools.core.evidence import build_evidence_spec
 from trading_r1.tools.web.cache import FetchCache
@@ -57,10 +54,8 @@ def turn(*specs):
 
 class CheckpointTests(unittest.IsolatedAsyncioTestCase):
     async def test_same_offline_replay_retains_claims_and_halves_final_input(self):
-        async def replay(store, with_checkpoint):
-            rec = store.begin("fixture", "Review this portfolio", {})
+        async def replay(with_checkpoint):
             evidence = EvidenceStore()
-            evidence.observe(rec.record_evidence)
             registry = catalog_tool_registry()
             registry.register(
                 ToolSpec(
@@ -78,7 +73,6 @@ class CheckpointTests(unittest.IsolatedAsyncioTestCase):
                 profile=ModelProfile(name="mock", model="mock"),
                 registry=registry,
                 evidence=evidence,
-                grounding_review=True,
             )
             notes = {
                 "mandate": "Hold unless thesis breaks",
@@ -99,7 +93,6 @@ class CheckpointTests(unittest.IsolatedAsyncioTestCase):
             }
             plan = {"steps": [{"step": "Reconcile the position", "status": "in_progress"}]}
             if with_checkpoint:
-                # Both container coercion and evidence resolution happen before the handler.
                 plan["decision"] = json.dumps({**notes, "quote_date": "prev:e1.quote_date"})
             first = turn(
                 ("price", "fixture_filing", {"section": -1}), ("plan", "update_plan", plan)
@@ -128,67 +121,54 @@ class CheckpointTests(unittest.IsolatedAsyncioTestCase):
 
             agent.provider.generate = AsyncMock(side_effect=generate)
             cache = FetchCache()
-            with recorder.bind(rec), source_scope(cache):
-                result = await agent.run("Review this portfolio", on_event=rec)
-            rec.end({**result, "citations": [asdict(c) for c in cache.citations]})
-            # The final, tool-less grounding pass must see the original supporting excerpt.
-            grounding = inputs[-1]
-            cited = next(m for m in grounding if m.get("tool_call_id") == "price")
-            self.assertIn("Quote dated 2024-01-02", cited["content"])
-            self.assertIn("[1]", grounding[-1]["content"])
-            return inputs[-2], result, evidence
+            with source_scope(cache):
+                result = await agent.run("Review this portfolio")
+            return inputs[-1], result, evidence, [asdict(c) for c in cache.citations]
 
-        with tempfile.TemporaryDirectory() as temp:
-            baseline, result_a, a = await replay(SessionStore(f"{temp}/off"), False)
-            compact, result_b, b = await replay(SessionStore(f"{temp}/on"), True)
-            # Exactly the same recorded compute results and no fresh evidence retrieval.
-            self.assertEqual(a.payloads, b.payloads)
-            self.assertEqual(b.get("e7").payload["result"], 90)
-            self.assertEqual(len(result_a["tool_log"]), len(result_b["tool_log"]))
-            self.assertNotIn("evidence", {t["name"] for t in result_b["tool_log"]})
-            self.assertEqual(result_a["messages"][-1], result_b["messages"][-1])
-            self.assertEqual(
-                [m["tool_call_id"] for m in baseline if m["role"] == "tool"],
-                [m["tool_call_id"] for m in compact if m["role"] == "tool"],
-            )
+        baseline, result_a, a, _ = await replay(False)
+        compact, result_b, b, sources = await replay(True)
+        # Exactly the same recorded compute results and no fresh evidence retrieval.
+        self.assertEqual(a.payloads, b.payloads)
+        self.assertEqual(b.get("e7").payload["result"], 90)
+        self.assertEqual(len(result_a["tool_log"]), len(result_b["tool_log"]))
+        self.assertNotIn("evidence", {t["name"] for t in result_b["tool_log"]})
+        self.assertEqual(result_a["messages"][-1], result_b["messages"][-1])
+        self.assertEqual(
+            [m["tool_call_id"] for m in baseline if m["role"] == "tool"],
+            [m["tool_call_id"] for m in compact if m["role"] == "tool"],
+        )
 
-            def wire(messages):
-                return len(json.dumps(messages, ensure_ascii=False).encode())
+        def wire(messages):
+            return len(json.dumps(messages, ensure_ascii=False).encode())
 
-            self.assertLess(wire(compact), wire(baseline) / 2)
-            self.assertEqual(baseline[0], compact[0])
-            notes_messages = [m for m in compact if "[Decision checkpoint:" in m["content"]]
-            self.assertEqual([m["role"] for m in notes_messages], ["tool"])
-            self.assertNotIn('"call_id"', notes_messages[0]["content"])
+        self.assertLess(wire(compact), wire(baseline) / 2)
+        self.assertEqual(baseline[0], compact[0])
+        notes_messages = [m for m in compact if "[Decision checkpoint:" in m["content"]]
+        self.assertEqual([m["role"] for m in notes_messages], ["tool"])
+        self.assertNotIn('"call_id"', notes_messages[0]["content"])
 
-            reopened = SessionStore(f"{temp}/on")
-            rec = reopened.begin("fixture", "Continue", {})
-            checkpoint = rec.load_checkpoint()
-            self.assertIsNotNone(checkpoint)
-            self.assertEqual(checkpoint.call_id, "plan_done")
-            correction = {"role": "user", "content": "My mandate has changed; do not sell."}
-            reopened_context = [
-                baseline[0],
-                {"role": "user", "content": "Earlier review"},
-                correction,
-            ]
-            projected = checkpoint.project(reopened_context, current_run="new-run")
-            self.assertEqual(projected[0], baseline[0])
-            self.assertEqual(projected[-2]["role"], "assistant")
-            self.assertIn("previous run", projected[-2]["content"])
-            self.assertEqual(projected[-1], correction)
-            self.assertEqual(checkpoint.notes.quote_date, "2024-01-02")
-            self.assertEqual(checkpoint.notes.fx_date, "2024-01-01")
-            self.assertEqual(checkpoint.notes.unresolved, ["NAV unknown; no sale authorized"])
-            fact = checkpoint.notes.facts[0]
-            restored = EvidenceStore.from_list(reopened.evidence("fixture"))
-            self.assertEqual((fact.evidence_id, fact.path, fact.citations), ("e1", "price", [1]))
-            self.assertEqual(restored.get(fact.evidence_id).payload["price"], 45)
-            (source,) = reopened.sources("fixture")
-            self.assertEqual((source["index"], source["record"]), (1, fact.evidence_id))
-            self.assertFalse(
-                any(m.get("type") == "decision.checkpoint" for m in reopened.lines("fixture"))
-            )
+        checkpoint = DecisionCheckpoint.model_validate(result_b["checkpoint"])
+        self.assertEqual(checkpoint.call_id, "plan_done")
+        correction = {"role": "user", "content": "My mandate has changed; do not sell."}
+        reopened_context = [
+            baseline[0],
+            {"role": "user", "content": "Earlier review"},
+            correction,
+        ]
+        projected = checkpoint.project(reopened_context, current_run="new-run")
+        self.assertEqual(projected[0], baseline[0])
+        self.assertEqual(projected[-2]["role"], "assistant")
+        self.assertIn("previous run", projected[-2]["content"])
+        self.assertEqual(projected[-1], correction)
+        self.assertEqual(checkpoint.notes.quote_date, "2024-01-02")
+        self.assertEqual(checkpoint.notes.fx_date, "2024-01-01")
+        self.assertEqual(checkpoint.notes.unresolved, ["NAV unknown; no sale authorized"])
+        fact = checkpoint.notes.facts[0]
+        restored = EvidenceStore.from_list(b.to_list())
+        self.assertEqual((fact.evidence_id, fact.path, fact.citations), ("e1", "price", [1]))
+        self.assertEqual(restored.get(fact.evidence_id).payload["price"], 45)
+        (source,) = sources
+        self.assertEqual((source["index"], source["record"]), (1, fact.evidence_id))
 
     def test_post_checkpoint_rounds_stay_whole_with_stable_prefix_until_refreshed(self):
         notes = DecisionNotes(
@@ -309,89 +289,75 @@ class CheckpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(projected[5], {"role": "user", "content": "Compare banks vs telecoms"})
 
     async def test_multi_round_evidence_reads_stay_whole_after_checkpoint_commit(self):
-        with tempfile.TemporaryDirectory() as temp:
-            store = SessionStore(temp)
-            rec = store.begin("fixture", "Review this portfolio", {})
-            evidence = EvidenceStore()
-            evidence.observe(rec.record_evidence)
-            registry = catalog_tool_registry()
-            registry.register(build_evidence_spec(evidence))
-            registry.register(
-                ToolSpec(
-                    name="fixture_filing",
-                    description="Read a synthetic filing section.",
-                    display_name="core.fixture_filing",
-                    result_kind="data",
-                    tier="core",
-                    request_schema=FilingRequest,
-                    output=FilingOutput,
-                    handler=filing,
-                )
+        evidence = EvidenceStore()
+        registry = catalog_tool_registry()
+        registry.register(build_evidence_spec(evidence))
+        registry.register(
+            ToolSpec(
+                name="fixture_filing",
+                description="Read a synthetic filing section.",
+                display_name="core.fixture_filing",
+                result_kind="data",
+                tier="core",
+                request_schema=FilingRequest,
+                output=FilingOutput,
+                handler=filing,
             )
-            agent = Agent(
-                profile=ModelProfile(name="mock", model="mock"),
-                registry=registry,
-                evidence=evidence,
-            )
-            notes = {
-                "mandate": "Hold unless thesis breaks",
-                "holdings": ["HOLDCO: 2 shares"],
-                "quote_date": "2024-01-02",
-                "fx_date": "2024-01-01",
-                "facts": [],
-                "eligible_actions": ["Hold"],
-                "unresolved": [],
-                "next_calculation": "Read evidence and answer",
-            }
-            responses = [
-                turn(
-                    ("f1", "fixture_filing", {"section": -1}),
-                    (
-                        "p1",
-                        "update_plan",
-                        {
-                            "steps": [{"step": "Read filing", "status": "completed"}],
-                            "decision": notes,
-                        },
-                    ),
+        )
+        agent = Agent(
+            profile=ModelProfile(name="mock", model="mock"),
+            registry=registry,
+            evidence=evidence,
+        )
+        notes = {
+            "mandate": "Hold unless thesis breaks",
+            "holdings": ["HOLDCO: 2 shares"],
+            "quote_date": "2024-01-02",
+            "fx_date": "2024-01-01",
+            "facts": [],
+            "eligible_actions": ["Hold"],
+            "unresolved": [],
+            "next_calculation": "Read evidence and answer",
+        }
+        responses = [
+            turn(
+                ("f1", "fixture_filing", {"section": -1}),
+                (
+                    "p1",
+                    "update_plan",
+                    {
+                        "steps": [{"step": "Read filing", "status": "completed"}],
+                        "decision": notes,
+                    },
                 ),
-                turn(("ev1", "evidence", {"id": "e1", "path": "price"})),
-                turn(("ev2", "evidence", {"id": "e1", "path": "quote_date"})),
-                turn(("ev3", "evidence", {"id": "e1"})),
-            ]
-            inputs = []
+            ),
+            turn(("ev1", "evidence", {"id": "e1", "path": "price"})),
+            turn(("ev2", "evidence", {"id": "e1", "path": "quote_date"})),
+            turn(("ev3", "evidence", {"id": "e1"})),
+        ]
+        inputs = []
 
-            async def generate(messages, **_):
-                inputs.append(json.loads(json.dumps(messages)))
-                if responses:
-                    return responses.pop(0)
-                return AssistantTurn(content="Quote is 45.", finish_reason="stop")
+        async def generate(messages, **_):
+            inputs.append(json.loads(json.dumps(messages)))
+            if responses:
+                return responses.pop(0)
+            return AssistantTurn(content="Quote is 45.", finish_reason="stop")
 
-            agent.provider.generate = AsyncMock(side_effect=generate)
-            saves = 0
-            orig_save = rec.save_checkpoint
+        agent.provider.generate = AsyncMock(side_effect=generate)
+        result = await agent.run("Review this portfolio")
 
-            def counted_save(ckpt):
-                nonlocal saves
-                saves += 1
-                orig_save(ckpt)
-
-            rec.save_checkpoint = counted_save
-            with recorder.bind(rec):
-                result = await agent.run("Review this portfolio", on_event=rec)
-
-            self.assertEqual(result["messages"][-1]["content"], "Quote is 45.")
-            self.assertEqual(saves, 1)
-            final_tools = {
-                m["tool_call_id"]: m["content"] for m in inputs[-1] if m.get("role") == "tool"
-            }
-            self.assertIn("[Decision checkpoint:", final_tools["p1"])
-            self.assertNotIn("[Evidence read:", final_tools["ev1"])
-            self.assertNotIn("[Evidence read:", final_tools["ev2"])
-            self.assertNotIn("[Evidence read:", final_tools["ev3"])
-            self.assertIn("45", final_tools["ev1"])
-            self.assertIn("2024-01-02", final_tools["ev2"])
-            self.assertIn("Quote dated 2024-01-02", final_tools["ev3"])
-            # Once committed on round 1, rounds 2..5 only append to an unchanged prefix.
-            for idx in range(1, len(inputs) - 1):
-                self.assertEqual(inputs[idx], inputs[idx + 1][: len(inputs[idx])])
+        self.assertEqual(result["messages"][-1]["content"], "Quote is 45.")
+        self.assertIsNotNone(result["checkpoint"])
+        final_tools = {
+            m["tool_call_id"]: m["content"] for m in inputs[-1] if m.get("role") == "tool"
+        }
+        self.assertIn("[Decision checkpoint:", final_tools["p1"])
+        self.assertNotIn("[Evidence read:", final_tools["ev1"])
+        self.assertNotIn("[Evidence read:", final_tools["ev2"])
+        self.assertNotIn("[Evidence read:", final_tools["ev3"])
+        self.assertIn("45", final_tools["ev1"])
+        self.assertIn("2024-01-02", final_tools["ev2"])
+        self.assertIn("Quote dated 2024-01-02", final_tools["ev3"])
+        # Once committed on round 1, rounds 2..5 only append to an unchanged prefix.
+        for idx in range(1, len(inputs) - 1):
+            self.assertEqual(inputs[idx], inputs[idx + 1][: len(inputs[idx])])

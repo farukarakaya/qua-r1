@@ -27,7 +27,6 @@ from trading_r1.saas.wiki.crawler import (
     fetch_rss_feed,
     parse_rss_feed,
 )
-from trading_r1.saas.wiki.freshness import is_coverage_fresh
 from trading_r1.saas.wiki.ingestion import (
     EntityInput,
     EventEntityInput,
@@ -281,11 +280,6 @@ class WikiStage3UnitTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ToolError, "HTTP 503") as err:
                 await fetch_rss_feed("https://feed.test/503.rss", client=client)
             self.assertEqual(err.exception.code, "wiki_feed_fetch_failed")
-
-    def test_news_feed_freshness_cadence(self) -> None:
-        now = datetime(2026, 11, 28, 12, 0, tzinfo=UTC)
-        self.assertTrue(is_coverage_fresh("news_feed", now - timedelta(minutes=10), now=now).fresh)
-        self.assertFalse(is_coverage_fresh("news_feed", now - timedelta(minutes=16), now=now).fresh)
 
 
 class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):

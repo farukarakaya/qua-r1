@@ -19,6 +19,7 @@ from trading_r1.providers import ProfileSelectionError
 from trading_r1.saas.app import create_hosted_app
 from trading_r1.saas.config import HostedConfig, load_env_map
 from trading_r1.saas.migrate import apply_role_grants, provision_workspace, run_migrations
+from trading_r1.saas.wiki.jobs import create_wiki_client, run_deep_dive_sweep
 from trading_r1.saas.worker import start_worker, stop_worker
 
 
@@ -118,6 +119,21 @@ def _cmd_deep_dive(args: argparse.Namespace, cfg: HostedConfig) -> int:
     if not url:
         print("Error: QUA_SAAS_DATABASE_URL is required.", file=sys.stderr)
         return 2
+    if args.sweep:
+        if not cfg.wiki_deep_dive_enabled or not cfg.wiki_deep_dive_symbols:
+            print(
+                "Error: enable wiki_deep_dive_enabled and set wiki_deep_dive_symbols.",
+                file=sys.stderr,
+            )
+            return 2
+        client = create_wiki_client(cfg)
+        try:
+            queued = asyncio.run(run_deep_dive_sweep(cfg, client))
+        finally:
+            client.destroy()
+        print(f"Deep-dive sweep: checked={len(cfg.wiki_deep_dive_symbols)} queued={queued}")
+        return 0
+
     from sqlalchemy.pool import NullPool
 
     from trading_r1.saas.db import create_hosted_async_engine
@@ -198,13 +214,21 @@ def main(argv: list[str]) -> int:
     p_dd = sub.add_parser(
         "deep-dive", help="Build or delta-update cached structural BIST deep dives"
     )
-    p_dd.add_argument("symbols", nargs="+", help="One or more BIST symbols, e.g. ENKAI NTGAZ")
+    p_dd.add_argument("symbols", nargs="*", help="One or more BIST symbols, e.g. ENKAI NTGAZ")
     mode_grp = p_dd.add_mutually_exclusive_group()
+    mode_grp.add_argument(
+        "--sweep", action="store_true", help="Queue due builds for configured symbols and exit"
+    )
     mode_grp.add_argument("--full", action="store_true", help="Force a clean-slate full rebuild")
     mode_grp.add_argument("--delta", action="store_true", help="Force an incremental delta update")
     p_dd.add_argument("--profile", default=None, help="Optional model profile override")
 
     args = ap.parse_args(argv)
+    if args.command == "deep-dive":
+        if args.sweep and (args.symbols or args.profile is not None):
+            p_dd.error("--sweep cannot be combined with symbols or --profile")
+        if not args.sweep and not args.symbols:
+            p_dd.error("provide at least one symbol or use --sweep")
     try:
         env_map = load_env_map(args.env_file, config_file=args.config)
     except OSError as err:

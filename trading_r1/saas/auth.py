@@ -18,7 +18,8 @@ from uuid import UUID
 
 import httpx
 import sqlalchemy as sa
-from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.hashes import SHA256
 from fastapi import Depends, HTTPException, Request, Response
 from sqlalchemy.dialects import postgresql as pg
@@ -91,36 +92,14 @@ def _int_from_b64(value: str) -> int:
 
 
 def _verify_jwk_signature(jwk: dict[str, Any], alg: str, signing_input: bytes, sig: bytes) -> bool:
-    if not isinstance(jwk, dict):
+    if not isinstance(jwk, dict) or alg != "RS256" or jwk.get("kty") != "RSA":
         return False
-    kty = jwk.get("kty")
-    if alg == "RS256" and kty == "RSA":
-        try:
-            pub = rsa.RSAPublicNumbers(
-                _int_from_b64(jwk["e"]), _int_from_b64(jwk["n"])
-            ).public_key()
-            pub.verify(sig, signing_input, padding.PKCS1v15(), SHA256())
-            return True
-        except (KeyError, ValueError, TypeError, Exception):
-            return False
-    if alg == "ES256" and kty == "EC" and jwk.get("crv") == "P-256":
-        if len(sig) != 64:
-            return False
-        half = len(sig) // 2
-        from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
-
-        try:
-            pub = ec.EllipticCurvePublicNumbers(
-                _int_from_b64(jwk["x"]), _int_from_b64(jwk["y"]), ec.SECP256R1()
-            ).public_key()
-            der_sig = encode_dss_signature(
-                int.from_bytes(sig[:half], "big"), int.from_bytes(sig[half:], "big")
-            )
-            pub.verify(der_sig, signing_input, ec.ECDSA(SHA256()))
-            return True
-        except (KeyError, ValueError, TypeError, Exception):
-            return False
-    return False
+    try:
+        pub = rsa.RSAPublicNumbers(_int_from_b64(jwk["e"]), _int_from_b64(jwk["n"])).public_key()
+        pub.verify(sig, signing_input, padding.PKCS1v15(), SHA256())
+        return True
+    except (InvalidSignature, KeyError, ValueError, TypeError):
+        return False
 
 
 def verify_jwt(
@@ -131,7 +110,7 @@ def verify_jwt(
     audience: str,
     now: int | None = None,
 ) -> dict[str, Any]:
-    """Verify an RS256/ES256 JWT signature, issuer, audience, expiry, and subject."""
+    """Verify an RS256 JWT signature, issuer, audience, expiry, and subject."""
     parts = token.split(".")
     if len(parts) != 3:
         raise ValueError("malformed JWT")
@@ -141,7 +120,7 @@ def verify_jwt(
     if not isinstance(header, dict) or not isinstance(claims, dict):
         raise ValueError("malformed JWT")
     alg = header.get("alg")
-    if alg not in ("RS256", "ES256"):
+    if alg != "RS256":
         raise ValueError(f"unsupported JWT algorithm {alg!r}")
     kid = header.get("kid")
     candidates = [

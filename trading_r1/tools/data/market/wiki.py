@@ -28,9 +28,7 @@ _METRIC_DROP_KEYS = frozenset(
         "id",
         "entity_id",
         "commit_seq",
-        "derived_from",
         "published_at",
-        "superseded_by",
     }
 )
 _STATEMENT_PERIOD = re.compile(r"\d{4}(?:Q[1-4])?")
@@ -203,12 +201,12 @@ def _compute_net_debt(
     borrowings: dict[str, float] = {}
     section = ""
     for row in rows:
-        label = " ".join(str(row.get("Item", "")).casefold().split())
+        label = normalize_statement_label(str(row.get("Item", "")))
         if label in (
-            "dönen varlıklar",
-            "duran varlıklar",
-            "kısa vadeli yükümlülükler",
-            "uzun vadeli yükümlülükler",
+            "donen varliklar",
+            "duran varliklar",
+            "kisa vadeli yukumlulukler",
+            "uzun vadeli yukumlulukler",
         ):
             section = label
         value = _try_float(row.get(period))
@@ -216,17 +214,17 @@ def _compute_net_debt(
             continue
         if label == "nakit ve nakit benzerleri":
             cash = value
-        elif label == "kısa vadeli finansal yatırımlar":
+        elif label == "kisa vadeli finansal yatirimlar":
             short_investments = value
-        elif label == "finansal yatırımlar" and section in ("", "dönen varlıklar"):
+        elif label == "finansal yatirimlar" and section in ("", "donen varliklar"):
             if short_investments is None:
                 short_investments = value
-        elif label in ("kısa vadeli borçlanmalar", "kısa vadeli finansal borçlar"):
+        elif label in ("kisa vadeli borclanmalar", "kisa vadeli finansal borclar"):
             borrowings["short"] = value
-        elif label in ("uzun vadeli borçlanmalar", "uzun vadeli finansal borçlar"):
+        elif label in ("uzun vadeli borclanmalar", "uzun vadeli finansal borclar"):
             borrowings["long"] = value
-        elif label == "finansal borçlar":
-            maturity = "long" if section == "uzun vadeli yükümlülükler" else "short"
+        elif label == "finansal borclar":
+            maturity = "long" if section == "uzun vadeli yukumlulukler" else "short"
             borrowings.setdefault(maturity, value)
 
     if cash is None or "short" not in borrowings or "long" not in borrowings:

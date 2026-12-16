@@ -4,7 +4,7 @@
 import { For, Show, batch, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { AuthGate } from "./components/AuthGate.tsx";
 import { FeedbackLayer } from "./components/FeedbackLayer.tsx";
-import { SpinnerIcon } from "./components/Icons.tsx";
+import { CloseIcon } from "./components/Icons.tsx";
 import { InviteAcceptView } from "./components/InviteAcceptView.tsx";
 import { LanguageSwitcher } from "./components/LanguageSwitcher.tsx";
 import { LegalView } from "./components/LegalView.tsx";
@@ -1138,15 +1138,6 @@ export function App() {
                   </div>
                 </header>
 
-                <Show when={connectionState() === "reconnecting"}>
-                  <div class="qua-alert qua-alert-warning qua-top-banner" role="status">
-                    <span class="qua-banner-text">
-                      <SpinnerIcon />
-                      <span>{t("app.reconnectingBanner")}</span>
-                    </span>
-                  </div>
-                </Show>
-
                 <Show when={bannerError()}>
                   <div class="qua-alert qua-alert-warning" role="alert">
                     {errorLabel(bannerError())}
@@ -1244,7 +1235,7 @@ export function App() {
                                         disabled={deletingSessionId() === s.id}
                                         onClick={() => void onDeleteSession(s.id, s.title)}
                                       >
-                                        x
+                                        <CloseIcon />
                                       </button>
                                     </Show>
                                   </div>
@@ -1329,7 +1320,6 @@ export function App() {
                                 livePhaseByRun={livePhaseByRun()}
                                 livePlanByRun={livePlanByRun()}
                                 sources={trail().sources}
-                                partialSourceCount={trail().sources.length + trail().publications.length}
                                 draft={followDraft()}
                                 onDraftChange={setFollowDraft}
                                 mode={followMode()}

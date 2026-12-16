@@ -4,15 +4,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from uuid import UUID, uuid4
 
 from sqlalchemy.engine import make_url
 
+from trading_r1.saas.config import HostedConfig
+from trading_r1.saas.engine import EngineRunOutcome, EngineRunRequest, EventEmit
 from trading_r1.saas.migrate import apply_role_grants, provision_workspace, run_migrations
+from trading_r1.saas.worker import start_worker, stop_worker
 
 
 def role_url(base_url: str, role: str, password: str) -> str:
@@ -68,3 +73,140 @@ def provision_test_workspace(
         budget_limit=budget_limit,
     )
     return workspace, user, subject
+
+
+class StubResearchEngine:
+    """Deterministic stub engine for end-to-end PostgreSQL/DBOS tests."""
+
+    def __init__(self, *, step_delay_s: float = 0.04) -> None:
+        self._step_delay_s = step_delay_s
+
+    async def execute(
+        self,
+        req: EngineRunRequest,
+        on_event: EventEmit,
+    ) -> EngineRunOutcome:
+        on_event("phase", {"label": "planning"})
+        on_event(
+            "plan",
+            {
+                "items": [
+                    {"step": "Check BIST filings", "status": "in_progress"},
+                    {"step": "Synthesize findings", "status": "pending"},
+                ]
+            },
+        )
+        await asyncio.sleep(self._step_delay_s)
+
+        ev_id = f"e{req.next_evidence_num}"
+        src_index = max((int(s["source_index"]) for s in req.prior_sources), default=0) + 1
+        src_url = f"https://www.kap.org.tr/tr/Bildirim/{100000 + src_index}"
+        src_title = f"KAP Filing #{src_index}"
+        ev_dict = {
+            "id": ev_id,
+            "tool": "data_market_bist",
+            "args": {"symbol": "XIST:THYAO"},
+            "payload": {"symbol": "XIST:THYAO", "close": 312.5},
+            "meta": {"source": "KAP via borsapy", "as_of": "2026-11-25", "subject": "XIST:THYAO"},
+            "run": req.run_id,
+        }
+        if req.on_evidence is not None:
+            req.on_evidence(ev_dict)
+        on_event("tool_call", {"name": "data_market_bist", "call_id": f"c{src_index}", "round": 1})
+        on_event(
+            "record",
+            {
+                "id": ev_id,
+                "tool": "data_market_bist",
+                "subject": "XIST:THYAO",
+                "as_of": "2026-11-25",
+            },
+        )
+        on_event(
+            "source",
+            {
+                "index": src_index,
+                "url": src_url,
+                "title": src_title,
+                "headline": "Stub filing",
+                "as_of": "2026-11-25",
+            },
+        )
+        on_event(
+            "tool_result",
+            {
+                "name": "data_market_bist",
+                "call_id": f"c{src_index}",
+                "ok": True,
+                "elapsed_s": round(self._step_delay_s, 2),
+                "round": 1,
+            },
+        )
+        await asyncio.sleep(self._step_delay_s)
+
+        answer = (
+            f"# Research brief\n\n"
+            f"Question: {req.question}\n\n"
+            f"Summary findings grounded in [{src_index}].\n\n"
+            f"## References\n\n"
+            f"- [{src_index}] [{src_title}]({src_url})\n"
+        )
+        new_source = {
+            "source_index": src_index,
+            "url": src_url,
+            "title": src_title,
+            "as_of": "2026-11-25",
+            "evidence_id": ev_id,
+        }
+        citations = [
+            *[
+                {
+                    "index": int(s["source_index"]),
+                    "url": str(s["url"]),
+                    "title": str(s["title"]),
+                    "evidence_id": s.get("evidence_id"),
+                }
+                for s in req.prior_sources
+            ],
+            {
+                "index": src_index,
+                "url": src_url,
+                "title": src_title,
+                "evidence_id": ev_id,
+            },
+        ]
+        return EngineRunOutcome(
+            status="completed",
+            answer_text=answer,
+            report_markdown=answer,
+            citations=citations,
+            data_summary=[
+                {
+                    "evidence_id": ev_id,
+                    "call": "data_market_bist(symbol=XIST:THYAO)",
+                    "source": "KAP via borsapy",
+                    "as_of": "2026-11-25",
+                    "ok": True,
+                }
+            ],
+            new_messages=[
+                {"role": "user", "content": req.question},
+                {"role": "assistant", "content": answer},
+            ],
+            new_evidence=[ev_dict],
+            new_sources=[new_source],
+            checkpoint=None,
+            token_usage={"stub-bist-1": {"in": 800, "out": 400, "calls": 1}},
+            reported_tokens=1_200,
+            model="stub-bist-1",
+            termination="answer",
+            elapsed_s=round(self._step_delay_s * 2, 2),
+        )
+
+
+async def start_worker_async(config: HostedConfig, **kwargs: Any) -> Any:
+    return await asyncio.to_thread(start_worker, config, **kwargs)
+
+
+async def stop_worker_async() -> None:
+    await asyncio.to_thread(stop_worker)

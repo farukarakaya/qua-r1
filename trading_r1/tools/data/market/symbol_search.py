@@ -1,13 +1,7 @@
 # Copyright 2026 Tauric Research
 # SPDX-License-Identifier: Apache-2.0
 
-"""data.market.symbol_search: find the symbol for a name, across asset classes.
-
-Resolves a company, instrument or partial symbol to Tauric's instruments. One
-search over Tauric's instrument registry (listed securities, futures roots, currency pairs,
-crypto pairs and index and macro series), optionally within one class. A match's symbol goes to
-data.market.prices. Explicit BIST queries search borsapy instead.
-"""
+"""data.market.symbol_search: find BIST stock and index symbols by name or partial ticker."""
 
 from __future__ import annotations
 
@@ -18,64 +12,25 @@ from pydantic import BaseModel, Field, StringConstraints
 from trading_r1.contract.spec import Output, Provenance, Result, ToolError, ToolSpec
 from trading_r1.contract.units import Code
 from trading_r1.tools.data import bist
-from trading_r1.tools.data.symbols import INDEX_SERIES
-from trading_r1.tools.data.tauric import Tauric, provenance
+from trading_r1.tools.data.common import provenance
 
 _DESCRIPTION = (
-    "Find the symbol for a company, fund, index, future, currency pair or crypto asset by name "
-    "or partial symbol (e.g. 'Vistra', 'crude oil', 'euro dollar', 'S&P 500', 'bitcoin') in "
-    "Tauric's registry (a maintained set of listings, not every listed company). asset_type "
-    "'any' (default) ranks matches across classes; a class (equity, etf, fund, index, future, "
-    "currency, cryptocurrency) searches within it. Each match gives symbol, instrument `key`, "
-    "name and "
-    "instrument type; pass the symbol to data_market_prices (a macro series key goes to "
-    "data_macro_series). Use this instead of guessing a ticker. Short queries match best. "
-    "For BIST, prefix a name or partial symbol with XIST: or use a .IS suffix; "
-    "search stocks (equity) or indices (index) via borsapy, or use 'any' to look for stocks "
-    "first and indices if none match."
+    "Find BIST stock or index symbols by company name or partial ticker via borsapy. "
+    "Accepts plain names/tickers as well as XIST: or .IS forms. asset_type 'any' (default) "
+    "checks BIST stocks first and falls back to BIST indices; 'equity' or 'index' restricts "
+    "to that class."
 )
-# asset_type to the registry filters that select it
-_FILTERS: dict[str, dict[str, str]] = {
-    "any": {},
-    "equity": {"kind": "security", "instrument_type": "stock"},
-    "etf": {"kind": "security", "instrument_type": "etf"},
-    "fund": {"kind": "security", "instrument_type": "fund"},
-    "index": {"kind": "series", "instrument_type": "index"},
-    "future": {"kind": "future"},
-    "currency": {"kind": "fx"},
-    "cryptocurrency": {"kind": "crypto"},
-}
-AssetType = Literal["any", "equity", "etf", "fund", "index", "future", "currency", "cryptocurrency"]
-_CARET = {v: k for k, v in INDEX_SERIES.items() if k != "^SPX"}
+AssetType = Literal["any", "equity", "index"]
 
 
 class SymbolSearchRequest(BaseModel):
-    """Input for a symbol search."""
+    """Input for a BIST symbol search."""
 
     query: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)] = (
-        Field(..., description="Name or partial symbol.")
+        Field(..., description="Company name or partial BIST ticker.")
     )
-    asset_type: AssetType = Field("any", description="'any', or one class to search within.")
+    asset_type: AssetType = Field("any", description="'any', 'equity', or 'index'.")
     limit: int = Field(8, ge=1, le=20, description="Most matches to return.")
-
-
-def _match(item: dict[str, Any]) -> dict[str, Any]:
-    key = item["key"]
-    kind, _, rest = key.partition(":")
-    cls = item.get("classification") or {}
-    instrument_type = cls.get("instrument_type")
-    if kind == "future":
-        symbol = rest.removesuffix("/continuous").rsplit(":", 1)[-1] + "=F"
-    elif kind == "series":
-        symbol = _CARET.get(rest, key)
-    else:
-        symbol = rest
-    return {
-        "symbol": symbol,
-        "key": key,
-        "name": item.get("name"),
-        "instrument_type": instrument_type,
-    }
 
 
 class Match(BaseModel):
@@ -86,20 +41,19 @@ class Match(BaseModel):
 
 
 class SymbolSearchOutput(Output):
-    """The registry's matches, best first."""
+    """Matching BIST symbols, best first."""
 
     query: Code
     asset_type: Code
     matches: list[Match]
 
 
-def _bist_query(query: str) -> str | None:
+def _clean_query(query: str) -> str:
     if query.upper().startswith("XIST:"):
         query = query[5:].strip()
-        return query[:-3].strip() if query.upper().endswith(".IS") else query
     if ":" not in query and query.upper().endswith(".IS"):
-        return query[:-3].strip()
-    return None
+        query = query[:-3].strip()
+    return query
 
 
 def _bist_matches(bp: Any, query: str, req: SymbolSearchRequest) -> tuple[list[Match], str]:
@@ -137,11 +91,10 @@ def _bist_matches(bp: Any, query: str, req: SymbolSearchRequest) -> tuple[list[M
     return matches(indices, "symbol", "description", "index"), bist.SOURCE
 
 
-async def _bist_search(req: SymbolSearchRequest, query: str) -> Result:
+async def _handler(req: SymbolSearchRequest) -> Result:
+    query = _clean_query(req.query)
     if not query:
         raise ToolError("Give a BIST name or ticker, e.g. XIST:THYAO or THYAO.IS.")
-    if req.asset_type not in {"any", "equity", "index"}:
-        raise ToolError("BIST symbol search supports asset_type 'any', 'equity' or 'index'.")
     matches, source = await bist.run(
         req.query, "symbol search", lambda bp: _bist_matches(bp, query, req)
     )
@@ -150,32 +103,6 @@ async def _bist_search(req: SymbolSearchRequest, query: str) -> Result:
     return Result(
         SymbolSearchOutput(query=req.query, asset_type=req.asset_type, matches=matches),
         Provenance(**provenance(subject=req.query, source=source)),
-    )
-
-
-async def _handler(req: SymbolSearchRequest) -> Result:
-    if (query := _bist_query(req.query)) is not None:
-        return await _bist_search(req, query)
-    async with Tauric() as api:
-        body = await api.get(
-            "/instruments", q=req.query, limit=req.limit, **_FILTERS[req.asset_type]
-        )
-    # a futures root is listed as the root and as its continuous series: one match each
-    items = [
-        i
-        for i in body.get("data", [])
-        if not i["key"].startswith("future:") or i["key"].endswith("/continuous")
-    ]
-    matches = [_match(i) for i in items]
-    if not matches:
-        hint = "" if req.asset_type == "any" else ", or asset_type 'any'"
-        raise ToolError(
-            f"no symbol matched '{req.query}': try a fuller or simpler name in English{hint}, "
-            "or find the ticker with the web `search` tool"
-        )
-    return Result(
-        SymbolSearchOutput(query=req.query, asset_type=req.asset_type, matches=matches),
-        Provenance(**provenance(subject=req.query)),
     )
 
 
@@ -188,5 +115,5 @@ SPEC = ToolSpec(
     request_schema=SymbolSearchRequest,
     handler=_handler,
     output=SymbolSearchOutput,
-    tags=("market", "symbols", "search", "lookup", "ticker", "data"),
+    tags=("market", "symbols", "search", "lookup", "ticker", "bist", "data"),
 )

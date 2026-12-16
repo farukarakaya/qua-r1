@@ -11,7 +11,7 @@ from trading_r1.runtime.tool_registry import ToolSessionState
 from trading_r1.tools.compute.portfolio import backtest
 from trading_r1.tools.data.market import aligned_prices, bist_corporate_actions, prices
 from trading_r1.tools.data.pricing import Bars
-from trading_r1.tools.data.symbols import resolve
+from trading_r1.tools.data.symbols import Instrument, canonical
 
 
 def _stamp(day: str) -> int:
@@ -250,12 +250,15 @@ class BistBacktestIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         async def fetch(symbol, *_, **__):
             levels = [10, 11, 12, 13, 14] if symbol == "USDTRY=X" else [100, 96, 110, 108, 120]
+            kind = (
+                "fx" if symbol == "USDTRY=X" else "index" if symbol == "XIST:XU100" else "security"
+            )
             return Bars(
                 rows=[
                     dict(date=date, open=level, high=level, low=level, close=level, volume=100)
                     for date, level in zip(dates, levels, strict=True)
                 ],
-                instrument=resolve(symbol),
+                instrument=Instrument(kind, f"{kind}:{symbol}", canonical(symbol)),
                 currency=None if symbol == "XIST:XU100" else "TRY",
                 price_basis="split_adjusted" if symbol in holdings else "quoted",
             )

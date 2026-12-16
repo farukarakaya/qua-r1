@@ -16,6 +16,7 @@ turn-level threading blob is needed; function results are matched back by name.
 from __future__ import annotations
 
 import base64
+import inspect
 import json
 from typing import Any
 
@@ -24,7 +25,6 @@ from google.genai import types
 
 from trading_r1.providers.base import (
     AssistantTurn,
-    DeltaCallback,
     Provider,
     ToolCall,
     function_schemas,
@@ -162,21 +162,14 @@ class GeminiProvider(Provider):
     # allowed (M)."
     overflow_signatures = ("exceeds the maximum number of tokens", "input token count")
 
-    async def context_window(self) -> int | None:
-        """Gemini's ``input_token_limit`` on the model record."""
-        record = await (self.client or _build_client(self.profile)).aio.models.get(
-            model=self.profile.model
-        )
-        return record.input_token_limit
-
     async def generate(
         self,
         messages: list[dict[str, Any]],
         *,
         tools: list[dict[str, Any]] | None = None,
         max_tokens: int,
-        on_delta: DeltaCallback | None = None,
     ) -> AssistantTurn:
+        owned = self.client is None
         cl = self.client or _build_client(self.profile)
         system, contents = _to_contents(messages)
         g = self.profile.generation
@@ -187,15 +180,12 @@ class GeminiProvider(Provider):
             temperature=g.temperature,
             top_p=g.top_p,
             max_output_tokens=max_tokens,
-            # We dispatch tools ourselves; never let the SDK auto-execute.
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
         )
 
         content: list[str] = []
         reasoning: list[str] = []
         calls: list[ToolCall] = []
-        finish: Any = None
-        meta: Any = None  # usage metadata; a stream's chunks carry it cumulatively
 
         def consume(part: types.Part) -> None:
             if part.function_call:
@@ -214,30 +204,22 @@ class GeminiProvider(Provider):
             elif part.text:
                 if part.thought:
                     reasoning.append(part.text)
-                    if on_delta is not None:
-                        on_delta("reasoning", part.text)
                 else:
                     content.append(part.text)
-                    if on_delta is not None:
-                        on_delta("content", part.text)
 
-        if on_delta is None:
+        try:
             resp = await cl.aio.models.generate_content(
                 model=self.profile.model, contents=contents, config=config
             )
-            for part in _parts(resp):
-                consume(part)
-            finish = _finish(resp)
-            meta = getattr(resp, "usage_metadata", None)
-        else:
-            async for chunk in await cl.aio.models.generate_content_stream(
-                model=self.profile.model, contents=contents, config=config
-            ):
-                for part in _parts(chunk):
-                    consume(part)
-                if _finish(chunk):
-                    finish = _finish(chunk)
-                meta = getattr(chunk, "usage_metadata", None) or meta
+        finally:
+            if owned:
+                aclose = getattr(cl.aio, "aclose", None)
+                if inspect.iscoroutinefunction(aclose):
+                    await aclose()
+        for part in _parts(resp):
+            consume(part)
+        finish = _finish(resp)
+        meta = getattr(resp, "usage_metadata", None)
 
         record(
             self.profile.name,

@@ -6,7 +6,6 @@ tags: [bist, turkey, portfolio, fx, usd, screening]
 requires_tools:
   - data_macro_turkey
   - data_market_bist_sectors
-  - data_market_rates
   - data_market_bist_screen
   - data_market_bist
   - data_market_aligned_prices
@@ -30,11 +29,10 @@ requires_tools:
    assessing the wider portfolio. Always report USD portfolio risk. For existing holdings, load `portfolio-review`
    for its sale gate, cash ledger, staging, and income comparison rules.
 2. **Frame the macro regime and sector rotation.**
-   - Call `data_macro_turkey`, `data_market_rates` (matched-tenor US Treasury hurdle), and
-     `data_market_bist_sectors` (start with `period="1y"`; add a 3-year check if window
-     sensitivity matters). If EVDS is unavailable, state what is missing and keep the regime
-     call conditional. Load `data_market_sectors` or `data_market_prices` (`CL=F`, `EURUSD=X`)
-     only when they could change energy, aviation, or euro-exporter sizing.
+   - Call `data_macro_turkey` and `data_market_bist_sectors` (start with `period="1y"`; add a
+     3-year check if window sensitivity matters). If EVDS is unavailable, state what is missing
+     and keep the regime call conditional. Use web `search` when global commodity or US Treasury
+     hurdles matter for energy, aviation, or euro-exporter sizing.
    - Read sector FX betas as empirical sensitivity, not proof of hedging: above 0.7 suggests
      stronger historical lira-depreciation pass-through, below 0.3 weaker.
    - Test both regimes against the readings (flag sharp FX reserve drops or funding-rate shifts):

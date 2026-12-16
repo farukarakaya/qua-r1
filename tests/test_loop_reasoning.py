@@ -37,8 +37,6 @@ def _run(state: RunState, content: str) -> Run:
     agent = SimpleNamespace(
         config=RuntimeConfig(),
         caller=_Caller(AssistantTurn(content=content, reasoning="why", native=_NATIVE)),
-        grounding_review=False,
-        stream_tokens=False,
     )
     session_state = SimpleNamespace(visible_schemas=lambda registry: [])
     return Run(agent, state, object(), session_state, lambda *args: None)
@@ -50,13 +48,6 @@ class LoopReasoningTests(unittest.IsolatedAsyncioTestCase):
         report = await _run(state, "Rewritten report.").verify("Draft")
         self.assertEqual(report, "Rewritten report.")
         self.assertEqual(state.messages[-1]["content"], "Rewritten report.")
-        self.assertEqual(state.messages[-1]["_native"], _NATIVE)
-
-    async def test_grounding_keeps_native_reasoning_on_the_rewrite(self):
-        state = _state()
-        report = await _run(state, "Grounded report.").review_grounding("Draft")
-        self.assertEqual(report, "Grounded report.")
-        self.assertEqual(state.messages[-1]["content"], "Grounded report.")
         self.assertEqual(state.messages[-1]["_native"], _NATIVE)
 
     async def test_wrap_up_keeps_native_reasoning_on_the_report(self):

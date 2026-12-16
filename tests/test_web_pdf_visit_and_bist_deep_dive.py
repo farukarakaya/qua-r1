@@ -11,7 +11,7 @@ from trading_r1.runtime.dispatch import dispatch
 from trading_r1.runtime.prompts import build_system_prompt
 from trading_r1.runtime.skill_registry import SkillSessionState
 from trading_r1.runtime.sources import active_source_lines, source_scope
-from trading_r1.runtime.taxonomy import classify_issues, classify_skill
+from trading_r1.runtime.taxonomy import classify_issues
 from trading_r1.runtime.tool_registry import ToolSessionState
 from trading_r1.state.runtime_config import ReaderConfig, RuntimeConfig
 from trading_r1.tools.web.cache import FetchCache
@@ -32,7 +32,7 @@ class _FakeSearchEngine:
 
 class WebPdfVisitAndSearchTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
-        self.profile = get_profile("vllm-reader", env={})
+        self.profile = get_profile("gpt-reader", env={})
 
     def test_is_pdf_url_and_pdf_text_formatting(self) -> None:
         self.assertTrue(is_pdf_url("https://www.enka.com/report/ENKAI_30.09.2026.PDF?dl=1"))
@@ -197,7 +197,7 @@ class BistDeepDiveSkillTests(unittest.IsolatedAsyncioTestCase):
 
         skill = skills.get("bist-deep-dive")
         self.assertIsNotNone(skill)
-        self.assertEqual(classify_skill(skill), ("workflow", "equity"))
+        self.assertEqual(skill.domain, "equity")
 
         tool_state = ToolSessionState()
         run = build_run_registry(base, skills, tool_state, SkillSessionState(), lambda *_: None)
@@ -246,51 +246,6 @@ class BistDeepDiveSkillTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(_EVIDENCE_LOOP_NOTE in str(m.get("content")) for m in state.messages))
         await run.tool_step(ev_turn)
         self.assertTrue(any(_EVIDENCE_LOOP_NOTE in str(m.get("content")) for m in state.messages))
-
-    def test_pdf_table_keeps_year_column_unbroken_and_encodes_non_ascii_uris(self) -> None:
-        import io
-
-        import pdfplumber
-
-        from trading_r1.report.pdf import render_pdf
-        from trading_r1.report.snapshot import ReportSnapshot, Source
-
-        md = (
-            "# NTGAZ\n\n"
-            "| Year | Revenue (TRY mn) | EBITDA (TRY mn) | EBIT (TRY mn) | Net profit (TRY mn) "
-            "| Volume (mn Sm3) | Revenue (USD mn) | EBITDA (USD mn) |\n"
-            "|---|---|---|---|---|---|---|---|\n"
-            "| 2021 | 696 | 100 | 58 | 26 | 139.2 | 52 | 8 |\n"
-            "| 2025 | 9,884 | 1,698 | 1,521 | 1,120 | 358.9 | 230 | 40 |\n\n"
-            "Sector data [1]."
-        )
-        snap = ReportSnapshot(
-            question="NTGAZ deep dive",
-            answer=md,
-            sources=(
-                Source(
-                    1,
-                    "GAZBİR Aralık 2025 Sektör Raporu",
-                    "https://gazbir.org.tr/uploads/file/Aralık-2025-Sektor-Raporu.pdf#page=3",
-                ),
-            ),
-            data=(),
-            mode="auto",
-            model="glm-5.3",
-            created="",
-            version="0.1.3",
-        )
-        pdf_bytes = render_pdf(snap)
-        with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
-            text = "\n".join(p.extract_text() or "" for p in pdf.pages)
-            uris = [a.get("uri") for p in pdf.pages for a in (p.annots or []) if a.get("uri")]
-        self.assertIn("2021", text)
-        self.assertIn("2025", text)
-        self.assertNotIn("Ye\nar", text)
-        self.assertTrue(
-            any("Aral%C4%B1k-2025-Sektor-Raporu.pdf#page=3" in u for u in uris),
-            uris,
-        )
 
     def test_fallback_pdf_title_prefers_filename_or_first_heading(self) -> None:
         from trading_r1.tools.web.visit import _fallback_pdf_title

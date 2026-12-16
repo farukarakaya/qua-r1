@@ -1,7 +1,7 @@
 # Copyright 2026 Tauric Research
 # SPDX-License-Identifier: Apache-2.0
 
-"""The typed state of one run: how it ended, what it has written, where it stands."""
+"""Typed state of one research run: how it ended, what it wrote, and where it stands."""
 
 from __future__ import annotations
 
@@ -10,8 +10,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
+from trading_r1.runtime.checkpoint import DecisionCheckpoint
 from trading_r1.runtime.elicitation import AskQuestions
-from trading_r1.runtime.memory import MemoryStore
 from trading_r1.runtime.skill_registry import SkillSessionState
 from trading_r1.runtime.tool_registry import ToolSessionState
 
@@ -19,16 +19,16 @@ EventCallback = Callable[[str, dict[str, Any]], None]
 
 
 class Termination(StrEnum):
-    """How a run ended. The values are the strings sessions, the service and the TUI carry."""
+    """How a run ended."""
 
-    COMPLETED = "answer"  # the string is what session logs hold
-    BUDGET_REPORT = "budget_report"  # written at the budget (the wrap-up)
+    COMPLETED = "answer"
+    BUDGET_REPORT = "budget_report"
     TIMEOUT = "timeout"
     MAX_ROUNDS = "max_rounds"
     CONTEXT_FULL = "context_full"
-    TRUNCATED = "length"  # the answer was cut by the output limit
+    TRUNCATED = "length"
     ERROR = "error"
-    CANCELLED = "cancelled"  # the user stopped the turn
+    CANCELLED = "cancelled"
 
     @classmethod
     def of_finish(cls, finish_reason: str | None) -> Termination:
@@ -48,8 +48,6 @@ class Termination(StrEnum):
         return self in (Termination.TRUNCATED, Termination.TIMEOUT, Termination.MAX_ROUNDS)
 
 
-# What the harness says in a conversation. It goes as a user message, since providers have no other
-# role for it, and the label keeps it from being taken for the user's words.
 _HARNESS_LABEL = "[Harness] "
 
 
@@ -66,9 +64,13 @@ def is_harness_note(message: dict[str, Any]) -> bool:
     )
 
 
+def strip_system(messages: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Drop system messages before handing stored history back into a new turn."""
+    return [m for m in (messages or []) if m.get("role") != "system"]
+
+
 def last_text(messages: list[dict[str, Any]]) -> str:
-    """What the model last said in these messages with nothing left to call: what a consumer
-    with something to send takes by default. Empty when it said nothing of the kind."""
+    """Return the last assistant text message with no tool calls, or empty string."""
     for m in reversed(messages):
         content = m.get("content")
         spoke = m.get("role") == "assistant" and isinstance(content, str) and content.strip()
@@ -78,42 +80,35 @@ def last_text(messages: list[dict[str, Any]]) -> str:
 
 
 class RunPolicy(StrEnum):
-    """Who is behind a run. In an unattended run (a chat message from the paired owner) no one
-    can answer while it works, so it cannot ask mid-run; the user can reply afterwards. A
-    scheduled run has nobody there at all, so it cannot change the user's notes either."""
+    """Execution mode for a hosted run (interactive user turn vs background job)."""
 
-    INTERACTIVE = "interactive"
     HOSTED = "hosted"
     UNATTENDED = "unattended"
-    SCHEDULED = "scheduled"
 
 
 @dataclass
 class RunContext:
-    """What a run binds into its tool registry: the run's own state, not the catalog's."""
+    """Per-run state bound into the tool registry."""
 
     session_state: ToolSessionState
     skill_state: SkillSessionState
     emit: EventCallback
     elicit_timeout_s: float = 0.0
-    memory: MemoryStore | None = None
-    policy: RunPolicy = RunPolicy.INTERACTIVE
+    policy: RunPolicy = RunPolicy.HOSTED
     ask_questions: AskQuestions | None = None
 
 
 @dataclass
 class RunState:
-    """Everything a run's stages share, updated in place so a mid-run cancellation (the run's
-    timeout) still leaves the caller an accurate round count and any drafted answer."""
+    """Mutable state shared across a run's stages."""
 
     messages: list[dict[str, Any]]
-    wrap_up_at: float  # loop-clock time at which research stops and the answer is written
-    evidence_from: int  # this run's evidence records are the ones after these
+    wrap_up_at: float
+    evidence_from: int
     tool_log: list[dict[str, Any]] = field(default_factory=list)
     rounds: int = 0
-    turn_from: int = 0  # this turn's messages are the ones from this index
+    turn_from: int = 0
     termination: Termination = Termination.ERROR
-    error: str = ""  # why a run that failed failed, safe to show
-    # text written since the research ended: the answer is the model's last message and the
-    grounding_reviewed: bool = False
-    verified: bool = False  # the verification stage ran and its report replaced the draft
+    error: str = ""
+    verified: bool = False
+    checkpoint: DecisionCheckpoint | None = None

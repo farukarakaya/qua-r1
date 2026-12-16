@@ -124,9 +124,7 @@ async def _handler(req: BistSectorsRequest) -> Result:
         )
 
     rows = {sym: b.rows for sym, b in fetched.items()}
-    dates, prices = align(
-        rows, {sym: [r["close"] for r in bars] for sym, bars in rows.items()}, False
-    )
+    dates, prices = align(rows, {sym: [r["close"] for r in bars] for sym, bars in rows.items()})
     sampled = _sample(dates, req.interval)
     if len(sampled) < 2:
         available = f" Failed indices: {', '.join(failed)}." if failed else ""

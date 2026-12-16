@@ -4,7 +4,7 @@ import datetime as dt
 import sys
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from trading_r1.contract.spec import ToolError
 from trading_r1.tools.data import bist, pricing
@@ -19,10 +19,7 @@ class BistPriceTests(unittest.IsolatedAsyncioTestCase):
             (dt.datetime(2024, 6, day, 21, tzinfo=dt.UTC), 10, 12, 9, 11, 100) for day in (3, 2, 1)
         ]
         ticker.return_value.history.return_value = frame
-        with (
-            patch.dict(sys.modules, {"borsapy": SimpleNamespace(Ticker=ticker, indices=list)}),
-            patch.object(pricing, "Tauric", side_effect=AssertionError("unexpected Tauric call")),
-        ):
+        with patch.dict(sys.modules, {"borsapy": SimpleNamespace(Ticker=ticker, indices=list)}):
             for symbol in ("THYAO.IS", "XIST:THYAO"):
                 out = await prices.SPEC.handler(
                     prices.MarketPricesRequest(symbol=symbol, start="2024-06-03", end="2024-06-04")
@@ -43,17 +40,16 @@ class BistPriceTests(unittest.IsolatedAsyncioTestCase):
             auto_adjust=False,
         )
 
-    async def test_bist_failures_do_not_call_tauric(self) -> None:
+    async def test_bist_failures_raise_tool_error(self) -> None:
         ticker = Mock(side_effect=RuntimeError("raw provider error"))
-        with (
-            patch.dict(sys.modules, {"borsapy": SimpleNamespace(Ticker=ticker, indices=list)}),
-            patch.object(pricing, "Tauric", side_effect=AssertionError("unexpected Tauric call")),
-        ):
+        with patch.dict(sys.modules, {"borsapy": SimpleNamespace(Ticker=ticker, indices=list)}):
             with self.assertRaisesRegex(ToolError, "daily, weekly, and monthly"):
                 await pricing.fetch_bars("THYAO.IS", "5d", "15m")
             ticker.assert_not_called()
             with self.assertRaisesRegex(ToolError, "could not fetch history for XIST:THYAO"):
                 await pricing.fetch_bars("THYAO.IS", "5d", "1d")
+            with self.assertRaisesRegex(ToolError, "Unsupported symbol"):
+                await pricing.fetch_bars("AAPL", "1d", "1d")
 
     async def test_history_excludes_istanbul_today_and_caps_lookback(self) -> None:
         class FixedClock(dt.datetime):
@@ -101,26 +97,11 @@ class BistPriceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((bars.instrument_type, bars.price_basis), ("index", "quoted"))
         self.assertIsNone(bars.rows[0]["volume"])
 
-    async def test_us_history_still_uses_tauric(self) -> None:
-        response = {"instrument": {"currency": "USD"}, "price_basis": "split_dividend_adjusted"}
-        raw = [{"date": "2024-06-03", "open": 99, "close": 100}]
-        with (
-            patch.object(pricing, "Tauric"),
-            patch.object(pricing, "_daily_pages", AsyncMock(return_value=(response, raw))) as pages,
-            patch.object(bist, "fetch_daily", side_effect=AssertionError("unexpected BIST call")),
-        ):
-            bars = await pricing.fetch_bars("AAPL", "1d", "1d")
-        self.assertEqual(pages.await_args.args[1].path, "/securities/AAPL")
-        self.assertEqual(
-            (bars.source, bars.currency, bars.price_basis),
-            ("Tauric", "USD", "split_dividend_adjusted"),
-        )
-
     async def test_mixed_basket_preserves_sources_and_currencies(self) -> None:
-        us = [
-            {"date": "2024-06-03", "close": 100},
-            {"date": "2024-06-04", "close": 110},
-            {"date": "2024-06-06", "close": 120},
+        fx = [
+            {"date": "2024-06-03", "close": 32.0},
+            {"date": "2024-06-04", "close": 32.5},
+            {"date": "2024-06-06", "close": 33.0},
         ]
         bist_rows = [
             {"date": "2024-06-04", "close": 300},
@@ -129,17 +110,21 @@ class BistPriceTests(unittest.IsolatedAsyncioTestCase):
         ]
         with patch.object(aligned_prices, "fetch_bars") as fetch:
             fetch.side_effect = [
-                pricing.Bars(us, currency="USD", price_basis="split_dividend_adjusted"),
+                pricing.Bars(fx, currency="TRY", price_basis="quoted", source=bist.FX_SOURCE),
                 pricing.Bars(
                     bist_rows, currency="TRY", price_basis="split_adjusted", source=bist.SOURCE
                 ),
             ]
-            req = aligned_prices.AlignedPricesRequest(symbols=["AAPL", "THYAO.IS"])
+            req = aligned_prices.AlignedPricesRequest(symbols=["USDTRY=X", "THYAO.IS"])
             result = await aligned_prices.SPEC.handler(req)
         stats = result.payload["per_symbol"]
         self.assertEqual(result.payload["dates"], ["2024-06-04", "2024-06-06"])
-        self.assertEqual(result.payload["series"], {"AAPL": [110, 120], "THYAO.IS": [300, 330]})
-        self.assertEqual((stats["AAPL"]["source"], stats["AAPL"]["currency"]), ("Tauric", "USD"))
+        self.assertEqual(
+            result.payload["series"], {"USDTRY=X": [32.5, 33.0], "THYAO.IS": [300, 330]}
+        )
+        self.assertEqual(
+            (stats["USDTRY=X"]["source"], stats["USDTRY=X"]["currency"]), (bist.FX_SOURCE, "TRY")
+        )
         self.assertEqual(stats["THYAO.IS"]["source"], bist.SOURCE)
         self.assertEqual(stats["THYAO.IS"]["currency"], "TRY")
         self.assertEqual(stats["THYAO.IS"]["price_basis"], "split_adjusted")

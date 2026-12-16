@@ -428,7 +428,6 @@ export function SessionView(props: ComposerIdeas & {
   livePhaseByRun: Record<string, string>;
   livePlanByRun: Record<string, PlanItemData[]>;
   sources: RunSource[];
-  partialSourceCount: number;
   draft: string;
   onDraftChange: (v: string) => void;
   mode: string;
@@ -733,9 +732,13 @@ export function SessionView(props: ComposerIdeas & {
                           : run.status === "interrupted" ? "session.interrupted" : "session.cancelled",
                       )}
                     </p>
-                    <Show when={props.partialSourceCount > 0}>
+                    <Show when={props.sources.filter((s) => s.first_run_id === run.id).length > 0}>
                       <p class="qua-muted">
-                        {t("session.partialSources", { count: formatNumber(props.partialSourceCount) })}
+                        {t("session.partialSources", {
+                          count: formatNumber(
+                            props.sources.filter((s) => s.first_run_id === run.id).length,
+                          ),
+                        })}
                       </p>
                     </Show>
                   </div>

@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
 
 from trading_r1.providers import ModelProfile
 from trading_r1.runtime.model_call import completion
-from trading_r1.runtime.session.recorder import redact
+from trading_r1.runtime.redact import redact
 from trading_r1.state.runtime_config import RuntimeConfig
 
 

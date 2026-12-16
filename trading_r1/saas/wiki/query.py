@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 from trading_r1.saas.db import utc_now
 from trading_r1.saas.wiki import models as db
-from trading_r1.saas.wiki.adapters import bist_key, resolve_bist_reporting_group
+from trading_r1.saas.wiki.adapters import bist_key, fold_tr, resolve_bist_reporting_group
 from trading_r1.tools.data.market.bist_data import BistDataRequest
 
 type Row = dict[str, Any]
@@ -35,15 +35,18 @@ _DOSSIER_DATASETS = (
 )
 
 
-def json_row(row: sa.RowMapping) -> Row:
-    return {
-        key: value.isoformat()
-        if isinstance(value, date | datetime)
-        else str(value)
-        if isinstance(value, UUID | Decimal)
-        else value
-        for key, value in row.items()
-    }
+def _json_value(value: Any) -> Any:
+    if isinstance(value, datetime):
+        return (value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)).isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, UUID | Decimal):
+        return str(value)
+    return value
+
+
+def json_row(row: Mapping[str, Any]) -> Row:
+    return {key: _json_value(value) for key, value in row.items()}
 
 
 async def resolve_entity_key(conn: AsyncConnection, symbol_or_key: str) -> tuple[str, Row | None]:
@@ -54,20 +57,15 @@ async def resolve_entity_key(conn: AsyncConnection, symbol_or_key: str) -> tuple
         .one_or_none()
     )
     if row is None:
-        alias = db.entity_aliases
+        ticker = key.removeprefix("XIST:")
         row = (
             (
                 await conn.execute(
-                    sa.select(db.entities)
-                    .select_from(alias.join(db.entities, alias.c.entity_id == db.entities.c.id))
-                    .where(
-                        alias.c.alias_kind == "ticker",
-                        alias.c.alias_value == key.removeprefix("XIST:"),
-                    )
+                    sa.select(db.entities).where(db.entities.c.ticker == ticker).limit(1)
                 )
             )
             .mappings()
-            .one_or_none()
+            .first()
         )
     if row is None:
         return key, None
@@ -100,27 +98,40 @@ async def fetch_coverage(conn: AsyncConnection, canonical_key: str) -> list[Row]
     ]
 
 
-async def resolve_active_members(
-    conn: AsyncConnection, universe_key: str, as_of: date
-) -> dict[str, date]:
-    membership = db.universe_memberships
-    universe, member = db.entities.alias("universe"), db.entities.alias("member")
-    rows = await conn.execute(
-        sa.select(member.c.canonical_key, sa.func.max(membership.c.effective_from))
-        .select_from(
-            membership.join(universe, universe.c.id == membership.c.universe_entity_id).join(
-                member, member.c.id == membership.c.member_entity_id
+async def read_cached_index_members(
+    conn: AsyncConnection, index_key: str = "XIST:XU100"
+) -> tuple[list[str], Row | None]:
+    """Return sorted constituent canonical keys and the cache row for a BIST index."""
+    table = db.dataset_cache
+    row = (
+        (
+            await conn.execute(
+                sa.select(table)
+                .where(
+                    table.c.provider == "borsapy",
+                    table.c.dataset == "index_components",
+                    table.c.canonical_key == index_key,
+                )
+                .order_by(table.c.fetched_at.desc())
+                .limit(1)
             )
         )
-        .where(
-            universe.c.canonical_key == universe_key,
-            membership.c.effective_from <= as_of,
-            sa.or_(membership.c.effective_to.is_(None), membership.c.effective_to > as_of),
-        )
-        .group_by(member.c.canonical_key)
-        .order_by(member.c.canonical_key)
+        .mappings()
+        .first()
     )
-    return {key: start for key, start in rows}
+    if row is None:
+        return [], None
+    payload = row["payload"] or {}
+    raw_rows = payload.get("rows") if isinstance(payload, Mapping) else None
+    members: set[str] = set()
+    if isinstance(raw_rows, list):
+        for item in raw_rows:
+            symbol = item.get("symbol") if isinstance(item, Mapping) else None
+            if isinstance(symbol, str) and symbol.strip():
+                member_key = bist_key(symbol)
+                if member_key != index_key:
+                    members.add(member_key)
+    return sorted(members), dict(row)
 
 
 def _payload_hash(value: Any) -> str:
@@ -143,13 +154,6 @@ def params_hash(params: Row) -> str:
     return _payload_hash(normalized)
 
 
-def has_explicit_reporting_group(entity: Mapping[str, Any] | None) -> bool:
-    if not isinstance(entity, Mapping):
-        return False
-    metadata = entity.get("metadata")
-    return isinstance(metadata, Mapping) and bool(metadata.get("financial_group_override"))
-
-
 def dossier_dataset_request(
     canonical_key: str, dataset: str, entity: Row
 ) -> BistDataRequest | None:
@@ -159,7 +163,6 @@ def dossier_dataset_request(
             canonical_key,
             financial_group=entity.get("financial_group"),
             sector=entity.get("sector"),
-            explicit_group=has_explicit_reporting_group(entity),
         )
     if dataset == "cash_flow" and financial_group == "UFRS":
         return None
@@ -309,16 +312,13 @@ async def fetch_dossier_view(
         for row in (
             await conn.execute(
                 sa.select(observations)
-                .where(
-                    observations.c.entity_id == entity["id"],
-                    observations.c.superseded_by.is_(None),
-                )
+                .where(observations.c.entity_id == entity["id"])
+                .ext(pg.distinct_on(observations.c.metric_key))
                 .order_by(
                     observations.c.metric_key,
                     observations.c.period_end.desc(),
                     observations.c.commit_seq.desc(),
                 )
-                .distinct(observations.c.metric_key)
             )
         ).mappings()
     ]
@@ -377,10 +377,6 @@ async def fetch_dossier_view(
         "events": event_rows,
         "source_revisions": revisions,
     }
-
-
-def fold_tr(text: str) -> str:
-    return " ".join(text.replace("İ", "i").replace("I", "ı").lower().split())
 
 
 async def read_catalyst_radar(conn: AsyncConnection) -> Row | None:
@@ -543,19 +539,6 @@ async def search_stored_news(
     return [_news_article(row) for row in _rank_news(rows, query, limit)]
 
 
-def _serialize_deep_dive(row: Mapping[str, Any]) -> Row:
-    out = dict(row)
-    out["id"] = str(out["id"])
-    out["entity_id"] = str(out["entity_id"])
-    if out.get("superseded_by") is not None:
-        out["superseded_by"] = str(out["superseded_by"])
-    for key in ("built_at", "last_full_built_at"):
-        val = out.get(key)
-        if isinstance(val, datetime):
-            out[key] = (val.astimezone(UTC) if val.tzinfo else val.replace(tzinfo=UTC)).isoformat()
-    return out
-
-
 async def read_active_deep_dive(conn: AsyncConnection, entity_id: UUID) -> Row | None:
     """Return the active (non-superseded) structural deep-dive row for an entity, or None."""
     table = db.company_deep_dives
@@ -571,7 +554,7 @@ async def read_active_deep_dive(conn: AsyncConnection, entity_id: UUID) -> Row |
         .mappings()
         .first()
     )
-    return _serialize_deep_dive(row) if row is not None else None
+    return json_row(row) if row is not None else None
 
 
 async def latest_entity_commit_seq(conn: AsyncConnection, entity_id: UUID) -> int:
@@ -591,15 +574,8 @@ async def latest_entity_commit_seq(conn: AsyncConnection, entity_id: UUID) -> in
     return max(int(ev_seq or 0), int(obs_seq or 0))
 
 
-async def read_entity_events_since(
-    conn: AsyncConnection,
-    entity_id: UUID,
-    *,
-    after_commit_seq: int,
-    limit: int = 25,
-) -> tuple[list[Row], list[Row]]:
-    """Return entity events committed after ``after_commit_seq`` and their source revisions."""
-    stmt = (
+def _entity_events_since(entity_id: UUID, after_commit_seq: int) -> sa.Select:
+    return (
         sa.select(
             db.events.c.id,
             db.events.c.event_kind,
@@ -615,6 +591,31 @@ async def read_entity_events_since(
             db.event_entities.c.entity_id == entity_id,
             db.events.c.commit_seq > after_commit_seq,
         )
+    )
+
+
+async def read_build_events(
+    conn: AsyncConnection, entity_id: UUID, *, after_commit_seq: int, through_commit_seq: int
+) -> list[Row]:
+    """Scan the entire build window without loading source revisions."""
+    stmt = (
+        _entity_events_since(entity_id, after_commit_seq)
+        .where(db.events.c.commit_seq <= through_commit_seq)
+        .order_by(db.events.c.commit_seq, db.events.c.id)
+    )
+    return [json_row(row) for row in (await conn.execute(stmt)).mappings()]
+
+
+async def read_entity_events_since(
+    conn: AsyncConnection,
+    entity_id: UUID,
+    *,
+    after_commit_seq: int,
+    limit: int = 25,
+) -> tuple[list[Row], list[Row]]:
+    """Return entity events committed after ``after_commit_seq`` and their source revisions."""
+    stmt = (
+        _entity_events_since(entity_id, after_commit_seq)
         .order_by(db.events.c.event_at.desc(), db.events.c.commit_seq.desc())
         .limit(limit)
     )
@@ -655,22 +656,14 @@ async def read_entity_events_since(
                 "revision_key": link["revision_key"],
             },
         )
-    events_out: list[Row] = []
-    for row in event_rows:
-        at = row["event_at"]
-        if isinstance(at, datetime) and at.tzinfo is not None:
-            at = at.astimezone(UTC)
-        events_out.append(
-            {
-                "id": str(row["id"]),
-                "event_kind": row["event_kind"],
-                "title": row["title"],
-                "summary": row["summary"],
-                "event_at": at.isoformat() if isinstance(at, datetime) else str(at),
-                "commit_seq": int(row["commit_seq"]),
-                "source_revision_ids": by_event.get(row["id"], []),
-            }
-        )
+    events_out = [
+        {
+            **json_row(row),
+            "commit_seq": int(row["commit_seq"]),
+            "source_revision_ids": by_event.get(row["id"], []),
+        }
+        for row in event_rows
+    ]
     return events_out, list(revisions.values())
 
 
@@ -730,4 +723,4 @@ async def write_company_deep_dive(
         await conn.execute(
             sa.update(table).where(table.c.id == prev["id"]).values(superseded_by=new_id)
         )
-    return _serialize_deep_dive(row_values)
+    return json_row(row_values)

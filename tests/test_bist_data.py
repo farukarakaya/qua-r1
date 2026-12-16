@@ -12,7 +12,6 @@ import pandas as pd
 from pydantic import ValidationError
 
 from trading_r1.contract.spec import ToolError
-from trading_r1.tools.data.equity import EQUITY_DATA_SPECS, fundamentals
 from trading_r1.tools.data.market import bist_data
 
 
@@ -328,23 +327,3 @@ class BistDataTests(unittest.IsolatedAsyncioTestCase):
                 bist_data.BistDataRequest(dataset="screener", index="XIST:XU100")
             )
         bp.screen_stocks.assert_not_called()
-
-    async def test_qualified_stock_never_reaches_tauric_equity_tools(self) -> None:
-        cases = {"data_equity_comps": {"peers": ["AAPL"]}}
-        for spec in EQUITY_DATA_SPECS:
-            with self.subTest(tool=spec.name):
-                args = {"symbol": "XIST:THYAO", **cases.get(spec.name, {})}
-                with self.assertRaisesRegex(ToolError, "does not serve BIST"):
-                    await spec.handler(spec.request_schema(**args))
-        comp = next(s for s in EQUITY_DATA_SPECS if s.name == "data_equity_comps")
-        with self.assertRaisesRegex(ToolError, "does not serve BIST"):
-            await comp.handler(comp.request_schema(symbol="AAPL", peers=["THYAO.IS"]))
-
-    async def test_legacy_fundamentals_still_calls_tauric_for_aapl(self) -> None:
-        spec = next(s for s in EQUITY_DATA_SPECS if s.name == fundamentals.SPEC.name)
-        with (
-            patch.object(fundamentals, "Tauric", side_effect=ToolError("Tauric fixture")) as api,
-            self.assertRaisesRegex(ToolError, "Tauric fixture"),
-        ):
-            await spec.handler(spec.request_schema(symbol="AAPL"))
-        api.assert_called_once()

@@ -17,12 +17,17 @@ from datetime import date, datetime
 from pathlib import Path
 from uuid import UUID
 
+from markdown_it import MarkdownIt
 from markdown_it.tree import SyntaxTreeNode
 
-from trading_r1.report.common import markdown as report_markdown
 from trading_r1.runtime.chaining import resolve_references
 from trading_r1.tools.compute.risk.drawdown import max_drawdown
 from trading_r1.tools.compute.series import pct_returns
+
+
+def report_markdown() -> MarkdownIt:
+    return MarkdownIt("commonmark").enable("table")
+
 
 _SYMBOL = re.compile(r"\b(?:XIST:)?[A-Z][A-Z0-9]{1,11}(?:\.IS)?\b")
 _SYMBOL_COLUMN = re.compile(r"\b(?:ticker|symbol)\b", re.IGNORECASE)

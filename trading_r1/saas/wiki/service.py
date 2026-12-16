@@ -39,8 +39,6 @@ SOURCE_PROVIDERS = {
     "daily_prices": "borsapy",
     "financial_statements": "borsapy",
     "daily_ratios": "istfin",
-    "index_roster": "borsapy",
-    "profile": "borsapy",
 }
 _CACHEABLE_DATASETS = frozenset(
     bist_data._CACHEABLE_DATASETS | {"istfin_disclosure", "istfin_ratios"}
@@ -59,9 +57,6 @@ def _cache_target(tool_name: str, args: Row, payload: Row) -> tuple[str, str, st
         dataset = payload.get("dataset") or args.get("dataset")
         if not dataset:
             return None
-        if dataset == "disclosure":
-            disclosure_id = args.get("disclosure_id")
-            return ("borsapy", dataset, f"KAP:{disclosure_id}") if disclosure_id else None
         symbol = payload.get("symbol") or args.get("symbol")
         return ("borsapy", dataset, adapters.bist_key(symbol)) if symbol else None
     if tool_name == "data.market.istfin_disclosure":
@@ -121,6 +116,7 @@ class SourceRefresher:
         | None = None,
         fetch_istfin_ratios: Callable[[istfin.RatiosRequest], Awaitable[istfin.RatiosOutput]]
         | None = None,
+        max_concurrent_locks: int = 2,
     ) -> None:
         self.worker_db = worker_db
         self.fetchers = fetchers or {}
@@ -128,42 +124,54 @@ class SourceRefresher:
         self.fetch_istfin_news = fetch_istfin_news
         self.fetch_istfin_ratios = fetch_istfin_ratios
         self.ingestion = IngestionService()
+        # Cap simultaneous advisory-lock connections so parallel dossier refreshes cannot
+        # consume the whole DB pool and deadlock inner dataset queries.
+        self._lock_semaphore = asyncio.Semaphore(max(1, max_concurrent_locks))
 
     @asynccontextmanager
     async def refresh_lock(
         self, key: str, deadline: float
     ) -> AsyncIterator[AsyncConnection | None]:
         # A session lock holds the flight across provider calls without holding a transaction.
-        lock_key = sa.func.hashtextextended(f"qua:wiki:refresh:{key}", 0)
-        async with self.worker_db.connect() as conn:
-            acquired = False
-            try:
+        try:
+            async with asyncio.timeout_at(deadline):
+                await self._lock_semaphore.acquire()
+        except TimeoutError:
+            yield None
+            return
+        try:
+            lock_key = sa.func.hashtextextended(f"qua:wiki:refresh:{key}", 0)
+            async with self.worker_db.connect() as conn:
+                acquired = False
                 try:
-                    async with asyncio.timeout_at(deadline):
-                        while not acquired:
-                            async with conn.begin():
-                                acquired = bool(
-                                    await conn.scalar(
-                                        sa.select(sa.func.pg_try_advisory_lock(lock_key))
-                                    )
-                                )
-                            if not acquired:
-                                await asyncio.sleep(0.05)
-                except TimeoutError:
-                    if not acquired:
-                        await conn.invalidate()
-                except BaseException:
-                    if not acquired:
-                        await conn.invalidate()
-                    raise
-                yield conn if acquired else None
-            finally:
-                if acquired:
                     try:
-                        await conn.execute(sa.select(sa.func.pg_advisory_unlock(lock_key)))
+                        async with asyncio.timeout_at(deadline):
+                            while not acquired:
+                                async with conn.begin():
+                                    acquired = bool(
+                                        await conn.scalar(
+                                            sa.select(sa.func.pg_try_advisory_lock(lock_key))
+                                        )
+                                    )
+                                if not acquired:
+                                    await asyncio.sleep(0.05)
+                    except TimeoutError:
+                        if not acquired:
+                            await conn.invalidate()
                     except BaseException:
-                        await conn.invalidate()
+                        if not acquired:
+                            await conn.invalidate()
                         raise
+                    yield conn if acquired else None
+                finally:
+                    if acquired:
+                        try:
+                            await conn.execute(sa.select(sa.func.pg_advisory_unlock(lock_key)))
+                        except BaseException:
+                            await conn.invalidate()
+                            raise
+        finally:
+            self._lock_semaphore.release()
 
     @staticmethod
     async def coverage(conn: AsyncConnection, key: str) -> dict[str, Row]:
@@ -195,8 +203,6 @@ class SourceRefresher:
         entity: Row,
         coverage_row: Mapping[str, Any],
         deadline: float,
-        *,
-        existing_members: Mapping[str, date] | None = None,
     ) -> IngestBatch | ToolError:
         fetch = self.fetchers.get(family)
         try:
@@ -214,10 +220,6 @@ class SourceRefresher:
             async with asyncio.timeout_at(deadline):
                 if fetch is not None:
                     return await fetch(key)
-                if family == "index_roster":
-                    return await adapters.fetch_bist_index_roster_batch(
-                        key, existing_members=existing_members
-                    )
                 if family == "daily_prices":
                     return await adapters.fetch_bist_prices_batch(key)
                 if family == "daily_ratios":
@@ -228,7 +230,6 @@ class SourceRefresher:
                     key,
                     financial_group=entity.get("financial_group"),
                     sector=entity.get("sector"),
-                    explicit_group=wiki_query.has_explicit_reporting_group(entity),
                 )
         except TimeoutError:
             return ToolError("Source refresh timed out.", code="wiki_timeout")
@@ -279,17 +280,8 @@ class SourceRefresher:
                     if coverage.get("status") == "ok":
                         return None
                     return coverage.get("error_message") or coverage.get("status")
-                if family == "index_roster":
-                    existing = await wiki_query.resolve_active_members(
-                        conn, key, now.astimezone(bist.istanbul()).date()
-                    )
-                    entity = None
-                else:
-                    _, entity = await wiki_query.resolve_entity_key(conn, key)
-                    existing = None
-            batch = await self._fetch_batch(
-                key, family, entity or {}, coverage, deadline, existing_members=existing
-            )
+                _, entity = await wiki_query.resolve_entity_key(conn, key)
+            batch = await self._fetch_batch(key, family, entity or {}, coverage, deadline)
             if isinstance(batch, IngestBatch) and batch.actor_kind != actor_kind:
                 batch = replace(batch, actor_kind=actor_kind)
             return await self._ingest_refresh(conn, key, family, batch, now)
@@ -435,30 +427,33 @@ class WikiService(WikiPort):
                 return None
         return replace(batch, actor_kind="write_through")
 
+    async def _load_dossier_state(
+        self, conn: AsyncConnection, key: str
+    ) -> tuple[str, Row | None, dict[str, str], dict[str, Row], dict[str, Row]]:
+        key, entity = await wiki_query.resolve_entity_key(conn, key)
+        if entity is None:
+            return key, None, {}, {}, {}
+        expected_hashes = wiki_query.dossier_params_hashes(key, entity)
+        bundle = await wiki_query.read_entity_cache_bundle(
+            conn, key, expected_hashes=expected_hashes
+        )
+        coverage = await self.sources.coverage(conn, key)
+        return key, entity, expected_hashes, bundle, coverage
+
     async def read_bist_dossier(self, symbol: str, *, force_refresh: bool = False) -> Row:
         key = adapters.bist_key(symbol)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + 20
         errors: dict[str, str] = {}
         async with self.worker_db.connect() as conn:
-            key, entity = await wiki_query.resolve_entity_key(conn, key)
-            needs_refresh = entity is None
-            if entity is not None:
-                expected_hashes = wiki_query.dossier_params_hashes(key, entity)
-                bundle = await wiki_query.read_entity_cache_bundle(
-                    conn, key, expected_hashes=expected_hashes
+            key, entity, expected_hashes, bundle, coverage = await self._load_dossier_state(
+                conn, key
+            )
+            needs_refresh = entity is None or bool(
+                self._missing_datasets(
+                    bundle, coverage, utc_now(), force_refresh, expected_hashes, entity=entity
                 )
-                coverage = await self.sources.coverage(conn, key)
-                needs_refresh = bool(
-                    self._missing_datasets(
-                        bundle,
-                        coverage,
-                        utc_now(),
-                        force_refresh,
-                        expected_hashes,
-                        entity=entity,
-                    )
-                )
+            )
         if entity is None:
             timeout_message = f"Timed out waiting for company profile for {key}."
             async with self.sources.refresh_lock(key, deadline) as conn:
@@ -489,18 +484,18 @@ class WikiService(WikiPort):
                     errors["refresh"] = "Timed out waiting for the company source refresh."
                 else:
                     async with conn.begin():
-                        key, latest_entity = await wiki_query.resolve_entity_key(conn, key)
-                        current_entity = latest_entity or entity
-                        expected_hashes = wiki_query.dossier_params_hashes(key, current_entity)
-                        bundle = await wiki_query.read_entity_cache_bundle(
-                            conn, key, expected_hashes=expected_hashes
-                        )
-                        coverage = await self.sources.coverage(conn, key)
-                    now = utc_now()
+                        (
+                            key,
+                            latest_entity,
+                            expected_hashes,
+                            bundle,
+                            coverage,
+                        ) = await self._load_dossier_state(conn, key)
+                    current_entity = latest_entity or entity
                     pending = self._missing_datasets(
                         bundle,
                         coverage,
-                        now,
+                        utc_now(),
                         force_refresh,
                         expected_hashes,
                         entity=current_entity,
@@ -509,7 +504,6 @@ class WikiService(WikiPort):
                         key,
                         financial_group=current_entity.get("financial_group"),
                         sector=current_entity.get("sector"),
-                        explicit_group=wiki_query.has_explicit_reporting_group(current_entity),
                     )
                     if "financial_statements" in pending and resolved_group is None:
                         # Discover/revalidate the reporting group before annual statement jobs so
@@ -525,13 +519,14 @@ class WikiService(WikiPort):
                                 else f"{type(exc).__name__}: refresh failed"
                             )
                         async with conn.begin():
-                            key, latest_entity = await wiki_query.resolve_entity_key(conn, key)
-                            current_entity = latest_entity or current_entity
-                            expected_hashes = wiki_query.dossier_params_hashes(key, current_entity)
-                            bundle = await wiki_query.read_entity_cache_bundle(
-                                conn, key, expected_hashes=expected_hashes
-                            )
-                            coverage = await self.sources.coverage(conn, key)
+                            (
+                                key,
+                                latest_entity,
+                                expected_hashes,
+                                bundle,
+                                coverage,
+                            ) = await self._load_dossier_state(conn, key)
+                        current_entity = latest_entity or current_entity
                         pending = [
                             dataset
                             for dataset in self._missing_datasets(
@@ -560,17 +555,14 @@ class WikiService(WikiPort):
 
         now = utc_now()
         async with self.worker_db.connect() as conn:
-            key, entity = await wiki_query.resolve_entity_key(conn, key)
+            key, entity, expected_hashes, bundle, coverage = await self._load_dossier_state(
+                conn, key
+            )
             if entity is None:
                 raise ToolError(
                     f"No company data available for {key}.", code="wiki_entity_unavailable"
                 )
-            expected_hashes = wiki_query.dossier_params_hashes(key, entity)
-            bundle = await wiki_query.read_entity_cache_bundle(
-                conn, key, expected_hashes=expected_hashes
-            )
             view = await wiki_query.fetch_dossier_view(conn, entity, bundle)
-            coverage = await self.sources.coverage(conn, key)
         view["freshness"] = {
             dataset: asdict(_cache_fresh(bundle.get(dataset), dataset, now))
             for dataset in expected_hashes
@@ -645,7 +637,6 @@ class WikiService(WikiPort):
             entity
             and entity.get("financial_group") == "UFRS"
             and adapters._ambiguous_financial_sector(entity.get("sector"))
-            and not wiki_query.has_explicit_reporting_group(entity)
         )
         if (
             needs_group_revalidation
@@ -682,35 +673,19 @@ class WikiService(WikiPort):
         return missing
 
     async def _refresh_dataset(self, key: str, dataset: str, deadline: float) -> None:
+        if dataset in SOURCE_PROVIDERS:
+            async with self.worker_db.connect() as conn:
+                _, entity = await wiki_query.resolve_entity_key(conn, key)
+                coverage_row = (await self.sources.coverage(conn, key)).get(dataset, {})
+            batch = await self.sources._fetch_batch(
+                key, dataset, entity or {}, coverage_row, deadline
+            )
+            async with self.worker_db.connect() as conn:
+                await self.sources._ingest_refresh(conn, key, dataset, batch, utc_now())
+            if isinstance(batch, ToolError):
+                raise batch
+            return
         async with asyncio.timeout_at(deadline):
-            if dataset == "financial_statements":
-                async with self.worker_db.connect() as conn:
-                    _, entity = await wiki_query.resolve_entity_key(conn, key)
-                batch = await adapters.fetch_bist_statements_batch(
-                    key,
-                    financial_group=entity.get("financial_group") if entity else None,
-                    sector=entity.get("sector") if entity else None,
-                    explicit_group=wiki_query.has_explicit_reporting_group(entity),
-                )
-                async with self.worker_db.begin() as conn:
-                    await self.sources.ingestion.ingest_batch(conn, batch)
-                return
-            if dataset == "daily_prices":
-                batch = await adapters.fetch_bist_prices_batch(key)
-                async with self.worker_db.begin() as conn:
-                    await self.sources.ingestion.ingest_batch(conn, batch)
-                return
-            if dataset == "daily_ratios":
-                batch = await adapters.fetch_istfin_ratios_batch(key)
-                async with self.worker_db.begin() as conn:
-                    await self.sources.ingestion.ingest_batch(conn, batch)
-                return
-            if dataset == "kap_disclosures":
-                remaining = max(0.0, deadline - asyncio.get_running_loop().time())
-                batch = await adapters.fetch_istfin_kap_batch(key, timeout_s=remaining)
-                async with self.worker_db.begin() as conn:
-                    await self.sources.ingestion.ingest_batch(conn, batch)
-                return
             await self._refresh_bist_dataset(key, dataset)
 
     async def _refresh_bist_dataset(self, key: str, dataset: str) -> None:
@@ -742,17 +717,18 @@ class WikiService(WikiPort):
                     "new_events_since": [],
                     "source_revisions": [],
                 }
+            entity_summary = {
+                "canonical_key": entity["canonical_key"],
+                "name": entity["name"],
+                "ticker": entity["ticker"],
+                "sector": entity["sector"],
+            }
             entity_id = entity["id"]
             row = await wiki_query.read_active_deep_dive(conn, entity_id)
             if row is None:
                 return {
                     "symbol": key,
-                    "entity": {
-                        "canonical_key": entity["canonical_key"],
-                        "name": entity["name"],
-                        "ticker": entity["ticker"],
-                        "sector": entity["sector"],
-                    },
+                    "entity": entity_summary,
                     "available": False,
                     "new_events_since": [],
                     "source_revisions": [],
@@ -762,12 +738,7 @@ class WikiService(WikiPort):
             )
             return {
                 "symbol": key,
-                "entity": {
-                    "canonical_key": entity["canonical_key"],
-                    "name": entity["name"],
-                    "ticker": entity["ticker"],
-                    "sector": entity["sector"],
-                },
+                "entity": entity_summary,
                 "available": True,
                 "version": int(row["version"]),
                 "build_mode": row["build_mode"],

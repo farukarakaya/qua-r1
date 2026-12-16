@@ -46,7 +46,7 @@ from trading_r1.saas.attachments import (
     validate_attachment,
 )
 from trading_r1.saas.auth import FirebaseVerifier, sign_token, verify_token
-from trading_r1.saas.config import DEFAULT_PILOT_TOOLS, HostedConfig
+from trading_r1.saas.config import HostedConfig
 from trading_r1.saas.events import HOSTED_EVENT_ALLOWLIST, format_sse, sanitize_event
 from trading_r1.state.runtime_config import LimitsConfig, RuntimeConfig
 from trading_r1.tools.web.visit_fetch import BlockedAddressError, _PublicTransport
@@ -106,7 +106,7 @@ class SaasEventsAndAuthTests(unittest.IsolatedAsyncioTestCase):
                 "email": "bot@mailinator.com",
                 "email_verified": True,
             }
-            with patch("trading_r1.saas.routes.upsert_user", new=AsyncMock()) as upsert:
+            with patch("trading_r1.saas.routers.auth.upsert_user", new=AsyncMock()) as upsert:
                 blocked = await client.post("/api/v1/auth/firebase", json=token, headers=headers)
                 self.assertEqual(blocked.status_code, 400)
                 upsert.assert_not_awaited()
@@ -118,7 +118,7 @@ class SaasEventsAndAuthTests(unittest.IsolatedAsyncioTestCase):
                 "email_verified": True,
             }
             with patch(
-                "trading_r1.saas.routes.upsert_user", new=AsyncMock(return_value=uuid4())
+                "trading_r1.saas.routers.auth.upsert_user", new=AsyncMock(return_value=uuid4())
             ) as upsert:
                 ok = await client.post("/api/v1/auth/firebase", json=token, headers=headers)
             self.assertEqual(ok.status_code, 200)
@@ -363,15 +363,11 @@ class SaasEventsAndAuthTests(unittest.IsolatedAsyncioTestCase):
         cfg = HostedConfig.from_env(
             {
                 "QUA_SAAS_DATABASE_URL": "postgresql://localhost/qua",
-                "QUA_SAAS_ENGINE_MODE": "stub",
                 "QUA_SAAS_DEV_AUTH": "true",
                 "QUA_SAAS_ALLOWED_TOOLS": "web.search,core.calc",
-                "QUA_SAAS_PER_RUN_TOKEN_LIMIT": "1234",
                 "OPENAI_API_KEY": "sk-test-123",
             }
         )
-        self.assertIsNone(cfg.per_run_token_limit)
-        self.assertEqual(cfg.engine_mode, "stub")
         self.assertTrue(cfg.dev_auth_enabled)
         self.assertEqual(cfg.allowed_tools, ("web.search", "core.calc"))
         self.assertEqual(cfg.provider_credentials, {"OPENAI_API_KEY": "sk-test-123"})
@@ -380,14 +376,14 @@ class SaasEventsAndAuthTests(unittest.IsolatedAsyncioTestCase):
         prod_cfg = HostedConfig(database_url="postgresql://localhost/qua", dev_auth_enabled=False)
         with self.assertRaises(ValueError):
             prod_cfg.effective_session_secret()
-        self.assertIn("data.market.istfin_news", DEFAULT_PILOT_TOOLS)
+        self.assertIsNone(HostedConfig().allowed_tools)
 
     def test_hosted_config_reads_dotenv_with_env_precedence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             dotenv_path = Path(tmp) / ".env"
             dotenv_path.write_text(
                 "QUA_SAAS_DATABASE_URL=postgresql://from-dotenv/qua\n"
-                "QUA_SAAS_ENGINE_MODE=stub\n"
+                "QUA_SAAS_MODEL_PROFILE=gpt\n"
                 "OPENAI_API_KEY=dotenv-key\n",
                 encoding="utf-8",
             )
@@ -397,7 +393,7 @@ class SaasEventsAndAuthTests(unittest.IsolatedAsyncioTestCase):
             ):
                 cfg = HostedConfig.from_env()
                 self.assertEqual(cfg.database_url, "postgresql://from-dotenv/qua")
-                self.assertEqual(cfg.engine_mode, "stub")
+                self.assertEqual(cfg.model_profile, "gpt")
                 self.assertEqual(cfg.provider_credentials, {"OPENAI_API_KEY": "dotenv-key"})
                 self.assertNotIn("QUA_SAAS_DATABASE_URL", os.environ)
 
@@ -405,13 +401,13 @@ class SaasEventsAndAuthTests(unittest.IsolatedAsyncioTestCase):
                 contextlib.chdir(tmp),
                 patch.dict(
                     os.environ,
-                    {"QUA_SAAS_ENGINE_MODE": "research", "OPENAI_API_KEY": "shell-override"},
+                    {"QUA_SAAS_MODEL_PROFILE": "claude", "OPENAI_API_KEY": "shell-override"},
                     clear=True,
                 ),
             ):
                 cfg = HostedConfig.from_env()
                 self.assertEqual(cfg.database_url, "postgresql://from-dotenv/qua")
-                self.assertEqual(cfg.engine_mode, "research")
+                self.assertEqual(cfg.model_profile, "claude")
                 self.assertEqual(cfg.provider_credentials, {"OPENAI_API_KEY": "shell-override"})
 
             stderr = io.StringIO()
@@ -535,26 +531,15 @@ class SaasEventsAndAuthTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_verify_jwt_validation(self) -> None:
         from cryptography.hazmat.primitives import hashes
-        from cryptography.hazmat.primitives.asymmetric import ec, rsa
-        from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+        from cryptography.hazmat.primitives.asymmetric import padding as rsa_pad
+        from cryptography.hazmat.primitives.asymmetric import rsa
 
         from trading_r1.saas.auth import _b64u_encode, verify_jwt
 
-        def _u_int(value: int, width: int | None = None) -> str:
-            size = width or max(1, (value.bit_length() + 7) // 8)
+        def _u_int(value: int) -> str:
+            size = max(1, (value.bit_length() + 7) // 8)
             return _b64u_encode(value.to_bytes(size, "big"))
 
-        ec_priv = ec.generate_private_key(ec.SECP256R1())
-        ec_pub = ec_priv.public_key().public_numbers()
-        ec_jwk = {
-            "kty": "EC",
-            "kid": "ec-1",
-            "use": "sig",
-            "alg": "ES256",
-            "crv": "P-256",
-            "x": _u_int(ec_pub.x, 32),
-            "y": _u_int(ec_pub.y, 32),
-        }
         rsa_priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         rsa_pub = rsa_priv.public_key().public_numbers()
         rsa_jwk = {
@@ -569,14 +554,14 @@ class SaasEventsAndAuthTests(unittest.IsolatedAsyncioTestCase):
 
         now = 1_700_000_000
 
-        def _make_es256(claims: dict[str, object], *, kid: str = "ec-1", alg: str = "ES256") -> str:
+        def _make_rs256(
+            claims: dict[str, object], *, kid: str = "rsa-1", alg: str = "RS256"
+        ) -> str:
             header = _b64u_encode(json.dumps({"alg": alg, "kid": kid}).encode("utf-8"))
             body = _b64u_encode(json.dumps(claims).encode("utf-8"))
             signing_input = f"{header}.{body}".encode("ascii")
-            der = ec_priv.sign(signing_input, ec.ECDSA(hashes.SHA256()))
-            r, s = decode_dss_signature(der)
-            sig = _b64u_encode(r.to_bytes(32, "big") + s.to_bytes(32, "big"))
-            return f"{header}.{body}.{sig}"
+            sig = rsa_priv.sign(signing_input, rsa_pad.PKCS1v15(), hashes.SHA256())
+            return f"{header}.{body}.{_b64u_encode(sig)}"
 
         base_claims: dict[str, object] = {
             "iss": "https://issuer.example",
@@ -584,10 +569,10 @@ class SaasEventsAndAuthTests(unittest.IsolatedAsyncioTestCase):
             "sub": "user-42",
             "exp": now + 300,
         }
-        valid = _make_es256(base_claims)
+        valid = _make_rs256(base_claims)
         verified = verify_jwt(
             valid,
-            keys=[malformed_jwk, rsa_jwk, ec_jwk],
+            keys=[malformed_jwk, rsa_jwk],
             issuer="https://issuer.example",
             audience="client-1",
             now=now,
@@ -595,24 +580,23 @@ class SaasEventsAndAuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(verified["sub"], "user-42")
 
         head, body, sig = valid.split(".")
-        bad_len_token = f"{head}.{body}.{_b64u_encode(b'x' * 63)}"
         bad_sig_token = f"{head}.{body}.{sig[:-2]}AA"
         bad_tokens = [
-            ("bad_es256_len", bad_len_token),
-            ("unsupported_alg", _make_es256(base_claims, alg="HS256")),
+            ("unsupported_alg", _make_rs256(base_claims, alg="HS256")),
+            ("es256_rejected", _make_rs256(base_claims, alg="ES256")),
             ("bad_signature", bad_sig_token),
-            ("wrong_iss", _make_es256({**base_claims, "iss": "https://evil.example"})),
-            ("wrong_aud", _make_es256({**base_claims, "aud": "other"})),
-            ("list_aud", _make_es256({**base_claims, "aud": ["client-1"]})),
-            ("expired", _make_es256({**base_claims, "exp": now - 1})),
-            ("bool_exp", _make_es256({**base_claims, "exp": True})),
-            ("missing_sub", _make_es256({k: v for k, v in base_claims.items() if k != "sub"})),
+            ("wrong_iss", _make_rs256({**base_claims, "iss": "https://evil.example"})),
+            ("wrong_aud", _make_rs256({**base_claims, "aud": "other"})),
+            ("list_aud", _make_rs256({**base_claims, "aud": ["client-1"]})),
+            ("expired", _make_rs256({**base_claims, "exp": now - 1})),
+            ("bool_exp", _make_rs256({**base_claims, "exp": True})),
+            ("missing_sub", _make_rs256({k: v for k, v in base_claims.items() if k != "sub"})),
         ]
         for label, tok in bad_tokens:
             with self.subTest(label=label), self.assertRaises(ValueError):
                 verify_jwt(
                     tok,
-                    keys=[ec_jwk],
+                    keys=[rsa_jwk],
                     issuer="https://issuer.example",
                     audience="client-1",
                     now=now,
@@ -624,7 +608,6 @@ class SaasEventsAndAuthTests(unittest.IsolatedAsyncioTestCase):
 
         from trading_r1.assembly import build_tool_registry
         from trading_r1.providers import ModelProfile
-        from trading_r1.runtime import summarize
         from trading_r1.tools.web.cache import FetchCache
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -655,22 +638,6 @@ class SaasEventsAndAuthTests(unittest.IsolatedAsyncioTestCase):
                 config_file=cfg_file,
             )
             self.assertNotIn("OPENAI_API_KEY", empty_cfg.provider_credentials)
-
-        rendered = summarize._render(
-            [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": "Analyze THYAO"},
-                        {"type": "image", "mime_type": "image/png", "data_b64": "AAAA"},
-                    ],
-                },
-                {"role": "assistant", "content": "Done."},
-            ],
-            budget=1000,
-        )
-        self.assertIn("Analyze THYAO", rendered)
-        self.assertIn("Done.", rendered)
 
         profile = ModelProfile(name="fake", model="gpt-test", context_window=128_000)
         without_wiki = build_tool_registry(FetchCache(), profile, use_wiki=False)
@@ -780,59 +747,3 @@ class SaasEventsAndAuthTests(unittest.IsolatedAsyncioTestCase):
         )
         fallback = hydrate_history_messages(dehydrated, {})
         self.assertIn("[Attachment unavailable: chart.png]", fallback[0]["content"][1]["text"])
-
-    async def test_report_summary_normalization_and_stub_verdict_header(self) -> None:
-        from trading_r1.saas.engine import (
-            EngineRunRequest,
-            StubResearchEngine,
-            normalize_report_summary,
-        )
-
-        self.assertIsNone(normalize_report_summary(None))
-        self.assertIsNone(normalize_report_summary({}))
-        self.assertIsNone(normalize_report_summary({"ticker": "  ", "rating": True, "extra": "x"}))
-        self.assertEqual(
-            normalize_report_summary(
-                {
-                    "ticker": " XIST:THYAO ",
-                    "rating": "Constructive",
-                    "confidence": "High",
-                    "price": "312.50 TRY",
-                    "as_of": "2026-11-25",
-                    "ignored": "secret",
-                }
-            ),
-            {
-                "ticker": "XIST:THYAO",
-                "rating": "Constructive",
-                "confidence": "High",
-                "price": "312.50 TRY",
-                "as_of": "2026-11-25",
-            },
-        )
-
-        outcome = await StubResearchEngine(step_delay_s=0).execute(
-            EngineRunRequest(
-                workspace_id=str(uuid4()),
-                session_id=str(uuid4()),
-                run_id=str(uuid4()),
-                question="Review THYAO margins",
-                mode="auto",
-                history=[],
-                prior_evidence=[],
-                next_evidence_num=1,
-                prior_sources=[],
-                decision_checkpoint=None,
-                model_profile="stub",
-                reader_profile=None,
-                enable_istfin=False,
-                allowed_tools=(),
-                per_run_timeout_s=30,
-                per_run_tool_limit=5,
-                provider_credentials={},
-            ),
-            on_event=lambda _kind, _payload: None,
-        )
-        self.assertEqual(outcome.status, "completed")
-        self.assertIsNotNone(outcome.report_summary)
-        self.assertEqual(outcome.report_summary["ticker"], "XIST:THYAO")

@@ -9,9 +9,9 @@ import datetime as dt
 import math
 import re
 from collections.abc import Iterable
-from typing import Annotated, Any, Literal, Self
+from typing import Annotated, Any, Literal
 
-from pydantic import Field, StringConstraints, model_validator
+from pydantic import Field, StringConstraints
 
 from trading_r1.contract.spec import Output, Provenance, Result, ToolError, ToolSpec, hint
 from trading_r1.contract.units import Code, Count, Day, Exact, Price, Text
@@ -32,14 +32,12 @@ _Short = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, m
 _EvidenceID = Annotated[str, Field(pattern=r"^e[0-9]{1,16}$")]
 _Track = Literal["compounder", "cyclical_turn", "supply_chain"]
 _Verdict = Literal["watch", "pass", "eligible"]
-_US_TICKER = re.compile(r"[A-Z][A-Z0-9]*(?:\.[A-Z0-9]+)?")
 _PUBLICATION = {
-    "data_equity_filings": re.compile(r"(filings\[[0-9]+\])\.filed"),
     "data_market_istfin_disclosure": re.compile(r"(disclosure)\.published_at"),
     "data_market_istfin_news": re.compile(r"(items\[[0-9]+\])\.published_at"),
     "data_market_news": re.compile(r"(items\[[0-9]+\])\.published"),
 }
-_NOT_COMPANY_EVIDENCE = {NAME, BIST_SCREEN.name, "search", "search_docs"}
+_NOT_COMPANY_EVIDENCE = {NAME, BIST_SCREEN.name, "search"}
 _CLOCK_SKEW = dt.timedelta(minutes=5)
 _MAX_UTC_OFFSET = dt.timedelta(hours=14)
 
@@ -77,19 +75,10 @@ class Decision(Output):
 
 
 class DiscoveryRequest(Output):
-    capture_id: str | None = Field(None, pattern=r"^[0-9a-f]{32}$", description="BIST capture ID.")
-    us_universe: Annotated[list[Symbol], Field(min_length=1, max_length=100)] | None = Field(
-        None, description="Explicit US ticker list. Do not substitute a different universe."
-    )
+    capture_id: str = Field(..., pattern=r"^[0-9a-f]{32}$", description="BIST capture ID.")
     decisions: list[Decision] = Field(
         default_factory=list, max_length=12, description="Omit for coverage without new verdicts."
     )
-
-    @model_validator(mode="after")
-    def one_universe(self) -> Self:
-        if (self.capture_id is None) == (self.us_universe is None):
-            raise ValueError("Supply exactly one of capture_id or us_universe.")
-        return self
 
 
 class Valuation(Output):
@@ -108,7 +97,6 @@ class DiscoveryOutput(Output):
     market: Code
     capture_id: Code = None
     captured_at: Day = None
-    us_universe: list[Code] = []
     matched: Count
     returned: Count
     unseen: Count
@@ -326,23 +314,13 @@ def _save(decision: Decision, symbol: str, store: EvidenceStore, now: dt.datetim
 def build_discovery_spec(store: EvidenceStore) -> ToolSpec:
     async def handler(req: DiscoveryRequest) -> Result:
         records = store.all()
-        universe = sorted(req.us_universe or [])
         capture_id = req.capture_id
-        if capture_id:
-            matched, returned, captured_at, page_ids = _bist_coverage(records, capture_id)
-        else:
-            if len(set(universe)) != len(universe) or any(
-                not _US_TICKER.fullmatch(s) or s.endswith(".IS") for s in universe
-            ):
-                raise ToolError("Use a distinct list of plain US equity tickers such as BRK.B.")
-            matched, returned, captured_at, page_ids = len(universe), set(universe), None, []
+        matched, returned, captured_at, page_ids = _bist_coverage(records, capture_id)
 
         latest = {
             decision["symbol"]: decision["verdict"]
             for r in records
-            if r.tool == NAME
-            and r.payload.get("capture_id") == capture_id
-            and r.payload.get("us_universe") == universe
+            if r.tool == NAME and r.payload.get("capture_id") == capture_id
             for decision in r.payload.get("decisions", [])
         }
         saved = []
@@ -351,12 +329,10 @@ def build_discovery_spec(store: EvidenceStore) -> ToolSpec:
         now = dt.datetime.now(dt.UTC)
         for decision in req.decisions:
             symbol = decision.symbol
-            if capture_id and (ticker := bist_ticker(symbol)):
+            if ticker := bist_ticker(symbol):
                 symbol = f"XIST:{ticker}"
             if symbol not in returned:
-                raise ToolError(
-                    f"{symbol} was not returned by this capture or on the supplied list."
-                )
+                raise ToolError(f"{symbol} was not returned by this capture.")
             if symbol in seen:
                 raise ToolError(f"Submit only one verdict for {symbol} per call.")
             seen.add(symbol)
@@ -376,10 +352,9 @@ def build_discovery_spec(store: EvidenceStore) -> ToolSpec:
         verdicts = list(latest.values())
         return Result(
             DiscoveryOutput(
-                market="BIST" if capture_id else "US",
+                market="BIST",
                 capture_id=capture_id,
                 captured_at=captured_at,
-                us_universe=universe,
                 matched=matched,
                 returned=len(returned),
                 unseen=matched - len(returned),
@@ -389,7 +364,6 @@ def build_discovery_spec(store: EvidenceStore) -> ToolSpec:
                 eligible=verdicts.count("eligible"),
                 decisions=saved,
                 verdicts=latest,
-                note=None if capture_id else "US coverage is limited to the supplied list.",
             ),
             Provenance(method="Discovery judgments, not verified market facts"),
             inputs=tuple(dict.fromkeys(deps)),
@@ -402,10 +376,10 @@ def build_discovery_spec(store: EvidenceStore) -> ToolSpec:
         result_kind="control",
         evidence=True,
         description=(
-            "Save source-linked discovery verdicts for a BIST screen capture or a supplied US "
-            "equity list in this session. Omit decisions to check coverage. Record watch, pass "
-            "or eligible for portfolio review. Eligibility needs a dated publication and a "
-            "calculated price hurdle. Do not record trade sizes or recommendations."
+            "Save source-linked discovery verdicts for a BIST screen capture in this session. "
+            "Omit decisions to check coverage. Record watch, pass or eligible for portfolio "
+            "review. Eligibility needs a dated publication and a calculated price hurdle. "
+            "Do not record trade sizes or recommendations."
         ),
         request_schema=DiscoveryRequest,
         handler=handler,

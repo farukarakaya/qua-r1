@@ -124,19 +124,6 @@ def _non_public(address: str) -> bool:
     return not ip.is_global
 
 
-async def _public_only(request: httpx.Request) -> None:
-    """Request hook, run for the first request and for every redirect: refuse a host that is, or
-    resolves to, a loopback, private, link-local or otherwise non-public address. (A name that
-    changes its answer between this check and the request is not caught.)"""
-    host = request.url.host
-    try:
-        addresses = [host] if _is_ip(host) else await _resolve(host)
-    except OSError:
-        return  # unresolvable: the request fails by itself
-    if any(_non_public(a) for a in addresses):
-        raise BlockedAddressError(host)
-
-
 def _is_ip(host: str) -> bool:
     try:
         ipaddress.ip_address(host.split("%")[0])
@@ -197,8 +184,7 @@ async def _fetch_once(url: str, timeout: float) -> FetchedPage:
                     follow_redirects=True,
                     timeout=timeout,
                     headers=_FETCH_HEADERS,
-                    event_hooks=None if pinned else {"request": [_public_only]},
-                    transport=_PublicTransport() if pinned else None,
+                    transport=_PublicTransport(),
                     trust_env=not pinned,
                 ) as client,
                 client.stream("GET", url) as resp,

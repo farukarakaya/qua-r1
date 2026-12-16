@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import os
-import tempfile
 import types
 import unittest
-from pathlib import Path
 from unittest.mock import AsyncMock, Mock, call, patch
 from uuid import uuid4
 
@@ -23,15 +21,12 @@ from trading_r1.assembly import (
 from trading_r1.contract.spec import Output, Provenance, Result, ToolSpec
 from trading_r1.providers import ModelProfile
 from trading_r1.providers.base import AssistantTurn, ToolCall
-from trading_r1.providers.profiles import _layers, default_backbone_choice
-from trading_r1.report import render_html, snapshot_from_turn
+from trading_r1.providers.profiles import _layers
+from trading_r1.report import snapshot_from_turn
 from trading_r1.research import run_research
+from trading_r1.runtime import redact
 from trading_r1.runtime.agent import Agent
-from trading_r1.runtime.auto_compact import _failures, compact_before_turn
-from trading_r1.runtime.elicitation import resolve
 from trading_r1.runtime.run_state import RunPolicy, Termination
-from trading_r1.runtime.session import recorder
-from trading_r1.runtime.session.store import SessionStore
 from trading_r1.runtime.skill_registry import SkillSessionState
 from trading_r1.runtime.tool_registry import ToolRegistry, ToolSessionState
 from trading_r1.saas.config import HostedConfig
@@ -40,7 +35,6 @@ from trading_r1.state import credentials
 from trading_r1.state import runtime_config as rc_mod
 from trading_r1.state.runtime_config import LimitsConfig, ReaderConfig, RuntimeConfig
 from trading_r1.tools.data import bist
-from trading_r1.tools.data.reuse import REUSE, Reuse, current_reuse, reuse_scope
 from trading_r1.tools.web.cache import FetchCache
 from trading_r1.tools.web.search_engines import StubEngine
 from trading_r1.tools.web.visit_fetch import FetchedPage
@@ -64,41 +58,29 @@ class _FakeProvider:
 
 class SaasSeamsTests(unittest.IsolatedAsyncioTestCase):
     def test_credentials_and_config_scopes_isolate_env_and_files(self) -> None:
-        with tempfile.TemporaryDirectory() as home:
-            (Path(home) / "providers.json").write_text('{"default": "gpt"}')
-            (Path(home) / "settings.json").write_text('{"backbone": "gpt"}')
-            with patch.dict(
-                os.environ,
-                {
-                    "TR1_HOME": home,
-                    "OPENAI_API_KEY": "sk-env-secret-1234567890",
-                    "ISTFIN_API_KEY": "env-istfin-123456",
-                },
-                clear=True,
-            ):
-                credentials.set_value("EVDS_API_KEY", "store-evds-123456")
-                self.assertIn("OPENAI_API_KEY", credentials.overlay())
-                self.assertIn("EVDS_API_KEY", credentials.overlay())
+        with patch.dict(
+            os.environ,
+            {
+                "OPENAI_API_KEY": "sk-env-secret-1234567890",
+                "ISTFIN_API_KEY": "env-istfin-123456",
+            },
+            clear=True,
+        ):
+            self.assertIn("OPENAI_API_KEY", credentials.overlay())
 
-                with credentials.scoped({"ISTFIN_API_KEY": "scoped-istfin-secret"}):
-                    self.assertTrue(credentials.is_scoped())
-                    self.assertEqual(
-                        credentials.overlay(), {"ISTFIN_API_KEY": "scoped-istfin-secret"}
-                    )
-                    self.assertEqual(_layers(None), [])
-                    self.assertEqual(
-                        default_backbone_choice(env={"OPENAI_API_KEY": "k"}),
-                        ("gpt", "supplied"),
-                    )
-                    self.assertEqual(recorder.secrets(), {"scoped-istfin-secret"})
+            with credentials.scoped({"ISTFIN_API_KEY": "scoped-istfin-secret"}):
+                self.assertTrue(credentials.is_scoped())
+                self.assertEqual(credentials.overlay(), {"ISTFIN_API_KEY": "scoped-istfin-secret"})
+                self.assertEqual(_layers(None), [])
+                self.assertEqual(redact.secrets(), {"scoped-istfin-secret"})
 
-                self.assertFalse(credentials.is_scoped())
+            self.assertFalse(credentials.is_scoped())
 
-                custom = RuntimeConfig(limits=LimitsConfig(max_tool_calls=7))
-                with rc_mod.scoped(custom):
-                    self.assertIs(rc_mod.runtime_config(), custom)
-                    self.assertIs(rc_mod.load_runtime_config(), custom)
-                    self.assertEqual(rc_mod.runtime_config().limits.max_tool_calls, 7)
+            custom = RuntimeConfig(limits=LimitsConfig(max_tool_calls=7))
+            with rc_mod.scoped(custom):
+                self.assertIs(rc_mod.runtime_config(), custom)
+                self.assertIs(rc_mod.load_runtime_config(), custom)
+                self.assertEqual(rc_mod.runtime_config().limits.max_tool_calls, 7)
 
     async def test_visit_reader_uses_explicit_config_budget(self) -> None:
         seen: list[str] = []
@@ -129,19 +111,6 @@ class SaasSeamsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(out["accessible"])
         self.assertIn("ABCDEFGHIJKLMNO", seen[0])
         self.assertNotIn("P", seen[0])
-
-    def test_reuse_scope_isolates_and_disables_cache(self) -> None:
-        self.addCleanup(REUSE.clear)
-        REUSE.clear()
-        REUSE.put(("k", "https://x", "/a", ""), {"v": 1}, 60)
-        with reuse_scope():
-            self.assertIsNone(current_reuse().get(("k", "https://x", "/a", "")))
-            current_reuse().put(("k", "https://x", "/b", ""), {"v": 2}, 60)
-            self.assertIsNone(current_reuse().get(("k", "https://x", "/b", "")))
-        with reuse_scope(Reuse(max_entries=4)):
-            current_reuse().put(("k", "https://x", "/c", ""), {"v": 3}, 60)
-            self.assertEqual(current_reuse().get(("k", "https://x", "/c", "")), {"v": 3})
-        self.assertIsNone(REUSE.get(("k", "https://x", "/c", "")))
 
     async def test_bist_context_propagation_and_screen_cache_bypass(self) -> None:
         with credentials.scoped({"EVDS_API_KEY": "tenant-evds"}):
@@ -186,53 +155,6 @@ class SaasSeamsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(cache_calls, [])
 
-    async def test_auto_compact_failure_key_isolates_tenants(self) -> None:
-        self.addCleanup(_failures.clear)
-        _failures.clear()
-        with tempfile.TemporaryDirectory() as d:
-            store = SessionStore(d)
-            rec = store.begin("shared-id", "q1", {"model": "m"})
-            rec.end(
-                {
-                    "termination": "answer",
-                    "messages": [
-                        {"role": "user", "content": "q1"},
-                        {"role": "assistant", "content": "word " * 300},
-                    ],
-                }
-            )
-            profile = ModelProfile(name="p", model="m", context_window=200)
-            cfg = RuntimeConfig()
-            with patch(
-                "trading_r1.runtime.auto_compact.summarize_history",
-                side_effect=[
-                    ([], {"compacted": False}),
-                    ([], {"compacted": False}),
-                    ([{"role": "assistant", "content": "sum"}], {"compacted": True}),
-                ],
-            ) as mock_sum:
-                for _ in range(3):
-                    await compact_before_turn(
-                        store,
-                        "shared-id",
-                        "q2",
-                        profile=profile,
-                        config=cfg,
-                        emit=lambda *_: None,
-                        failure_key="ws1:shared-id",
-                    )
-                self.assertEqual(mock_sum.call_count, 2)
-                await compact_before_turn(
-                    store,
-                    "shared-id",
-                    "q2",
-                    profile=profile,
-                    config=cfg,
-                    emit=lambda *_: None,
-                    failure_key="ws2:shared-id",
-                )
-                self.assertEqual(mock_sum.call_count, 3)
-
     async def test_assembly_allowed_tools_and_unattended_istfin(self) -> None:
         reader = ModelProfile(name="gpt-reader", model="gpt-4o-mini", role="reader")
         reg = build_tool_registry(
@@ -263,7 +185,6 @@ class SaasSeamsTests(unittest.IsolatedAsyncioTestCase):
                 client=object(),
                 policy=RunPolicy.UNATTENDED,
                 use_istfin=True,
-                allow_istfin_unattended=True,
                 allowed_tools={"web.search", "core.calc", "data.market.istfin_news"},
                 skill_registry=builtin_skill_registry(),
                 engine=StubEngine(default=[]),
@@ -275,8 +196,7 @@ class SaasSeamsTests(unittest.IsolatedAsyncioTestCase):
                 reader_profile=reader,
                 client=object(),
                 policy=RunPolicy.UNATTENDED,
-                use_istfin=True,
-                allow_istfin_unattended=False,
+                use_istfin=False,
                 allowed_tools={"web.search", "core.calc", "data.market.istfin_news"},
                 skill_registry=builtin_skill_registry(),
                 engine=StubEngine(default=[]),
@@ -407,48 +327,6 @@ class SaasSeamsTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(append_events.await_args_list, [event])
                     warning.assert_not_called()
 
-    async def test_terminal_clarification_can_reply_and_has_its_original_fallback(self) -> None:
-        def emit(kind, data):
-            self.assertEqual(kind, "ask_user")
-            question = data["questions"][0]
-            resolve(
-                data["request_id"],
-                [{"id": question["id"], "question": question["question"], "answer": "TRY"}],
-            )
-
-        for timeout, expected in ((1.0, "TRY"), (0.0, "USD")):
-            with self.subTest(timeout=timeout):
-                tools = build_run_registry(
-                    ToolRegistry(),
-                    None,
-                    ToolSessionState(),
-                    SkillSessionState(),
-                    emit,
-                    elicit_timeout_s=timeout,
-                )
-                ask = tools.get("ask_user")
-                args = ask.request_schema.model_validate(
-                    {
-                        "questions": [
-                            {
-                                "header": "Currency",
-                                "question": "Which currency?",
-                                "options": [{"label": "USD"}, {"label": "TRY"}],
-                            }
-                        ]
-                    }
-                )
-                result = await ask.handler(args)
-                self.assertEqual(
-                    result.payload["answers"],
-                    [
-                        {
-                            "question": "Which currency?",
-                            "answer": expected,
-                        }
-                    ],
-                )
-
     async def test_loop_enforces_max_tool_calls_and_pairs_tool_messages(self) -> None:
         class _EchoOut(Output):
             val: str
@@ -500,7 +378,7 @@ class SaasSeamsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m["tool_call_id"] for m in tool_msgs], ["c1", "c2", "c3"])
         self.assertIn("tool call limit", tool_msgs[2]["content"])
 
-    def test_snapshot_from_turn_and_render_html_qua_brand(self) -> None:
+    def test_snapshot_from_turn_builds_data_summary_and_markdown(self) -> None:
         snap = snapshot_from_turn(
             question="Analyze THYAO",
             trajectory={
@@ -537,8 +415,4 @@ class SaasSeamsTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(snap.data), 1)
         self.assertEqual(snap.data[0].label, "#1")
-        qua_html = render_html(snap, brand="qua")
-        tr_html = render_html(snap, brand="trading-r1")
-        self.assertIn('<p class="brand-qua">Qua</p>', qua_html)
-        self.assertNotIn("Tauric Research", qua_html)
-        self.assertIn("Tauric Research", tr_html)
+        self.assertIn("## References", snap.markdown())

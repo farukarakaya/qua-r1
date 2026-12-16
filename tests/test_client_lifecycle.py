@@ -4,10 +4,10 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from openai.types.chat import ChatCompletion, ChatCompletionChunk
+from openai.types.chat import ChatCompletion
 
 from trading_r1.providers.anthropic import _build_client as build_anthropic
-from trading_r1.providers.client import complete, stream
+from trading_r1.providers.client import complete
 from trading_r1.providers.gemini import _build_client as build_gemini
 from trading_r1.providers.profiles import ModelProfile
 
@@ -32,18 +32,6 @@ def _completion() -> ChatCompletion:
     )
 
 
-def _chunk() -> ChatCompletionChunk:
-    return ChatCompletionChunk.model_validate(
-        {
-            "id": "fixture",
-            "object": "chat.completion.chunk",
-            "created": 0,
-            "model": "m",
-            "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}],
-        }
-    )
-
-
 class _Completions:
     def __init__(self, result) -> None:
         self._result = result
@@ -51,21 +39,6 @@ class _Completions:
 
     async def _create(self, **kwargs):
         return self._result
-
-    async def _stream(self):
-        yield self._result
-
-
-class _StreamCompletions:
-    def __init__(self, chunk: ChatCompletionChunk) -> None:
-        self._chunk = chunk
-        self.create = AsyncMock(side_effect=self._create)
-
-    async def _create(self, **kwargs):
-        return self._stream()
-
-    async def _stream(self):
-        yield self._chunk
 
 
 class _Client:
@@ -101,23 +74,6 @@ class ClientLifecycleTests(unittest.IsolatedAsyncioTestCase):
         ):
             await complete(_PROFILE, [{"role": "user", "content": "hi"}], max_tokens=8)
         client.close.assert_awaited_once()
-
-    async def test_stream_closes_a_client_it_created(self):
-        client = _Client(_StreamCompletions(_chunk()))
-        with patch("trading_r1.providers.client.client_for", return_value=client):
-            completion = await stream(_PROFILE, [{"role": "user", "content": "hi"}], max_tokens=8)
-        self.assertEqual(completion.choices[0].message.content, "ok")
-        client.close.assert_awaited_once()
-
-    async def test_stream_preserves_an_injected_client(self):
-        client = _Client(_StreamCompletions(_chunk()))
-        await stream(
-            _PROFILE,
-            [{"role": "user", "content": "hi"}],
-            max_tokens=8,
-            client=client,
-        )
-        client.close.assert_not_awaited()
 
     async def test_anthropic_client_disables_redirects(self):
         profile = ModelProfile(

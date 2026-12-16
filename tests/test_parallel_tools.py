@@ -51,12 +51,15 @@ def calls(*items):
     )
 
 
+_CAPTURE_ID = "a" * 32
+
+
 def watch_decision(evidence_id):
     return {
-        "us_universe": ["ABC"],
+        "capture_id": _CAPTURE_ID,
         "decisions": [
             {
-                "symbol": "ABC",
+                "symbol": "XIST:THYAO",
                 "track": "compounder",
                 "verdict": "watch",
                 "change": "Sales rose",
@@ -76,6 +79,17 @@ class ParallelToolTests(unittest.IsolatedAsyncioTestCase):
             return Result(Price(value=73))
 
         session = ToolSessionState()
+        session.evidence.add(
+            tool="data_market_bist_screen",
+            args={},
+            payload={
+                "capture_id": _CAPTURE_ID,
+                "captured_at": "2024-06-12T10:00:00Z",
+                "total_matched": 1,
+                "rows": [{"symbol": "XIST:THYAO"}],
+            },
+            meta={},
+        )
         state = RunState(messages=[], wrap_up_at=0, evidence_from=0)
         config = RuntimeConfig(limits=LimitsConfig(tool_concurrency=2))
         base = ToolRegistry()
@@ -90,12 +104,12 @@ class ParallelToolTests(unittest.IsolatedAsyncioTestCase):
         )
         await run.tool_step(
             calls(
-                ("price", "data_market_fixture", {"symbol": "ABC"}),
-                ("verdict", "core.record_discovery", watch_decision("e1")),
+                ("price", "data_market_fixture", {"symbol": "XIST:THYAO"}),
+                ("verdict", "core.record_discovery", watch_decision("e2")),
             )
         )
 
-        self.assertEqual(session.evidence.get("e2").payload["verdicts"], {"ABC": "watch"})
+        self.assertEqual(session.evidence.get("e3").payload["verdicts"], {"XIST:THYAO": "watch"})
 
     async def test_same_turn_reference_keeps_evidence_in_call_order(self):
         async def price(req):

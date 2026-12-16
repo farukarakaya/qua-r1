@@ -280,7 +280,6 @@ class DatasetFreshnessTests(unittest.TestCase):
             "profile",
             "isin",
             "holders",
-            "analyst_targets",
             "dividends",
             "capital_changes",
             "corporate_actions",
@@ -320,7 +319,7 @@ class DatasetFreshnessTests(unittest.TestCase):
 class DisclosureInvalidationTests(unittest.TestCase):
     def test_fr_and_ca_disclosures_invalidate_the_matching_datasets(self) -> None:
         now_changes = ingestion._Changes()
-        ingestion._flag_disclosure(now_changes, {"XIST:THYAO": uuid4()}, "basis", {"FR"}, False)
+        ingestion._flag_disclosure(now_changes, {"XIST:THYAO": uuid4()}, {"FR"}, False)
         self.assertEqual(
             now_changes.dataset_invalidations,
             {
@@ -331,7 +330,7 @@ class DisclosureInvalidationTests(unittest.TestCase):
         )
 
         cash_changes = ingestion._Changes()
-        ingestion._flag_disclosure(cash_changes, {"XIST:THYAO": uuid4()}, "basis", {"CA"}, False)
+        ingestion._flag_disclosure(cash_changes, {"XIST:THYAO": uuid4()}, {"CA"}, False)
         self.assertEqual(
             cash_changes.dataset_invalidations,
             {("XIST:THYAO", "dividends"), ("XIST:THYAO", "corporate_actions")},
@@ -1166,24 +1165,6 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(view["income_statement"])
         self.assertTrue(view["cash_flow"])
 
-        # An explicit override preserves UFRS without revalidation.
-        override_entity = {
-            **entity,
-            "financial_group": "UFRS",
-            "metadata": {"financial_group_override": True},
-        }
-        cov_map = {row["data_family"]: row for row in fresh_coverage}
-        missing = wiki_service._missing_datasets(
-            {},
-            cov_map,
-            now,
-            False,
-            query.dossier_params_hashes(key, override_entity),
-            entity=override_entity,
-        )
-        self.assertNotIn("financial_statements", missing)
-        self.assertNotIn("cash_flow", missing)
-
     async def test_ufrs_bank_statements_use_the_entity_reporting_group(self) -> None:
         key = "XIST:GARAN"
         entity = {"financial_group": "UFRS", "sector": "Banking"}
@@ -1416,6 +1397,60 @@ class IstfinPacingTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotIn("wiki_briefs_queue", cfg.model_dump())
         self.assertNotIn("wiki_news_tier2_enabled", cfg.model_dump())
+
+    async def test_refresh_lock_bounds_concurrent_connections(self) -> None:
+        pool_sem = asyncio.Semaphore(4)
+        active_locks = 0
+        max_active_locks = 0
+
+        class _Tx:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        class _Conn:
+            def begin(self):
+                return _Tx()
+
+            async def scalar(self, *_args, **_kwargs):
+                return True
+
+            async def execute(self, *_args, **_kwargs):
+                return None
+
+            async def invalidate(self):
+                return None
+
+        class _BoundedPoolEngine:
+            @asynccontextmanager
+            async def connect(self):
+                await asyncio.wait_for(pool_sem.acquire(), timeout=1.0)
+                try:
+                    yield _Conn()
+                finally:
+                    pool_sem.release()
+
+        db = _BoundedPoolEngine()
+        refresher = service.SourceRefresher(db, max_concurrent_locks=2)
+        deadline = asyncio.get_running_loop().time() + 5.0
+
+        async def hold_and_query(symbol: str) -> None:
+            nonlocal active_locks, max_active_locks
+            async with refresher.refresh_lock(symbol, deadline) as conn:
+                self.assertIsNotNone(conn)
+                active_locks += 1
+                max_active_locks = max(max_active_locks, active_locks)
+                try:
+                    await asyncio.sleep(0.02)
+                    async with db.connect():
+                        await asyncio.sleep(0.01)
+                finally:
+                    active_locks -= 1
+
+        await asyncio.gather(*(hold_and_query(f"XIST:SYM{i}") for i in range(5)))
+        self.assertLessEqual(max_active_locks, 2)
 
 
 class PromptTests(unittest.TestCase):

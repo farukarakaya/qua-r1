@@ -10,7 +10,6 @@ requires_tools:
   - data_market_prices
   - data_market_aligned_prices
   - data_market_news
-  - data_market_rates
   - data_macro_turkey
   - compute_valuation_wacc
   - compute_valuation_dcf
@@ -27,7 +26,7 @@ Investigate a Turkish listed company by identifying the 2 or 3 company-specific 
    - If `data_market_bist_deep_dive` is available (hosted wiki), call it first alongside `data_market_quotes` (`USDTRY=X` + stock) and `data_market_bist_dossier`.
    - **Cached Fast Path (`available=true` from `data_market_bist_deep_dive`):** Reuse the cached `memo` sections (`Business and Moat`, `Multi-Year History`, `Earnings Quality and Payout`, `Structural Bear Case`, `Watch Triggers`) and their pinned `sources` citations directly. **Skip Steps 2 through 6:** do NOT re-search company IR archives, re-read annual/interim PDFs already summarized in the cache, or re-run external regulator searches already covered in `Structural Bear Case`. Only:
      - Inspect `new_events_since` if it contains a material new financial report, dividend, capex, M&A, or regulatory disclosure (skip routine investor-level MKK/SPK share-ban or share-conversion notices).
-     - Fetch only any missing live market inputs needed for valuation (such as `data_market_prices`, `data_market_aligned_prices`, or `data_market_rates` for beta/WACC) or a specific narrow user question not covered by the cache.
+     - Fetch only any missing live market inputs needed for valuation (such as `data_market_prices`, `data_market_aligned_prices`, or `data_macro_turkey` for beta/WACC) or a specific narrow user question not covered by the cache.
      - Jump straight to **Step 7** to compute live EV, break-evens, DCF/SOTP, call `compose_citations`, and write the report using numeric `[N]` citations (never `[eN]` evidence IDs).
    - **Full Cold Path (`available=false` or no wiki):** Continue through Steps 2 to 6 below. If `data_market_bist_dossier` is available, call it first; else call `data_market_bist` (`profile`, `income_statement` with `periods=10`, `balance_sheet` with `periods=10`, `cash_flow` with `periods=10`, `income_statement` with `cadence="quarterly"` and `periods=12`, `corporate_actions`, `holders`), `data_market_quotes` for the dated TRY price and `USDTRY=X`, and `data_market_prices` for `USDTRY=X` (`period="10y"`, `interval="1mo"`) in one parallel batch.
    - Record the reporting currency, unit scale, period span (standalone quarter vs cumulative 6M/9M vs FY), and accounting basis (TMS 29 inflation-adjusted, USD/EUR functional currency, or BRSA nominal for banks) before combining figures across filings. Check `period_freshness` and `filing_lag_note` so structured feed lag is reconciled against the newest KAP filing.
@@ -39,7 +38,6 @@ Investigate a Turkish listed company by identifying the 2 or 3 company-specific 
      - **Company IR archive (5 to 7 years):** Search in Turkish and English for the latest *Faaliyet Raporu*, audited IFRS/TMS statements, *Yatırımcı Sunumu*, and prior-year annual reports on the company's IR site to reconstruct multi-year operating KPIs.
      - **External primary / regulator sources:** Search in parallel for external Turkish and English industry/regulator reports relevant to the company's #1 structural risk (EPDK, GAZBIR, BDDK, TUIK, ODD, TEIAS, EPIAS, DHMI, TCMB, or global peers).
    - When `visit` opens a multi-page PDF, pass **Turkish keywords** for Turkish KAP PDFs (such as `bölümlere göre`, `nakit akış`, `hasılat`, `finansal yatırımlar`, `inşaat sözleşmeleri`, `kâr payı`, `satış hacmi`) in `visit(..., query="...")` to locate exact note pages, then call `visit(..., pages="start-end")` to read those tables verbatim and obtain clickable `#page=N` citations. Do not brute-force sequential pages when a targeted query or heading index can jump straight to the note.
-   - Check imported local PDFs with `search_docs` and `read_doc` when document access is enabled.
 
 3. **Map business mechanics, physical moat, and unit economics.**
    - Explain how the business actually earns money: pricing and cost pass-through (commodity pass-through vs spread vs regulated tariff vs fixed-price contract), regulatory licenses and expiry dates, physical asset footprint, customer concentration, and named contracts or capacity expansions from disclosures.
@@ -67,7 +65,7 @@ Investigate a Turkish listed company by identifying the 2 or 3 company-specific 
 ## Principles
 
 - **Question-led, not template-led:** Spend most of the tool budget on the 2 or 3 questions that move the valuation, not on generic boilerplate or third-party analyst price targets.
-- **Verbatim tables over lossy summaries:** On a Cold Path build (or when checking a new post-cache filing), always inspect material footnote tables with `visit(..., pages=...)` or `read_doc` before citing numbers from multi-page PDFs. On a Cached Fast Path hit (`available=true`), trust the cached verbatim facts and pinned sources unless a newer filing supersedes them.
+- **Verbatim tables over lossy summaries:** On a Cold Path build (or when checking a new post-cache filing), always inspect material footnote tables with `visit(..., pages=...)` before citing numbers from multi-page PDFs. On a Cached Fast Path hit (`available=true`), trust the cached verbatim facts and pinned sources unless a newer filing supersedes them.
 - **Break-evens beat false precision:** Showing the exact margin, volume, or sustaining capex level where valuation or dividend coverage fails is more informative than an undocumented point estimate.
 - **Outside view is mandatory:** Company disclosures explain what happened; external regulator, industry, or peer data tests whether it can continue.
 - **Exact arithmetic and grounding:** Run every derived multiple, CAGR, bridge, and break-even through `calc`, cite every figure with its `[N]` source and period, and state data gaps plainly.

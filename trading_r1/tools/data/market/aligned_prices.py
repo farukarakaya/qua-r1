@@ -40,18 +40,14 @@ from trading_r1.contract.spec import (
 from trading_r1.contract.units import Code, Count, Day, Fraction, Number, Price, Text
 from trading_r1.tools.compute.series import pct_returns
 from trading_r1.tools.data.bist import bist_ticker
-from trading_r1.tools.data.common import SymbolList
+from trading_r1.tools.data.common import SymbolList, provenance
 from trading_r1.tools.data.pricing import (
     EQUITY,
-    INTRADAY,
     AssetClass,
     PriceWindow,
-    annualization,
     asset_class_for,
     fetch_bars,
-    utc_minute,
 )
-from trading_r1.tools.data.tauric import provenance
 
 _MAX_SYMBOLS = 20
 _DAYS_PER_YEAR = 365.25
@@ -60,19 +56,12 @@ _DAYS_PER_YEAR = 365.25
 _MIN_DENSITY_SPAN_DAYS = 90
 
 _DESCRIPTION = (
-    "Closes for 2-20 instruments of any asset class (stocks, ETFs, indices, FX, crypto, "
-    "futures) aligned on the dates they all share: equal-length, date-matched `series` "
-    "(symbol to closes, each on its own price basis) with `dates` and `periods_per_year`. "
-    "Feed them to the tools that pair series by position: correlation (series=prev:<id>.series), "
-    "portfolio optimization and decomposition (prices=prev:<id>.series, periods_per_year="
-    "prev:<id>.periods_per_year), beta (closes=prev:<id>.columns[0], benchmark_closes="
-    "prev:<id>.columns[1]; `columns` follows the order of `symbols`, which also serves "
-    "symbols with dots, like BRK.B). Bars a symbol has that another lacks (weekends for crypto, "
-    "holidays, dates before a listing) are dropped and counted. If any symbol cannot be fetched, "
-    "the whole basket fails. Use daily bars for BIST (XIST:THYAO or THYAO.IS). "
-    "Matching dates are not simultaneous closes (BTC's day ends at midnight UTC; an FX value "
-    "is the day's open snapshot), each series is in its own currency, "
-    "and history is as deep as the shallowest symbol."
+    "Closes for 2-20 BIST stocks/indices (XIST:THYAO, THYAO.IS, XIST:XU100) and TRY FX pairs "
+    "(USDTRY=X) aligned on the dates they all share: equal-length, date-matched `series` "
+    "(symbol to closes) with `dates` and `periods_per_year`. Feed them to tools that pair "
+    "series by position (correlation, portfolio optimization, decomposition, backtest). "
+    "Bars a symbol has that another lacks are dropped and counted. If any symbol cannot be "
+    "fetched, the whole basket fails."
 )
 
 
@@ -83,7 +72,7 @@ class AlignedPricesRequest(PriceWindow):
         ...,
         min_length=2,
         max_length=_MAX_SYMBOLS,
-        description="Instrument symbols, any class (AAPL, ^GSPC, CL=F, EURUSD=X, BTC-USD).",
+        description="BIST and TRY FX symbols (e.g. ['XIST:THYAO', 'XIST:XU100', 'USDTRY=X']).",
     )
 
 
@@ -123,17 +112,10 @@ class AlignedPricesOutput(Output):
 def align(
     bars_by_symbol: dict[str, list[dict[str, Any]]],
     closes_by_symbol: dict[str, list[float]],
-    intraday: bool,
 ) -> tuple[list[str], dict[str, list[float]]]:
-    """Inner-join on the date (or instant) every symbol has; keys in time order."""
+    """Inner-join on the dates every symbol shares; keys in time order."""
     keyed = {
-        sym: dict(
-            zip(
-                (utc_minute(r["date"]) if intraday else r["date"] for r in rows),
-                closes_by_symbol[sym],
-                strict=True,
-            )
-        )
+        sym: dict(zip((r["date"] for r in rows), closes_by_symbol[sym], strict=True))
         for sym, rows in bars_by_symbol.items()
     }
     shared = sorted(set.intersection(*(set(k) for k in keyed.values())))
@@ -141,10 +123,7 @@ def align(
 
 
 def calendar(classes: list[AssetClass], interval: str, dates: list[str]) -> float:
-    """Bars per year of the joined series: the observed density of shared dates, capped at the
-    most restrictive class calendar (intraday: one class only)."""
-    if interval in INTRADAY:
-        return annualization(classes[0], interval, dates)[0]
+    """Bars per year of the joined series: observed density capped at tightest class calendar."""
     tightest = min(c.bars_per_year(interval) for c in classes)
     if interval != "1d" or len(dates) < 2:
         return tightest
@@ -175,14 +154,13 @@ async def _handler(req: AlignedPricesRequest) -> Result:
     if failures:
         raise ToolError("Could not align the full basket: " + "; ".join(failures))
     symbols = req.symbols
-    intraday = req.interval in INTRADAY
     classes = {
         sym: asset_class_for(b.instrument.kind if b.instrument else None) or EQUITY
         for sym, b in fetched.items()
     }
     rows = {sym: b.rows for sym, b in fetched.items()}
     closes = {sym: [r["close"] for r in rows[sym]] for sym in symbols}
-    dates, series = align(rows, closes, intraday)
+    dates, series = align(rows, closes)
     if len(dates) < 2:
         raise ToolError("the symbols share fewer than two bars in this window: widen the period")
     per_year = calendar(list(classes.values()), req.interval, dates)
@@ -199,16 +177,8 @@ async def _handler(req: AlignedPricesRequest) -> Result:
         }
         for sym in symbols
     }
-    # a class's basis note (a future's roll, a yield index's units) holds here as in its tool
-    notes = dict.fromkeys(
-        classes[sym].caveat
-        for sym in symbols
-        if classes[sym].caveat and fetched[sym].source == "Tauric"
-    )
-    notes.update(
-        dict.fromkeys(
-            b.instrument.note for b in fetched.values() if b.instrument and b.instrument.note
-        )
+    notes: dict[str, None] = dict.fromkeys(
+        b.instrument.note for b in fetched.values() if b.instrument and b.instrument.note
     )
     notes.update(dict.fromkeys(n for b in fetched.values() for n in b.limits))
     out = AlignedPricesOutput(

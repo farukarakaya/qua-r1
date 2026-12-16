@@ -1,63 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
-import tempfile
 import unittest
-import uuid
-from pathlib import Path
 from unittest.mock import patch
 
 import httpx
 
 from trading_r1.assembly import catalog_tool_registry
 from trading_r1.contract.spec import ToolError
-from trading_r1.providers import ModelProfile
-from trading_r1.service import state
-from trading_r1.service.routes.sessions import new_session, status
-from trading_r1.service.syncing import SyncRuntime, is_synced_kind
-from trading_r1.state.credentials import set_value
-from trading_r1.sync.engine import SyncEngine
 from trading_r1.tools.data.market import istfin
 
 
 class IstfinTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.home = self.enterContext(tempfile.TemporaryDirectory())
-        self.enterContext(
-            patch.dict(os.environ, {"TR1_HOME": self.home, "ISTFIN_API_KEY": "fixture"}, clear=True)
-        )
-
-    def test_new_chat_policy_uses_backend_key_only_at_creation(self):
-        private = new_session()["id"]
-        self.assertFalse(is_synced_kind(private))
-        self.assertEqual(uuid.UUID(private.removeprefix("istfin-")).version, 7)
-        del os.environ["ISTFIN_API_KEY"]
-        ordinary = new_session()["id"]
-        self.assertTrue(is_synced_kind(ordinary))
-        self.assertEqual(uuid.UUID(ordinary).version, 7)
-        set_value("ISTFIN_API_KEY", "stored-fixture")
-        self.assertTrue(new_session()["id"].startswith("istfin-"))
-        self.assertTrue(is_synced_kind(ordinary))
-        self.assertFalse(is_synced_kind(private))
-
-    async def test_pdf_istfin_status_and_prompt_overhead_follow_the_backend_key(self):
-        profile = ModelProfile(name="fixture", model="fixture", context_window=64_000)
-        with (
-            patch.object(state, "resolve_profile", return_value=profile),
-            patch.object(state, "prompt_overhead", return_value=123) as overhead,
-        ):
-            for session_id, enabled in (("docs-abc", True), ("ordinary-abc", False)):
-                with self.subTest(session_id=session_id):
-                    current = await status(session_id)
-                    self.assertEqual(current["istfin"], enabled)
-                    self.assertEqual(overhead.call_args.kwargs["use_istfin"], enabled)
-            del os.environ["ISTFIN_API_KEY"]
-            self.assertFalse((await status("docs-abc"))["istfin"])
-            self.assertFalse(overhead.call_args.kwargs["use_istfin"])
-            set_value("ISTFIN_API_KEY", "stored-fixture")
-            self.assertTrue((await status("docs-abc"))["istfin"])
-            self.assertTrue(overhead.call_args.kwargs["use_istfin"])
-        self.assertFalse(is_synced_kind("docs-abc"))
+        self.enterContext(patch.dict(os.environ, {"ISTFIN_API_KEY": "fixture"}, clear=True))
 
     def transport(self, respond):
         client = httpx.AsyncClient
@@ -263,25 +219,8 @@ class IstfinTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(err.exception.code, "istfin_auth")
         self.assertEqual(calls, ["/v1/news"])
 
-    async def test_istfin_session_is_opt_in_and_cannot_be_uploaded(self):
+    def test_istfin_tools_are_opt_in_in_catalog(self):
         self.assertIsNone(catalog_tool_registry().get("data_market_istfin_ratios"))
         self.assertIsNotNone(
             catalog_tool_registry(use_istfin=True).get("data_market_istfin_ratios")
         )
-        sessions = Path(self.home) / "sessions"
-        sessions.mkdir()
-        sid = "istfin-personal"
-        (sessions / f"{sid}.jsonl").write_text("private research")
-        sync = SyncRuntime(sessions, enabled=lambda: True)
-        self.addAsyncCleanup(sync.aclose)
-        self.assertFalse(sync.enrol(sid))
-        self.assertEqual(sync.import_history()["enrolled"], 0)
-        sync.store.enrol(sid, 0)
-        engine = SyncEngine(
-            sessions,
-            "fixture",
-            store=sync.store,
-            transport=httpx.MockTransport(lambda _: self.fail("unexpected upload")),
-        )
-        self.addAsyncCleanup(engine.client.close)
-        self.assertEqual(await engine.push(sid, force=True), "off")
