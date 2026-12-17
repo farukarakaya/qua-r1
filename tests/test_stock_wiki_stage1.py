@@ -7,7 +7,6 @@ import unittest
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import timedelta
-from decimal import Decimal
 from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
 
@@ -134,7 +133,6 @@ class WikiStage1PostgresTests(unittest.IsolatedAsyncioTestCase):
             cookie_secure=False,
             dev_auth_enabled=True,
             app_origin="http://testserver",
-            engine_mode="stub",
         )
         dbos_client = DBOSClient(system_database_url=normalize_sqlalchemy_url(cfg.database_url))
         try:
@@ -434,21 +432,33 @@ class WikiStage1PostgresTests(unittest.IsolatedAsyncioTestCase):
             entity_id = await conn.scalar(
                 sa.select(models.entities.c.id).where(models.entities.c.canonical_key == self.key)
             )
-            obs_rows = (
+            # Observations hold the current value. Supplied revisions retain their own facts.
+            current = (
                 await conn.execute(
                     sa.select(
-                        models.observations.c.id,
                         models.observations.c.value_numeric,
-                        models.observations.c.superseded_by,
-                    )
-                    .where(
+                        models.observations.c.commit_seq,
+                        models.observations.c.source_revision_id,
+                    ).where(
                         models.observations.c.entity_id == entity_id,
                         models.observations.c.metric_key == "revenue",
                     )
-                    .order_by(models.observations.c.commit_seq.asc())
                 )
-            ).all()
-        self.assertEqual([Decimal(row.value_numeric) for row in obs_rows], [100, 80, 100])
-        self.assertEqual(obs_rows[0].superseded_by, obs_rows[1].id)
-        self.assertEqual(obs_rows[1].superseded_by, obs_rows[2].id)
-        self.assertIsNone(obs_rows[2].superseded_by)
+            ).one()
+            ids = [
+                result.source_revision_ids[
+                    next(o.source_key for o in batch.observations if o.metric_key == "revenue")
+                ]
+                for result, batch in ((r1, b1), (r2, b2), (r3, b3))
+            ]
+            revisions = dict(
+                (
+                    await conn.execute(
+                        sa.select(
+                            models.source_revisions.c.id, models.source_revisions.c.raw_payload
+                        ).where(models.source_revisions.c.id.in_(ids))
+                    )
+                ).all()
+            )
+            self.assertEqual([int(revisions[key]["value"]) for key in ids], [100, 80, 100])
+            self.assertEqual(tuple(current), (100, r3.commit_seq, ids[-1]))

@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import Any, Literal
 
 from trading_r1.contract.spec import ToolError
 from trading_r1.saas.db import utc_now
@@ -71,12 +71,24 @@ _MATERIAL_ODA_TITLES = (
     "Pay Alım",
     "Temettü",
     "Kâr Payı",
+    "Kar Payı",
     "Birleşme",
     "Devralma",
     "Sermaye Artırımı",
     "Kredi Derecelendirmesi",
     "Yatırım",
     "Sözleşme",
+)
+_DISCLOSURE_EVENT_KINDS = {"FR": "earnings", "CA": "corporate_action"}
+_KAP_UPDATE_MARKER = "DUZENLENEN"
+_KAP_CORPORATE_ACTION_TITLES = (
+    "Payların Geri Alınması",
+    "Kar Payı Dağıtım",
+    "Sermaye Artırımı",
+    "Sermaye Azaltımı",
+    "Borsada İşlem Gören Tipe Dönüşüm",
+    "Pay Dışında Sermaye Piyasası Aracı İşlemlerine İlişkin Bildirim",
+    "Borçlanma Araçları, Yatırım Fonları ve Varant İtfa",
 )
 _PERIOD = re.compile(r"(\d{4})(?:Q([1-4]))?", re.I)
 _PRICE_URL = "https://tr.tradingview.com/symbols/BIST-{ticker}/"
@@ -151,7 +163,7 @@ def _source(
     title: str,
     raw: Row,
     *,
-    url: str,
+    url: str | None,
     published_at: datetime | None = None,
     updated_at: datetime | None = None,
     **fields: Any,
@@ -174,12 +186,21 @@ def _source(
     )
 
 
+def is_kap_corporate_action(item: Row) -> bool:
+    """Whether a KAP ODA or DKB disclosure is a capital markets corporate action."""
+    disclosure_type = str(item.get("type") or item.get("disclosure_type") or "").upper()
+    if disclosure_type not in ("ODA", "DKB"):
+        return False
+    title = fold_tr(str(item.get("title") or ""))
+    return any(fold_tr(marker) in title for marker in _KAP_CORPORATE_ACTION_TITLES)
+
+
 def is_material_kap_disclosure(item: Row) -> bool:
     """Whether a KAP disclosure is likely to move a company's facts or thesis."""
     disclosure_type = str(item.get("type") or item.get("disclosure_type") or "").upper()
     if disclosure_type in ("FR", "CA"):
         return True
-    if disclosure_type != "ODA":
+    if disclosure_type not in ("ODA", "DKB"):
         return False
     title = fold_tr(str(item.get("title") or ""))
     return any(fold_tr(marker) in title for marker in _MATERIAL_ODA_TITLES)
@@ -201,10 +222,11 @@ def condense_disclosure_content(content_blocks: list[Row], limit: int = 2500) ->
     return "\n".join(parts)[:limit].strip()
 
 
-def normalize_istfin_disclosures(
+def normalize_kap_disclosures(
     symbol: str | None,
     items: list[Row],
     *,
+    provider: Literal["istfin", "kap"] = "istfin",
     actor_kind: str = "on_demand",
     covered_from: datetime | None = None,
     covered_through: datetime | None = None,
@@ -223,7 +245,10 @@ def normalize_istfin_disclosures(
         if published is None:
             raise ValueError("Missing KAP publication date")
         title = item.get("title") or f"KAP disclosure {filing_id}"
-        disclosure_type = str(item.get("type") or "").upper()
+        raw_type = str(item.get("type") or "").upper()
+        disclosure_type = raw_type
+        if provider == "kap" and is_kap_corporate_action({"type": raw_type, "title": title}):
+            disclosure_type = "CA"
         tags = {bist_key(tag) for tag in item.get("symbols") or ()}
         if not tags and symbol:
             tags.add(subject)
@@ -231,22 +256,35 @@ def normalize_istfin_disclosures(
         entities.update((key, bist_entity(key)) for key in keys if key not in entities)
         has_content = "content" in item
         body = condense_disclosure_content(item.get("content") or []) if has_content else ""
+        if provider == "kap":
+            is_update = str(item.get("change") or "").strip().upper() == _KAP_UPDATE_MARKER
+            is_correction = item.get("related_id") is not None
+        else:
+            is_update = bool(item.get("is_update", item.get("isUpdate", False)))
+            is_correction = bool(item.get("is_correction", item.get("isCorrection", False)))
         raw = {
             "id": filing_id,
             "title": title,
-            "type": disclosure_type,
+            "type": raw_type,
             "symbols": list(keys),
             "published_at": published.isoformat(),
             "updated_at": updated.isoformat() if updated else None,
             "summary": body or item.get("summary") or "",
-            "is_update": bool(item.get("is_update", item.get("isUpdate", False))),
-            "is_correction": bool(item.get("is_correction", item.get("isCorrection", False))),
+            "is_update": is_update,
+            "is_correction": is_correction,
         }
+        if provider == "kap":
+            raw.update(
+                {
+                    k: item.get(k)
+                    for k in ("change", "related_id", "attachment_count", "year", "quarter")
+                }
+            )
         if has_content:
             raw["body"] = body
         raw.update({key: item[key] for key in ("content", "attachments") if key in item})
         source = _source(
-            "istfin",
+            provider,
             "kap_disclosure",
             filing_id,
             title,
@@ -263,9 +301,7 @@ def normalize_istfin_disclosures(
         events.append(
             EventInput(
                 primary_filing_key=f"kap:{filing_id}",
-                event_kind={"FR": "earnings", "CA": "corporate_action"}.get(
-                    disclosure_type, "filing"
-                ),
+                event_kind=_DISCLOSURE_EVENT_KINDS.get(disclosure_type, "filing"),
                 disclosure_type=disclosure_type,
                 title=title,
                 summary=raw["summary"],
@@ -278,7 +314,7 @@ def normalize_istfin_disclosures(
         actor_kind=actor_kind,
         summary=f"KAP disclosures for {subject}",
         coverage=CoverageWindow(
-            provider="istfin",
+            provider=provider,
             data_family="kap_disclosures",
             subject_key=subject,
             covered_from=covered_from,
@@ -302,7 +338,7 @@ def _metric(
     kind: str,
     basis: str,
     unit: str,
-    url: str,
+    url: str | None,
     period_type: str = "instant",
     period_start: date | None = None,
     reason: str | None = None,
@@ -364,10 +400,11 @@ def _metric_batch(
     )
 
 
-def normalize_istfin_ratios(
+def normalize_daily_ratios(
     symbol: str,
     rows: list[Row],
     *,
+    provider: Literal["istfin", "qua"] = "istfin",
     actor_kind: str = "on_demand",
     covered_from: datetime | None = None,
     covered_through: datetime | None = None,
@@ -383,6 +420,8 @@ def normalize_istfin_ratios(
             "as_of_quarter": row.get("as_of_quarter", row.get("asOfQuarter")),
             "as_of_source": row.get("as_of_source", row.get("asOfSource")),
         }
+        if provider == "qua":
+            details["inputs"] = row["inputs"]
         for native, metric in _RATIO_KEYS.items():
             if native in values:
                 metrics.append(
@@ -391,17 +430,17 @@ def normalize_istfin_ratios(
                         metric=metric,
                         day=day,
                         value=_number(values[native]),
-                        provider="istfin",
+                        provider=provider,
                         kind="ratio_series",
-                        basis="istfin_ratio",
+                        basis=f"{provider}_ratio",
                         unit="multiple",
-                        url=url,
+                        url=url if provider == "istfin" else None,
                         details=details,
                     )
                 )
     return _metric_batch(
         "daily_ratios",
-        "istfin",
+        provider,
         bist_entity(key),
         metrics,
         actor_kind=actor_kind,
@@ -411,6 +450,10 @@ def normalize_istfin_ratios(
         covered_through=covered_through
         or (_stamp(max(obs.period_end for _, obs in metrics)) if metrics else None),
     )
+
+
+normalize_istfin_disclosures = normalize_kap_disclosures
+normalize_istfin_ratios = normalize_daily_ratios
 
 
 _FINANCIAL_SECTOR_RE = re.compile(

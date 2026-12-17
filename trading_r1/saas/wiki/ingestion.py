@@ -381,7 +381,8 @@ async def _plan_observations(
                 and values["published_at"] < current_row["published_at"]
             )
             superseded_source = values["source_revision_id"] in superseded_source_ids
-            if (older_publication or superseded_source) and not is_correction:
+            stale_replay = values["observed_at"] < current_row["observed_at"]
+            if stale_replay or ((older_publication or superseded_source) and not is_correction):
                 continue
             row_id = current_row["id"]
         else:

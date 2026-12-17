@@ -7,17 +7,25 @@ from __future__ import annotations
 
 import datetime as dt
 import re
-from typing import Annotated, Literal, Self
+from typing import Annotated
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from trading_r1.contract.spec import Output, Provenance, Result, ToolError, ToolSpec, hint
-from trading_r1.contract.units import Code, Day, Multiple, Text
+from trading_r1.contract.units import Code, Day, Text
 from trading_r1.runtime.sources import cite_source, register_source_title
 from trading_r1.state.credentials import overlay
 from trading_r1.tools.data.bist import bist_ticker, istanbul
-from trading_r1.tools.data.common import Symbol, SymbolList
+from trading_r1.tools.data.market.bist_schemas import (
+    Attachment,
+    BistRequest,
+    ContentBlock,
+    NewsRequest,
+    ProviderRow,
+    RatioRow,
+    RatiosRequest,
+)
 from trading_r1.tools.data.wiki_port import current_wiki_port
 
 _BIST = "Borsa İstanbul via IstFin"
@@ -140,46 +148,6 @@ async def _get_window[T](
     )
 
 
-class IstfinRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-
-class DateWindow(IstfinRequest):
-    start: dt.date | None = Field(None, description="First date, inclusive (Istanbul).")
-    end: dt.date | None = Field(None, description="Last date, inclusive (Istanbul).")
-
-    @model_validator(mode="after")
-    def _check_order(self) -> Self:
-        if self.start and self.end and self.start > self.end:
-            raise ValueError("start must be on or before end")
-        return self
-
-    def date_params(self) -> dict[str, str | int]:
-        return {k: day.isoformat() for k, day in (("from", self.start), ("to", self.end)) if day}
-
-
-class NewsRequest(DateWindow):
-    symbols: SymbolList = Field(
-        default_factory=list, max_length=50, description="Qualified BIST symbols, e.g. THYAO.IS."
-    )
-    types: list[Literal["FR", "ODA", "CA", "DG", "DUY", "FON"]] = Field(
-        default_factory=list,
-        max_length=6,
-        description="FR financial reports, ODA material events, CA corporate actions, DG other, "
-        "DUY announcements, FON fund disclosures.",
-    )
-    query: (
-        Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=120)]
-        | None
-    ) = None
-    cursor: int | None = Field(None, gt=0, description="next_cursor from the previous page.")
-    limit: int = Field(15, ge=1, le=100)
-
-
-class ProviderRow(BaseModel):
-    model_config = ConfigDict(validate_by_name=True, json_schema_mode_override="serialization")
-
-
 class Disclosure(ProviderRow):
     id: int = Field(gt=0)
     title: Text
@@ -266,19 +234,8 @@ async def _news(req: NewsRequest) -> Result:
     return result
 
 
-class DisclosureRequest(IstfinRequest):
+class DisclosureRequest(BistRequest):
     disclosure_id: int = Field(gt=0, description="KAP ID from data.market.istfin_news.")
-
-
-class ContentBlock(BaseModel):
-    type: Code
-    label: Text = None
-    value: Text = None
-
-
-class Attachment(ProviderRow):
-    name: Text = Field(None, validation_alias="fileName")
-    url: Code = None
 
 
 class DisclosureDetail(Disclosure):
@@ -330,22 +287,6 @@ async def _disclosure(req: DisclosureRequest) -> Result:
             as_of=detail.published_at,
         )
     return result
-
-
-Metric = Literal["pe", "pb", "evSales", "evEbitda", "peg"]
-
-
-class RatiosRequest(DateWindow):
-    symbol: Symbol = Field(description="Qualified BIST stock, e.g. XIST:THYAO.")
-    metrics: list[Metric] = Field(default_factory=lambda: ["pe", "pb"], min_length=1, max_length=5)
-    limit: int = Field(60, ge=1, le=500, description="Maximum number of daily observations.")
-
-
-class RatioRow(ProviderRow):
-    day: str
-    as_of_quarter: Code = Field(validation_alias="asOfQuarter")
-    as_of_source: Code = Field(validation_alias="asOfSource")
-    values: dict[str, Multiple]
 
 
 class RatiosOutput(IstfinOutput):
