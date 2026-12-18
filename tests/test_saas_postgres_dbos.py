@@ -35,6 +35,7 @@ from tests.saas_pg_helpers import (
     start_worker_async,
     stop_worker_async,
 )
+from trading_r1.providers.profiles import ModelProfile
 from trading_r1.saas.app import create_hosted_app
 from trading_r1.saas.config import HostedConfig
 from trading_r1.saas.db import (
@@ -215,6 +216,20 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 conn.exec_driver_sql("SELECT count(*) FROM wiki.commits").scalar_one(), 2
             )
+
+    def _use_fake_chat_profile(self):
+        self.enterContext(
+            patch(
+                "trading_r1.saas.engine.get_profile",
+                return_value=ModelProfile(
+                    name="gpt",
+                    model="fixture",
+                    provider="chat",
+                    context_window=128000,
+                    reader_profile="gpt-reader",
+                ),
+            )
+        )
 
     def _config(self, **overrides: object) -> HostedConfig:
         base: dict[str, object] = {
@@ -565,13 +580,13 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_03_idempotency_concurrency_and_quota_admission(self) -> None:
         ws, _ = self._provision("idem", "alice-03", "Idem Ws", budget=25_000)
-        ws_tight, _ = self._provision("tight", "alice-03", "Tight Ws", budget=4_000)
+        ws_tight, _ = self._provision("tight", "alice-03", "Tight Ws", budget=0)
         cfg = self._config()
 
         async with self._client_ctx(cfg) as client:
             csrf, _ = await self._dev_login(client, subject="alice-03", display_name="Alice")
 
-            # Low-budget workspace rejects combined session + run and rolls back session creation.
+            # Exhausted workspace rejects combined session + run and rolls back session creation.
             low_res = await client.post(
                 f"/api/v1/workspaces/{ws_tight}/sessions",
                 json={"question": "Need budget", "request_key": "tight-1"},
@@ -642,7 +657,7 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(conflict.status_code, 409, conflict.text)
             self.assertEqual(len((await client.get(path)).json()["sessions"]), 2)
             usage = (await client.get(f"/api/v1/workspaces/{ws}/usage")).json()
-            self.assertEqual(usage["reserved"], 10_000)
+            self.assertEqual(usage["reserved"], 0)
 
     async def test_04_dbos_worker_sse_sources_reports_and_followup(self) -> None:
         ws_a, _ = self._provision("run-a", "alice-04", "Alpha Run")
@@ -917,7 +932,14 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
                     retry_src = (
                         await client.get(f"/api/v1/workspaces/{ws}/runs/{retry_rid}/sources")
                     ).json()
-                    self.assertEqual([e["id"] for e in retry_src["evidence"]], ["e2"])
+                    self.assertEqual(
+                        [
+                            s["evidence_id"]
+                            for s in retry_src["sources"]
+                            if s["first_run_id"] == retry_rid
+                        ],
+                        ["e2"],
+                    )
 
                     stale_retry = await client.post(
                         f"/api/v1/workspaces/{ws}/runs/{rid}/retry",
@@ -1162,6 +1184,7 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
                     usage=types.SimpleNamespace(prompt_tokens=250, completion_tokens=60),
                 )
 
+        self._use_fake_chat_profile()
         fake_client = types.SimpleNamespace(
             chat=types.SimpleNamespace(completions=_FakeCompletions())
         )
@@ -1188,8 +1211,7 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
 
         cfg = self._config(
             model_profile="gpt",
-            enable_istfin=True,
-            allowed_tools=("web.search", "web.visit", "core.calc", "data.market.istfin_news"),
+            allowed_tools=("web.search", "web.visit", "core.calc", "data.market.kap_news"),
             provider_credentials={"OPENAI_API_KEY": "tenant-openai-secret"},
         )
 
@@ -1221,7 +1243,7 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
 
                 self.assertTrue(observed_envs)
                 for env_seen in observed_envs:
-                    self.assertEqual(env_seen, {"TAURIC_API_KEY": "tenant-tauric-secret"})
+                    self.assertEqual(env_seen, cfg.provider_credentials)
 
                 self.assertIn("search", observed_tool_names[0])
                 self.assertIn("visit", observed_tool_names[0])
@@ -1229,7 +1251,7 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("remember", observed_tool_names[0])
                 self.assertNotIn("read_doc", observed_tool_names[0])
                 self.assertNotIn("data_macro_turkey", observed_tool_names[0])
-                self.assertIn("data.market.istfin_news", observed_prompts[0])
+                self.assertIn("data.market.kap_news", observed_prompts[0])
                 self.assertNotIn("data.macro.turkey", observed_prompts[0])
 
                 rep = (await client.get(f"/api/v1/workspaces/{ws}/runs/{rid}/report")).json()[
@@ -1275,6 +1297,7 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
                 usage=types.SimpleNamespace(prompt_tokens=80, completion_tokens=20),
             )
 
+        self._use_fake_chat_profile()
         fake = types.SimpleNamespace(
             chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=complete))
         )
@@ -1462,6 +1485,7 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
                 usage=types.SimpleNamespace(prompt_tokens=80, completion_tokens=20),
             )
 
+        self._use_fake_chat_profile()
         fake = types.SimpleNamespace(
             chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=complete))
         )
@@ -1687,13 +1711,23 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(expected, asset_res.headers.get("content-type", ""))
 
     async def test_10_cli_migrate_provision_and_dev_e2e(self) -> None:
-        cli_runner = "from trading_r1.cli import main; main()"
+        cli_runner = """
+from trading_r1.cli import main
+from trading_r1.saas import worker
+from saas_pg_helpers import StubResearchEngine
+
+worker.HostedResearchEngine = lambda **kwargs: StubResearchEngine()
+main()
+"""
         base_env = {k: v for k, v in os.environ.items() if not k.startswith("QUA_SAAS_")}
 
+        base_env["PYTHONPATH"] = os.pathsep.join(
+            [str(Path(__file__).parent), base_env.get("PYTHONPATH", "")]
+        )
         with tempfile.TemporaryDirectory(prefix="qua_dotenv_") as dotenv_tmp:
             dotenv_dir = Path(dotenv_tmp)
             (dotenv_dir / ".env").write_text(
-                f"QUA_SAAS_DATABASE_URL={self._admin_url}\nQUA_SAAS_ENGINE_MODE=stub\n",
+                f"QUA_SAAS_DATABASE_URL={self._admin_url}\n",
                 encoding="utf-8",
             )
 
@@ -2077,6 +2111,7 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
                     usage=types.SimpleNamespace(prompt_tokens=150, completion_tokens=30),
                 )
 
+        self._use_fake_chat_profile()
         fake_client = types.SimpleNamespace(
             chat=types.SimpleNamespace(completions=_FakeCompletions())
         )

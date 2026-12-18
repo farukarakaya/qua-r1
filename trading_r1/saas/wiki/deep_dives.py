@@ -340,7 +340,7 @@ class CompanyDeepDiveBuilder:
         *,
         model_profile: str = "gpt",
         reader_profile: str | None = None,
-        enable_istfin: bool = False,
+        enable_kap: bool = True,
         allowed_tools: tuple[str, ...] | None = None,
         provider_credentials: Mapping[str, str] | None = None,
         full_rebuild_days: int = 365,
@@ -350,7 +350,7 @@ class CompanyDeepDiveBuilder:
         self.db = db
         self.model_profile = model_profile
         self.reader_profile = reader_profile
-        self.enable_istfin = enable_istfin
+        self.enable_kap = enable_kap
         self.allowed_tools = allowed_tools
         self.provider_credentials = dict(provider_credentials or {})
         self.full_rebuild_days = full_rebuild_days
@@ -365,7 +365,7 @@ class CompanyDeepDiveBuilder:
     ) -> DeepDiveBuildResult:
         now = self._now or utc_now()
         key = adapters.bist_key(symbol)
-        service = WikiService(self.db, enable_istfin=self.enable_istfin)
+        service = WikiService(self.db, enable_kap=self.enable_kap)
         async with self.db.connect() as conn:
             _, entity = await query.resolve_entity_key(conn, key)
         if entity is None:
@@ -430,7 +430,7 @@ class CompanyDeepDiveBuilder:
                     config=runtime_cfg,
                     evidence=EvidenceStore(),
                     policy=RunPolicy.UNATTENDED,
-                    use_istfin=self.enable_istfin,
+                    use_kap=self.enable_kap,
                     use_wiki=True,
                     allowed_tools=self.allowed_tools,
                     skill_registry=builtin_skill_registry(),

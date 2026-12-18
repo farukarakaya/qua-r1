@@ -64,7 +64,7 @@ class YamlConfigurationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(cfg.allowed_tools, ("web.search", "data.market.bist_dossier"))
         self.assertEqual(cfg.wiki_news_feeds, ("https://news.example/feed.rss",))
-        self.assertTrue(cfg.enable_istfin)
+        self.assertNotIn("enable_istfin", cfg.model_dump())
         self.assertTrue(cfg.wiki_crawl_enabled)
         self.assertNotIn("OTHER_SECRET", cfg.provider_credentials)
         with credentials.scoped(cfg.provider_credentials):
@@ -108,9 +108,9 @@ class YamlConfigurationTests(unittest.IsolatedAsyncioTestCase):
     def test_dotenv_and_shell_override_yaml_without_modifying_process_environment(self):
         dotenv = self.directory / "secrets.env"
         dotenv.write_text("CUSTOM_KEY=dotenv-key\nQUA_SAAS_PER_RUN_TOOL_LIMIT=18\n")
-        with patch.dict(os.environ, {"QUA_SAAS_ENABLE_ISTFIN": "false"}, clear=True):
+        with patch.dict(os.environ, {"QUA_SAAS_API_PORT": "18000"}, clear=True):
             cfg = HostedConfig.from_env(env_file=dotenv, config_file=self.file)
-            self.assertFalse(cfg.enable_istfin)
+            self.assertEqual(cfg.api_port, 18000)
             self.assertEqual(cfg.per_run_tool_limit, 18)
             self.assertEqual(cfg.provider_credentials["CUSTOM_KEY"], "dotenv-key")
             self.assertNotIn("TR1_CONFIG", os.environ)
@@ -296,7 +296,6 @@ class YamlConfigurationTests(unittest.IsolatedAsyncioTestCase):
             decision_checkpoint=None,
             model_profile="analyst",
             reader_profile="reader",
-            enable_istfin=False,
             allowed_tools=(),
             per_run_timeout_s=25,
             per_run_tool_limit=7,
@@ -328,7 +327,6 @@ class YamlConfigurationTests(unittest.IsolatedAsyncioTestCase):
         )
         cfg = HostedConfig.from_env({}, config_file=reference)
         self.assertFalse(cfg.wiki_crawl_enabled)
-        self.assertFalse(cfg.enable_istfin)
         self.assertEqual(cfg.model_profile, "gpt")
 
     def test_top_level_cli_yaml_with_saas_allows_default_dotenv_to_satisfy_and_override(self):

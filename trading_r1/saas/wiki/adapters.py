@@ -1,11 +1,10 @@
 # Copyright 2026 Tauric Research
 # SPDX-License-Identifier: Apache-2.0
 
-"""Normalize approved IstFin and borsapy data into wiki batches."""
+"""Normalize BIST data and historical references into wiki batches."""
 
 from __future__ import annotations
 
-import asyncio
 import calendar
 import logging
 import re
@@ -14,7 +13,7 @@ from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import Any, Literal
 
 from trading_r1.contract.spec import ToolError
 from trading_r1.saas.db import utc_now
@@ -31,7 +30,8 @@ from trading_r1.saas.wiki.ingestion import (
     _hash,
 )
 from trading_r1.tools.data import bist
-from trading_r1.tools.data.market import bist_data, istfin
+from trading_r1.tools.data.market import bist_data
+from trading_r1.tools.data.market.snapshots import kap_flags
 
 _LOG = logging.getLogger(__name__)
 
@@ -71,12 +71,23 @@ _MATERIAL_ODA_TITLES = (
     "Pay Alım",
     "Temettü",
     "Kâr Payı",
+    "Kar Payı",
     "Birleşme",
     "Devralma",
     "Sermaye Artırımı",
     "Kredi Derecelendirmesi",
     "Yatırım",
     "Sözleşme",
+)
+_DISCLOSURE_EVENT_KINDS = {"FR": "earnings", "CA": "corporate_action"}
+_KAP_CORPORATE_ACTION_TITLES = (
+    "Payların Geri Alınması",
+    "Kar Payı Dağıtım",
+    "Sermaye Artırımı",
+    "Sermaye Azaltımı",
+    "Borsada İşlem Gören Tipe Dönüşüm",
+    "Pay Dışında Sermaye Piyasası Aracı İşlemlerine İlişkin Bildirim",
+    "Borçlanma Araçları, Yatırım Fonları ve Varant İtfa",
 )
 _PERIOD = re.compile(r"(\d{4})(?:Q([1-4]))?", re.I)
 _PRICE_URL = "https://tr.tradingview.com/symbols/BIST-{ticker}/"
@@ -151,7 +162,7 @@ def _source(
     title: str,
     raw: Row,
     *,
-    url: str,
+    url: str | None,
     published_at: datetime | None = None,
     updated_at: datetime | None = None,
     **fields: Any,
@@ -174,12 +185,21 @@ def _source(
     )
 
 
+def is_kap_corporate_action(item: Row) -> bool:
+    """Whether a KAP ODA or DKB disclosure is a capital markets corporate action."""
+    disclosure_type = str(item.get("type") or item.get("disclosure_type") or "").upper()
+    if disclosure_type not in ("ODA", "DKB"):
+        return False
+    title = fold_tr(str(item.get("title") or ""))
+    return any(fold_tr(marker) in title for marker in _KAP_CORPORATE_ACTION_TITLES)
+
+
 def is_material_kap_disclosure(item: Row) -> bool:
     """Whether a KAP disclosure is likely to move a company's facts or thesis."""
     disclosure_type = str(item.get("type") or item.get("disclosure_type") or "").upper()
     if disclosure_type in ("FR", "CA"):
         return True
-    if disclosure_type != "ODA":
+    if disclosure_type not in ("ODA", "DKB"):
         return False
     title = fold_tr(str(item.get("title") or ""))
     return any(fold_tr(marker) in title for marker in _MATERIAL_ODA_TITLES)
@@ -201,10 +221,11 @@ def condense_disclosure_content(content_blocks: list[Row], limit: int = 2500) ->
     return "\n".join(parts)[:limit].strip()
 
 
-def normalize_istfin_disclosures(
+def normalize_kap_disclosures(
     symbol: str | None,
     items: list[Row],
     *,
+    provider: Literal["istfin", "kap"] = "istfin",
     actor_kind: str = "on_demand",
     covered_from: datetime | None = None,
     covered_through: datetime | None = None,
@@ -223,7 +244,14 @@ def normalize_istfin_disclosures(
         if published is None:
             raise ValueError("Missing KAP publication date")
         title = item.get("title") or f"KAP disclosure {filing_id}"
-        disclosure_type = str(item.get("type") or "").upper()
+        raw_type = str(item.get("type") or "").upper()
+        disclosure_type = raw_type
+        if (
+            provider == "kap"
+            and "disclosure_class" not in item
+            and is_kap_corporate_action({"type": raw_type, "title": title})
+        ):
+            disclosure_type = "CA"
         tags = {bist_key(tag) for tag in item.get("symbols") or ()}
         if not tags and symbol:
             tags.add(subject)
@@ -231,22 +259,37 @@ def normalize_istfin_disclosures(
         entities.update((key, bist_entity(key)) for key in keys if key not in entities)
         has_content = "content" in item
         body = condense_disclosure_content(item.get("content") or []) if has_content else ""
+        if provider == "kap":
+            is_update, is_correction = kap_flags(item)
+        else:
+            is_update = bool(item.get("is_update", item.get("isUpdate", False)))
+            is_correction = bool(item.get("is_correction", item.get("isCorrection", False)))
         raw = {
             "id": filing_id,
             "title": title,
-            "type": disclosure_type,
+            "type": raw_type,
             "symbols": list(keys),
             "published_at": published.isoformat(),
             "updated_at": updated.isoformat() if updated else None,
             "summary": body or item.get("summary") or "",
-            "is_update": bool(item.get("is_update", item.get("isUpdate", False))),
-            "is_correction": bool(item.get("is_correction", item.get("isCorrection", False))),
+            "is_update": is_update,
+            "is_correction": is_correction,
         }
+        if provider == "kap":
+            raw["event_type"] = disclosure_type
+            if "disclosure_class" in item:
+                raw["disclosure_class"] = item["disclosure_class"]
+            raw.update(
+                {
+                    k: item.get(k)
+                    for k in ("change", "related_id", "attachment_count", "year", "quarter")
+                }
+            )
         if has_content:
             raw["body"] = body
         raw.update({key: item[key] for key in ("content", "attachments") if key in item})
         source = _source(
-            "istfin",
+            provider,
             "kap_disclosure",
             filing_id,
             title,
@@ -254,8 +297,8 @@ def normalize_istfin_disclosures(
             url=f"https://www.kap.org.tr/tr/Bildirim/{filing_id}",
             published_at=published,
             updated_at=updated,
-            is_update=raw["is_update"],
-            is_correction=raw["is_correction"],
+            is_update=bool(is_update),
+            is_correction=bool(is_correction),
             disclosure_type=disclosure_type,
             entity_keys=keys,
         )
@@ -263,9 +306,7 @@ def normalize_istfin_disclosures(
         events.append(
             EventInput(
                 primary_filing_key=f"kap:{filing_id}",
-                event_kind={"FR": "earnings", "CA": "corporate_action"}.get(
-                    disclosure_type, "filing"
-                ),
+                event_kind=_DISCLOSURE_EVENT_KINDS.get(disclosure_type, "filing"),
                 disclosure_type=disclosure_type,
                 title=title,
                 summary=raw["summary"],
@@ -278,7 +319,7 @@ def normalize_istfin_disclosures(
         actor_kind=actor_kind,
         summary=f"KAP disclosures for {subject}",
         coverage=CoverageWindow(
-            provider="istfin",
+            provider=provider,
             data_family="kap_disclosures",
             subject_key=subject,
             covered_from=covered_from,
@@ -302,7 +343,7 @@ def _metric(
     kind: str,
     basis: str,
     unit: str,
-    url: str,
+    url: str | None,
     period_type: str = "instant",
     period_start: date | None = None,
     reason: str | None = None,
@@ -364,10 +405,11 @@ def _metric_batch(
     )
 
 
-def normalize_istfin_ratios(
+def normalize_daily_ratios(
     symbol: str,
     rows: list[Row],
     *,
+    provider: Literal["istfin", "qua"] = "istfin",
     actor_kind: str = "on_demand",
     covered_from: datetime | None = None,
     covered_through: datetime | None = None,
@@ -383,6 +425,8 @@ def normalize_istfin_ratios(
             "as_of_quarter": row.get("as_of_quarter", row.get("asOfQuarter")),
             "as_of_source": row.get("as_of_source", row.get("asOfSource")),
         }
+        if provider == "qua":
+            details["inputs"] = row["inputs"]
         for native, metric in _RATIO_KEYS.items():
             if native in values:
                 metrics.append(
@@ -391,17 +435,17 @@ def normalize_istfin_ratios(
                         metric=metric,
                         day=day,
                         value=_number(values[native]),
-                        provider="istfin",
+                        provider=provider,
                         kind="ratio_series",
-                        basis="istfin_ratio",
+                        basis=f"{provider}_ratio",
                         unit="multiple",
-                        url=url,
+                        url=url if provider == "istfin" else None,
                         details=details,
                     )
                 )
     return _metric_batch(
         "daily_ratios",
-        "istfin",
+        provider,
         bist_entity(key),
         metrics,
         actor_kind=actor_kind,
@@ -411,6 +455,10 @@ def normalize_istfin_ratios(
         covered_through=covered_through
         or (_stamp(max(obs.period_end for _, obs in metrics)) if metrics else None),
     )
+
+
+normalize_istfin_disclosures = normalize_kap_disclosures
+normalize_istfin_ratios = normalize_daily_ratios
 
 
 _FINANCIAL_SECTOR_RE = re.compile(
@@ -786,132 +834,29 @@ async def fetch_bist_index_components(index_symbol: str = "XIST:XU100") -> list[
     return rows
 
 
-async def fetch_istfin_kap_batch(
-    symbol: str,
-    *,
-    fetch: Callable[[istfin.NewsRequest], Awaitable[istfin.NewsOutput]] | None = None,
-    timeout_s: float = 8,
-    cursor_state: Mapping[str, Any] | None = None,
-) -> IngestBatch:
-    fetch = fetch or istfin.fetch_news
-    checked_at = utc_now()
-    if (
-        isinstance(cursor_state, Mapping)
-        and cursor_state.get("next_cursor") is not None
-        and cursor_state.get("start")
-        and cursor_state.get("end")
-    ):
-        cursor: int | None = int(cursor_state["next_cursor"])
-        start = date.fromisoformat(str(cursor_state["start"]))
-        end = date.fromisoformat(str(cursor_state["end"]))
-    else:
-        end = checked_at.astimezone(bist.istanbul()).date()
-        start = end - timedelta(days=29)
-        cursor = None
-    items, error = [], None
-    more = False
-    try:
-        async with asyncio.timeout(timeout_s):
-            for _ in range(3):
-                page = await fetch(
-                    istfin.NewsRequest(
-                        symbols=[bist_key(symbol)], start=start, end=end, cursor=cursor, limit=100
-                    )
-                )
-                items.extend(row.model_dump(mode="json") for row in page.items)
-                more = page.next_cursor is not None
-                if not more:
-                    break
-                if cursor == page.next_cursor:
-                    raise ToolError("IstFin repeated a KAP page cursor.", code="wiki_partial")
-                cursor = page.next_cursor
-    except TimeoutError:
-        error = ToolError("IstFin KAP refresh timed out.", code="wiki_timeout", retry="later")
-    except Exception as exc:
-        error = (
-            exc if isinstance(exc, ToolError) else _provider_failure("IstFin", "KAP disclosures")
-        )
-    if error and not items:
-        raise error from None
-    if more and error is None:
-        error = ToolError("The KAP page limit was reached.", code="wiki_partial")
-    next_cursor_state = (
-        {"next_cursor": cursor, "start": start.isoformat(), "end": end.isoformat()} if error else {}
-    )
-    completed_through: datetime | None = None
-    if error is None:
-        today_trt = checked_at.astimezone(bist.istanbul()).date()
-        completed_through = (
-            datetime.combine(end, time(23, 59, 59), bist.istanbul()).astimezone(UTC)
-            if end < today_trt
-            else checked_at
-        )
-    try:
-        batch = normalize_istfin_disclosures(
-            symbol,
-            items,
-            covered_from=_stamp(start) if error is None else None,
-            covered_through=completed_through,
-            cursor_state=next_cursor_state,
-            checked_at=checked_at,
-        )
-    except (KeyError, TypeError, ValueError):
-        raise _provider_failure("IstFin", "KAP disclosures") from None
-    return (
-        replace(
-            batch,
-            coverage=replace(
-                batch.coverage,
-                error_code=error.code or "wiki_provider_error",
-                error_message=str(error),
-            ),
-        )
-        if error
-        else batch
+async def fetch_kap_batch(key: str) -> IngestBatch:
+    from trading_r1.tools.data.market.bist_schemas import ticker, window
+    from trading_r1.tools.data.market.kap import fetch_members
+
+    start, end = window(None, None, 30, 92)
+    checked = utc_now()
+    rows = await fetch_members([ticker(key)], start, end)
+    return normalize_kap_disclosures(
+        key,
+        rows,
+        provider="kap",
+        covered_from=_stamp(start),
+        covered_through=checked,
+        checked_at=checked,
     )
 
 
-async def fetch_istfin_ratios_batch(
-    symbol: str,
-    *,
-    fetch: Callable[[istfin.RatiosRequest], Awaitable[istfin.RatiosOutput]] | None = None,
-) -> IngestBatch:
-    fetch = fetch or istfin.fetch_ratios
-    checked_at = utc_now()
-    end = _latest_close(checked_at.astimezone(bist.istanbul())).date()
-    try:
-        req = istfin.RatiosRequest(
-            symbol=bist_key(symbol),
-            start=end - timedelta(days=7),
-            end=end,
-            metrics=list(_RATIO_KEYS),
-        )
-        out = await fetch(req)
-        batch = normalize_istfin_ratios(
-            symbol,
-            [row.model_dump(mode="json") for row in out.rows],
-            covered_from=_stamp(out.coverage.queried_from),
-            covered_through=_stamp(out.coverage.queried_to),
-            checked_at=checked_at,
-        )
-        if batch.observations:
-            latest_day = max(obs.period_end for obs in batch.observations)
-            coverage = replace(batch.coverage, covered_through=_stamp(latest_day))
-            if latest_day < end:
-                coverage = replace(
-                    coverage,
-                    error_code="missing_latest_session",
-                    error_message=(
-                        f"Latest BIST ratios for {end.isoformat()} are not yet available from "
-                        "IstFin."
-                    ),
-                )
-            return replace(batch, coverage=coverage)
-    except ToolError:
-        raise
-    except Exception:
-        raise _provider_failure("IstFin", "daily ratios") from None
-    raise ToolError(f"IstFin returned no supported daily ratios for {req.symbol}.")
+async def fetch_qua_ratios_batch(key: str) -> IngestBatch:
+    from trading_r1.tools.data.market.bist_ratios import calculate
+    from trading_r1.tools.data.market.bist_schemas import RatiosRequest
+
+    rows = await calculate(RatiosRequest(symbol=key))
+    return normalize_daily_ratios(key, rows, provider="qua")
 
 
 async def _fetch_statements(

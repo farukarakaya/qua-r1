@@ -98,8 +98,8 @@ wheels = [
 
 [[package]]
 name = "borsapy"
-version = "0.11.0+qua.2"
-source = { git = "https://github.com/farukarakaya/borsapy.git?rev=a7078e15691a30f61b023037b9dedf06e90e9315#a7078e15691a30f61b023037b9dedf06e90e9315" }
+version = "0.11.0+qua.7"
+source = { git = "https://github.com/farukarakaya/borsapy.git?rev=a1c512753d7c554727a1ff6eaf891aa9e7282530#a1c512753d7c554727a1ff6eaf891aa9e7282530" }
 dependencies = [
     { name = "beautifulsoup4" },
     { name = "httpx" },
@@ -2343,7 +2343,7 @@ dev = [
 requires-dist = [
     { name = "alembic", specifier = ">=1.20.1" },
     { name = "anthropic", specifier = ">=2.4.0" },
-    { name = "borsapy", git = "https://github.com/farukarakaya/borsapy.git?rev=a7078e15691a30f61b023037b9dedf06e90e9315" },
+    { name = "borsapy", git = "https://github.com/farukarakaya/borsapy.git?rev=a1c512753d7c554727a1ff6eaf891aa9e7282530" },
     { name = "dbos", specifier = ">=3.7.0" },
     { name = "ddgs", specifier = ">=9.16.1" },
     { name = "disposable-email-domains", specifier = ">=0.0.298" },

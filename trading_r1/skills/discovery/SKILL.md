@@ -43,8 +43,7 @@ or rank candidates, and do not propose weights. A good result can be no eligible
 - Compare the new event with a prior baseline. Confirm the business impact with primary
   evidence and express it in units, margin, cash flow or financing need. Separate nominal TRY
   growth from real growth, bank reporting from TMS 29, and FX revenue from net FX exposure.
-  Missing analyst coverage is not adverse evidence. Use optional IstFin tools only if already
-  available in the session.
+  Missing analyst coverage is not adverse evidence. Use available KAP tools to check filing dates.
 - Record a publication field on the evidence item that establishes the change, not its
   reporting period, file name, quote date, or the day Qua found it. The publication date must
   come from an evidence item also cited in `evidence`. Supported evidence paths include

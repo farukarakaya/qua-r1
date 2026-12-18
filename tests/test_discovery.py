@@ -83,7 +83,7 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(page.ok, page.text)
             capture = page.payload["capture_id"]
             sup = self.source(
-                "data_market_istfin_disclosure",
+                "data_market_kap_disclosure",
                 {
                     "disclosure": {
                         "published_at": "2024-06-12T14:00:00Z",

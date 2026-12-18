@@ -148,7 +148,6 @@ def _cmd_deep_dive(args: argparse.Namespace, cfg: HostedConfig) -> int:
                 db,
                 model_profile=args.profile or cfg.wiki_deep_dive_model_profile or cfg.model_profile,
                 reader_profile=cfg.reader_profile,
-                enable_istfin=cfg.enable_istfin,
                 allowed_tools=cfg.allowed_tools,
                 provider_credentials=cfg.provider_credentials,
                 full_rebuild_days=cfg.wiki_deep_dive_full_rebuild_days,

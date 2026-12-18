@@ -21,7 +21,7 @@ from trading_r1.tools.compute.arithmetic import SPEC as CALC_SPEC
 from trading_r1.tools.core.plan import SPEC as PLAN_SPEC
 from trading_r1.tools.data.macro import MACRO_DATA_SPECS
 from trading_r1.tools.data.market import MARKET_DATA_SPECS
-from trading_r1.tools.data.market.istfin import ISTFIN_SPECS
+from trading_r1.tools.data.market.kap import KAP_SPECS
 from trading_r1.tools.data.market.wiki import WIKI_SPECS
 from trading_r1.tools.web import FetchCache, build_research_registry
 from trading_r1.tools.web.search_engines import SearchEngine
@@ -42,7 +42,7 @@ def build_tool_registry(
     fetcher: Fetcher | None = None,
     client: Any | None = None,
     config: RuntimeConfig | None = None,
-    use_istfin: bool = False,
+    use_kap: bool = True,
     use_wiki: bool = False,
     allowed_tools: Collection[str] | None = None,
 ) -> ToolRegistry:
@@ -58,8 +58,8 @@ def build_tool_registry(
             if _tool_allowed(spec, allowed_tools):
                 registry.register(spec)
     extra = [CALC_SPEC, PLAN_SPEC]
-    if use_istfin:
-        extra.extend(ISTFIN_SPECS)
+    if use_kap:
+        extra.extend(KAP_SPECS)
     if use_wiki:
         extra.extend(WIKI_SPECS)
     extra.extend((*MARKET_DATA_SPECS, *MACRO_DATA_SPECS, *COMPUTE_SPECS))
@@ -69,12 +69,12 @@ def build_tool_registry(
     return registry
 
 
-def catalog_tool_registry(*, use_istfin: bool = False, use_wiki: bool = False) -> ToolRegistry:
+def catalog_tool_registry(*, use_kap: bool = True, use_wiki: bool = False) -> ToolRegistry:
     """A tool catalog with a fresh cache and default cloud reader, no run state."""
     return build_tool_registry(
         FetchCache(),
         get_profile("gpt-reader", env={}),
-        use_istfin=use_istfin,
+        use_kap=use_kap,
         use_wiki=use_wiki,
     )
 

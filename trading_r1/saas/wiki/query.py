@@ -312,7 +312,10 @@ async def fetch_dossier_view(
         for row in (
             await conn.execute(
                 sa.select(observations)
-                .where(observations.c.entity_id == entity["id"])
+                .where(
+                    observations.c.entity_id == entity["id"],
+                    observations.c.reporting_basis != "istfin_ratio",
+                )
                 .ext(pg.distinct_on(observations.c.metric_key))
                 .order_by(
                     observations.c.metric_key,

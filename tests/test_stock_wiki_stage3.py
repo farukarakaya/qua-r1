@@ -303,9 +303,16 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
             await conn.execute(models.events.delete())
             await conn.execute(models.dataset_cache.delete())
             await conn.execute(models.observations.delete())
-            await conn.execute(models.universe_memberships.delete())
             await conn.execute(models.source_coverage.delete())
             await conn.execute(models.source_revisions.delete())
+
+    async def _linked_entities(self) -> set[str]:
+        async with self.worker.connect() as conn:
+            return set(
+                await conn.scalars(
+                    sa.select(models.entities.c.canonical_key).join(models.event_entities)
+                )
+            )
 
     async def _seed_entities(self) -> tuple[str, str]:
         thyao = "XIST:THYAO"
@@ -328,7 +335,6 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
                             name="Turk Hava Yollari",
                             currency="TRY",
                             sector="Transportation",
-                            aliases=(("name_norm", "turk hava yollari"),),
                         ),
                         EntityInput(
                             canonical_key=macro,
@@ -393,7 +399,7 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(requests, [None, '"current"'])
         self.assertEqual(first.articles_seen, 1)
-        self.assertEqual(first.dirty_entities, (thyao,))
+        self.assertEqual(await self._linked_entities(), {thyao})
         self.assertEqual(replay.changed_commits, ())
         async with self.worker.connect() as conn:
             source = (await conn.execute(sa.select(models.source_revisions))).mappings().one()
@@ -541,7 +547,6 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
             content_sha256="updated",
             published_at=self.now,
             excerpt="Updated excerpt",
-            supersedes=original.key,
         )
         other = replace(
             original,
@@ -878,7 +883,7 @@ class WikiStage3PostgresTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(summary1.feeds_failed, 1)
         self.assertEqual(summary1.articles_seen, 3)
         self.assertEqual(len(summary1.changed_commits), 2)
-        self.assertIn(thyao, summary1.dirty_entities)
+        self.assertIn(thyao, await self._linked_entities())
 
         async with self.worker.connect() as conn:
             revs = (await conn.execute(sa.select(models.source_revisions))).mappings().all()

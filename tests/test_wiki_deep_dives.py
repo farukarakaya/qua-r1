@@ -431,7 +431,6 @@ class WikiDeepDiveTests(unittest.IsolatedAsyncioTestCase):
             cfg = HostedConfig(
                 wiki_deep_dive_enabled=enabled,
                 wiki_deep_dive_symbols=("ENKAI", "MPARK"),
-                enable_istfin=True,
             )
             client = AsyncMock()
             with (
@@ -444,7 +443,8 @@ class WikiDeepDiveTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(summary.active_members, 1)
             batches = {c.args[2]: c.args[1] for c in client.enqueue_async.await_args_list}
             expected = ["XIST:ENKAI", "XIST:MPARK"] if enabled else ["XIST:ENKAI"]
-            self.assertEqual(batches["kap_disclosures"], expected)
+            self.assertNotIn("kap_disclosures", batches)
+            self.assertNotIn("daily_ratios", batches)
             self.assertEqual(batches["financial_statements"], expected)
 
     def test_delta_batches_preserve_material_events_and_commit_boundaries(self):

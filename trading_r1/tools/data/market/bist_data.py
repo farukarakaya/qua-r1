@@ -392,7 +392,7 @@ def _fetch(bp: Any, req: BistDataRequest, ticker: str | None) -> tuple[list[dict
         if not text:
             raise ToolError(
                 f"KAP page for disclosure {req.disclosure_id} contained no disclosure body; "
-                "use data.market.istfin_disclosure when available."
+                "use data.market.kap_disclosure when available."
             )
         row: dict[str, Any] = {
             "id": req.disclosure_id,

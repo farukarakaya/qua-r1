@@ -920,7 +920,7 @@ WIKI_SPECS = (
         "corporate actions, trailing 12-month dividend yield, holders, valuation ratios and "
         "recent KAP events. It resolves BIST tickers and refreshes missing or stale datasets "
         "within a bounded wait. The result shows key facts; read detailed rows by evidence path. "
-        "Use it before separate data.market.bist or IstFin calls.",
+        "Use it before separate data.market.bist or KAP calls.",
         request_schema=DossierRequest,
         output=DossierOutput,
         handler=_dossier,

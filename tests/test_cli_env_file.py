@@ -33,7 +33,7 @@ class TestEnvFile(unittest.TestCase):
         cfg = launch.call_args.args[1]
         self.assertEqual(cfg.model_profile, "gpt")
         self.assertEqual(cfg.provider_credentials["OPENAI_API_KEY"], "shell-key")
-        self.assertEqual(cfg.provider_credentials["ISTFIN_API_KEY"], "file-istfin")
+        self.assertNotIn("ISTFIN_API_KEY", cfg.provider_credentials)
 
     def test_missing_file_fails_before_launch(self):
         stderr = io.StringIO()

@@ -72,7 +72,7 @@ _RSS_PROVIDER = "investing_rss"
 
 
 _USER_AGENT = "QuaResearchWiki/1.0"
-_PERIODIC_FAMILIES = ("daily_prices", "financial_statements", "kap_disclosures", "daily_ratios")
+_PERIODIC_FAMILIES = ("daily_prices", "financial_statements")
 type BodyFetcher = Callable[[str], Awaitable[FetchedPage]]
 
 
@@ -812,7 +812,6 @@ async def _refresh_index_members(
 async def run_periodic_bist_fetch(
     worker_db: AsyncEngine,
     *,
-    enable_istfin: bool,
     extra_symbols: Collection[str] = (),
     enqueue_refresh: EnqueueRefresh | None = None,
     refresher: SourceRefresher | None = None,
@@ -821,17 +820,13 @@ async def run_periodic_bist_fetch(
 ) -> PeriodicFetchSummary:
     """Refresh stale sources for XU100 members and additional covered companies."""
     current = now or utc_now()
-    coord = refresher or SourceRefresher(worker_db, enable_istfin=enable_istfin)
+    coord = refresher or SourceRefresher(worker_db, enable_kap=False)
     member_keys, roster_error = await _refresh_index_members(
         worker_db, index_key="XIST:XU100", now=current, fetch_index=fetch_index
     )
 
     subjects = sorted(set(member_keys).union(map(adapters.bist_key, extra_symbols)))
-    enabled_families = [
-        family
-        for family in _PERIODIC_FAMILIES
-        if enable_istfin or SOURCE_PROVIDERS[family] != "istfin"
-    ]
+    enabled_families = _PERIODIC_FAMILIES
     async with worker_db.connect() as conn:
         cov_rows: dict[tuple[str, str], dict[str, Any]] = {}
         if subjects:

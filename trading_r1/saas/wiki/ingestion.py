@@ -381,7 +381,8 @@ async def _plan_observations(
                 and values["published_at"] < current_row["published_at"]
             )
             superseded_source = values["source_revision_id"] in superseded_source_ids
-            if (older_publication or superseded_source) and not is_correction:
+            stale_replay = values["observed_at"] < current_row["observed_at"]
+            if stale_replay or ((older_publication or superseded_source) and not is_correction):
                 continue
             row_id = current_row["id"]
         else:
@@ -391,7 +392,7 @@ async def _plan_observations(
         current_rows[key] = row_values
         changes.observations.append(row_values)
         if batch.coverage.data_family == "daily_prices":
-            changes.invalidations.add(("istfin", "daily_ratios", batch.coverage.subject_key))
+            changes.invalidations.add(("qua", "daily_ratios", batch.coverage.subject_key))
 
 
 def _event_id(item: EventInput) -> UUID:
@@ -430,7 +431,7 @@ def _flag_disclosure(
     for key in subjects:
         if "FR" in disclosure_types or correction:
             changes.invalidations.update(
-                (("borsapy", "financial_statements", key), ("istfin", "daily_ratios", key))
+                (("borsapy", "financial_statements", key), ("qua", "daily_ratios", key))
             )
             changes.dataset_invalidations.update(
                 {(key, "income_statement"), (key, "balance_sheet"), (key, "cash_flow")}

@@ -695,7 +695,6 @@ class RadarEngineTests(unittest.IsolatedAsyncioTestCase):
             decision_checkpoint=None,
             model_profile="gpt",
             reader_profile=None,
-            enable_istfin=False,
             allowed_tools=allowed_tools,
             per_run_timeout_s=5,
             per_run_tool_limit=5,

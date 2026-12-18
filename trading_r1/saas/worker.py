@@ -632,7 +632,6 @@ async def _claim_or_recover(
             decision_checkpoint=sess_row["decision_checkpoint"],
             model_profile=str(profile_snap.get("profile") or config.model_profile),
             reader_profile=profile_snap.get("reader_profile") or config.reader_profile,
-            enable_istfin=bool(profile_snap.get("enable_istfin", config.enable_istfin)),
             allowed_tools=allowed_tools,
             per_run_timeout_s=config.per_run_timeout_s,
             per_run_tool_limit=config.per_run_tool_limit,

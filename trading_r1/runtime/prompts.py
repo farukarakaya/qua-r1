@@ -415,7 +415,7 @@ def build_system_prompt(
         parts.append(
             "## BIST company dossier\n\n"
             "For any BIST stock lookup, load and call `data_market_bist_dossier` first before "
-            "separate `data_market_bist` or IstFin calls. It resolves BIST tickers and returns "
+            "separate `data_market_bist` or KAP calls. It resolves BIST tickers and returns "
             "cached profile, financial statements, cash flow, corporate actions, trailing "
             "dividend yield, holders, valuation ratios, and recent KAP/news in one call. Batch "
             "shortlist dossier calls in parallel, and only call `data_market_bist` for fields "

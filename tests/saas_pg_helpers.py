@@ -86,6 +86,10 @@ class StubResearchEngine:
         req: EngineRunRequest,
         on_event: EventEmit,
     ) -> EngineRunOutcome:
+        if req.question.startswith("[stub:fail]"):
+            return EngineRunOutcome(status="failed", error_code="provider_unavailable")
+        if req.question.startswith("[stub:slow]"):
+            await asyncio.sleep(2)
         on_event("phase", {"label": "planning"})
         on_event(
             "plan",
@@ -177,7 +181,6 @@ class StubResearchEngine:
         ]
         return EngineRunOutcome(
             status="completed",
-            answer_text=answer,
             report_markdown=answer,
             citations=citations,
             data_summary=[
@@ -189,17 +192,15 @@ class StubResearchEngine:
                     "ok": True,
                 }
             ],
-            new_messages=[
+            continuation_messages=[
                 {"role": "user", "content": req.question},
                 {"role": "assistant", "content": answer},
             ],
-            new_evidence=[ev_dict],
+            evidence_records=[ev_dict],
             new_sources=[new_source],
-            checkpoint=None,
             token_usage={"stub-bist-1": {"in": 800, "out": 400, "calls": 1}},
             reported_tokens=1_200,
             model="stub-bist-1",
-            termination="answer",
             elapsed_s=round(self._step_delay_s * 2, 2),
         )
 

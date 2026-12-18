@@ -7,7 +7,6 @@ import unittest
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import timedelta
-from decimal import Decimal
 from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
 
@@ -28,17 +27,17 @@ from trading_r1.saas.db import (
     workspace_tx,
 )
 from trading_r1.saas.models import session_sources
-from trading_r1.saas.wiki import adapters, jobs, models, query
+from trading_r1.saas.wiki import adapters, models, query
 from trading_r1.saas.wiki.ingestion import IngestBatch, IngestionService
 from trading_r1.saas.wiki.service import WikiService
-from trading_r1.tools.data.market import bist_data, istfin
+from trading_r1.tools.data.market import bist_data, kap
 from trading_r1.tools.data.wiki_port import WikiPort, current_wiki_port, wiki_scope
 
 
 class WikiStage1UnitTests(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.registry = catalog_tool_registry(use_istfin=True, use_wiki=True)
+        cls.registry = catalog_tool_registry(use_wiki=True)
 
     def test_full_catalog_taxonomy_includes_pilot_wiki_tools(self) -> None:
         self.assertEqual(classify_issues(self.registry, builtin_skill_registry()), [])
@@ -47,36 +46,25 @@ class WikiStage1UnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(spec)
         self.assertEqual(spec.display_name, name)
 
-    async def test_istfin_news_writes_through_only_with_wiki_scope(self) -> None:
+    async def test_kap_news_writes_through_only_with_wiki_scope(self) -> None:
         port = AsyncMock(spec=WikiPort)
-        port.read_cached_fetch.return_value = None
-        request = istfin.NewsRequest(symbols=["THYAO.IS"], types=["FR"], limit=1)
-        published_at = "2026-10-15T14:00:00+03:00"
-        output = istfin.NewsOutput(
-            items=[
-                istfin.Disclosure(
-                    id=912345,
-                    title="Quarterly filing",
-                    type="FR",
-                    symbols=["THYAO"],
-                    published_at=published_at,
-                    is_update=False,
-                    is_correction=False,
-                )
-            ],
-            coverage=istfin.Coverage(narrowed=False),
+        spec = self.registry.get("data_market_kap_news")
+        request = spec.request_schema(symbols=["THYAO.IS"], types=["FR"], limit=1)
+        row = dict(
+            id=912345,
+            title="Quarterly filing",
+            type="FR",
+            disclosure_class="FR",
+            symbols=["THYAO"],
+            published_at="2026-10-15T14:00:00+03:00",
         )
-        with patch.object(istfin, "fetch_news", side_effect=lambda _: output.model_copy(deep=True)):
+        with patch.object(kap, "fetch_members", return_value=[row]):
             with wiki_scope(port):
-                hosted = await istfin._news(request)
+                hosted = await spec.handler(request)
             self.assertIsNone(current_wiki_port())
-            standalone = await istfin._news(request)
-
+            standalone = await spec.handler(request)
         port.record_tool_fetch.assert_awaited_once_with(
-            "data.market.istfin_news",
-            request.model_dump(mode="json"),
-            hosted.payload,
-            as_of=published_at,
+            "data.market.kap_news", request.model_dump(mode="json"), {"items": [row]}
         )
         self.assertEqual(standalone.payload, hosted.payload)
         self.assertEqual(standalone.provenance, hosted.provenance)
@@ -134,7 +122,6 @@ class WikiStage1PostgresTests(unittest.IsolatedAsyncioTestCase):
             cookie_secure=False,
             dev_auth_enabled=True,
             app_origin="http://testserver",
-            engine_mode="stub",
         )
         dbos_client = DBOSClient(system_database_url=normalize_sqlalchemy_url(cfg.database_url))
         try:
@@ -200,13 +187,41 @@ class WikiStage1PostgresTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(dict(rows.tuples().all()), {"istfin": self.now, "borsapy": None})
 
+    async def test_kap_write_through_excludes_legacy_ratios_and_partial_coverage(self):
+        wiki = WikiService(self.worker)
+        legacy = {"day": "2025-05-07", "values": {"pb": 20, "pe": 99}}
+        async with self.worker.begin() as conn:
+            await IngestionService().ingest_batch(
+                conn, adapters.normalize_istfin_ratios(self.key, [legacy])
+            )
+        await wiki.record_tool_fetch("data.market.kap_news", {}, {"items": [self.filing]})
+        await wiki.record_tool_fetch(
+            "data.market.bist_ratios",
+            {"symbol": self.key},
+            {
+                "symbol": self.key,
+                "rows": [
+                    {"day": "2025-05-06", "values": {"pb": 5}, "inputs": [{"source": "close"}]}
+                ],
+            },
+        )
+        async with self.worker.connect() as conn:
+            _, entity = await query.resolve_entity_key(conn, self.key)
+            view = await query.fetch_dossier_view(conn, entity, {})
+            coverage = await wiki.sources.coverage(conn, self.key)
+            self.assertNotIn("kap_disclosures", coverage)
+            self.assertEqual(coverage["daily_ratios"]["status"], "partial")
+            self.assertIsNotNone(coverage["daily_ratios"]["invalidated_at"])
+        self.assertEqual([r["reporting_basis"] for r in view["key_metrics"]], ["qua_ratio"])
+        self.assertEqual(view["events"][0]["title"], self.filing["title"])
+
     async def test_dossier_reads_and_refreshes_only_its_annual_statement(self) -> None:
         dataset = "income_statement"
         annual = bist_data.BistDataRequest(symbol=self.key, dataset=dataset, financial_group="UFRS")
         quarterly = annual.model_copy(update={"cadence": "quarterly", "periods": 1})
         annual_rows = [{"Item": "Krediler", "2025": 100, "2024": 90, "2023": 80, "2022": 70}]
         quarterly_rows = [{"Item": "Krediler", "2026Q3": 120}]
-        wiki = WikiService(self.worker, enable_istfin=False)
+        wiki = WikiService(self.worker, enable_kap=False)
         async with self.worker.begin() as conn:
             await IngestionService().ingest_batch(
                 conn,
@@ -255,33 +270,6 @@ class WikiStage1PostgresTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(view[dataset], annual_rows)
         self.assertTrue(view["freshness"][dataset]["fresh"])
         self.assertNotIn(dataset, {args[1] for args, _ in refresh.await_args_list})
-
-    async def test_material_list_filing_refreshes_once_when_detail_is_empty(self) -> None:
-        listed = adapters.normalize_istfin_disclosures(
-            self.symbol, [self.filing], checked_at=self.now
-        )
-        async with self.worker.begin() as conn:
-            await IngestionService().ingest_batch(conn, listed)
-        detail = istfin.DisclosureDetail(
-            **self.filing, is_update=False, is_correction=False, content=[], attachments=[]
-        )
-
-        async def call_istfin(load):
-            return await load()
-
-        config = HostedConfig(database_url=self._worker_url, enable_istfin=True)
-        with (
-            # Exclude filings inserted by earlier tests from the job's two-day window.
-            patch.object(jobs, "utc_now", return_value=self.now + timedelta(days=2)),
-            patch.object(istfin, "fetch_disclosure", return_value=detail) as fetch,
-        ):
-            self.assertEqual(
-                await jobs._refresh_material_bodies(config, self.worker, call_istfin), 1
-            )
-            self.assertEqual(
-                await jobs._refresh_material_bodies(config, self.worker, call_istfin), 0
-            )
-        fetch.assert_awaited_once_with(self.filing["id"])
 
     async def test_qua_api_can_read_but_cannot_mutate_wiki_facts(self) -> None:
         async with self.api.begin() as conn:
@@ -434,21 +422,33 @@ class WikiStage1PostgresTests(unittest.IsolatedAsyncioTestCase):
             entity_id = await conn.scalar(
                 sa.select(models.entities.c.id).where(models.entities.c.canonical_key == self.key)
             )
-            obs_rows = (
+            # Observations hold the current value. Supplied revisions retain their own facts.
+            current = (
                 await conn.execute(
                     sa.select(
-                        models.observations.c.id,
                         models.observations.c.value_numeric,
-                        models.observations.c.superseded_by,
-                    )
-                    .where(
+                        models.observations.c.commit_seq,
+                        models.observations.c.source_revision_id,
+                    ).where(
                         models.observations.c.entity_id == entity_id,
                         models.observations.c.metric_key == "revenue",
                     )
-                    .order_by(models.observations.c.commit_seq.asc())
                 )
-            ).all()
-        self.assertEqual([Decimal(row.value_numeric) for row in obs_rows], [100, 80, 100])
-        self.assertEqual(obs_rows[0].superseded_by, obs_rows[1].id)
-        self.assertEqual(obs_rows[1].superseded_by, obs_rows[2].id)
-        self.assertIsNone(obs_rows[2].superseded_by)
+            ).one()
+            ids = [
+                result.source_revision_ids[
+                    next(o.source_key for o in batch.observations if o.metric_key == "revenue")
+                ]
+                for result, batch in ((r1, b1), (r2, b2), (r3, b3))
+            ]
+            revisions = dict(
+                (
+                    await conn.execute(
+                        sa.select(
+                            models.source_revisions.c.id, models.source_revisions.c.raw_payload
+                        ).where(models.source_revisions.c.id.in_(ids))
+                    )
+                ).all()
+            )
+            self.assertEqual([int(revisions[key]["value"]) for key in ids], [100, 80, 100])
+            self.assertEqual(tuple(current), (100, r3.commit_seq, ids[-1]))

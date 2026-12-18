@@ -132,7 +132,7 @@ class IstfinTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r.provenance.as_of, "2025-11-04")
 
     def test_istfin_catalog_does_not_offer_retired_index_tool(self):
-        self.assertIsNone(catalog_tool_registry(use_istfin=True).get("data_market_istfin_index"))
+        self.assertIsNone(catalog_tool_registry().get("data_market_istfin_index"))
 
     async def test_quota_error_does_not_retry_or_echo_server_details(self):
         calls = []
@@ -219,8 +219,9 @@ class IstfinTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(err.exception.code, "istfin_auth")
         self.assertEqual(calls, ["/v1/news"])
 
-    def test_istfin_tools_are_opt_in_in_catalog(self):
-        self.assertIsNone(catalog_tool_registry().get("data_market_istfin_ratios"))
-        self.assertIsNotNone(
-            catalog_tool_registry(use_istfin=True).get("data_market_istfin_ratios")
-        )
+    def test_research_catalog_uses_kap_and_qua_only(self):
+        for wiki in (False, True):
+            registry = catalog_tool_registry(use_wiki=wiki)
+            for name in ("kap_news", "kap_disclosure", "bist_ratios"):
+                self.assertIsNotNone(registry.get("data_market_" + name))
+            self.assertFalse(any("istfin" in name for name in registry.names()))
