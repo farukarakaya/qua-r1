@@ -6,15 +6,17 @@ from __future__ import annotations
 import unittest
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from uuid import uuid4
+
+from sqlalchemy.exc import IntegrityError
 
 from trading_r1.contract.spec import ToolError
 from trading_r1.providers import ModelProfile
 from trading_r1.runtime.sources import cite_source, source_event_revision
 from trading_r1.runtime.tool_events import tool_event_scope
 from trading_r1.saas.engine import EngineRunRequest, HostedResearchEngine
-from trading_r1.saas.wiki import adapters, crawler, ingestion, models
+from trading_r1.saas.wiki import adapters, crawler, ingestion, models, service
 from trading_r1.saas.wiki.freshness import (
     is_coverage_fresh,
     is_coverage_usable,
@@ -198,6 +200,25 @@ class WikiCitationTests(unittest.IsolatedAsyncioTestCase):
 
 
 class WikiAdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_write_through_reports_constraint_without_sql_or_payload(self):
+        original = Exception("sensitive driver message")
+        original.__cause__ = Exception("sensitive details")
+        original.__cause__.constraint_name = "uq_test_dataset"
+        original.__cause__.sqlstate = "23505"
+        failure = IntegrityError("sensitive query", {"token": "sensitive"}, original)
+        wiki = service.WikiService(MagicMock())
+        with (
+            patch.object(service.wiki_query, "upsert_dataset_cache", side_effect=failure),
+            self.assertLogs(service.__name__, level="WARNING") as logs,
+        ):
+            await wiki.record_tool_fetch(
+                "data.market.bist", {"symbol": "AKBNK"}, {"dataset": "isin", "rows": ["sensitive"]}
+            )
+        message = logs.output[0]
+        for field in ("23505", "uq_test_dataset", "XIST:AKBNK", "isin"):
+            self.assertIn(field, message)
+        self.assertNotIn("sensitive", message)
+
     def test_kap_silent_edit_keeps_the_event_and_changes_the_source_revision(self) -> None:
         row = {
             "id": 912345,

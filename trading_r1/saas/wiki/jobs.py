@@ -10,10 +10,12 @@ from collections.abc import Collection
 from contextlib import suppress
 from datetime import datetime
 from functools import partial
-from typing import Any
+from typing import Any, Literal
 
+import sqlalchemy as sa
 from dbos import DBOS, DBOSClient, EnqueueOptions
 from dbos._error import DBOSQueueDeduplicatedError
+from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.pool import NullPool
 
 from trading_r1.saas.config import HostedConfig
@@ -27,7 +29,7 @@ from trading_r1.saas.wiki.crawler import (
 )
 from trading_r1.saas.wiki.deep_dives import (
     CompanyDeepDiveBuilder,
-    DeepDiveBuildResult,
+    DeepDiveDraft,
     DeepDiveMode,
     decide_deep_dive_mode,
 )
@@ -146,28 +148,54 @@ async def _run_catalyst_radar(config: HostedConfig) -> RadarResult:
         await db.dispose()
 
 
+type DeepDiveAction = Literal["full", "delta", "unverified", "verify_only"]
+
+
 async def enqueue_deep_dive(
-    client: DBOSClient,
-    queue: str,
-    *,
-    symbol: str,
-    mode: DeepDiveMode | None = None,
-    dedup_key: str,
+    client: DBOSClient, queue: str, *, symbol: str, action: DeepDiveAction | None = None
 ) -> None:
+    key = adapters.bist_key(symbol)
     options: EnqueueOptions = {
         "workflow_name": DEEP_DIVE_WORKFLOW_NAME,
         "queue_name": queue,
-        "deduplication_id": dedup_key,
+        "deduplication_id": f"deep-dive:{key}",
     }
-    await client.enqueue_async(options, adapters.bist_key(symbol), mode)
+    if action is None:
+        await client.enqueue_async(options, key, None)
+    else:
+        await client.enqueue_async(options, key, action=action)
 
 
-async def _run_deep_dive_build(
-    config: HostedConfig, symbol: str, force_mode: DeepDiveMode | None = None
-) -> DeepDiveBuildResult:
+async def _another_build_running(db: Any, key: str) -> bool:
+    """Include legacy jobs whose deduplication keys also contain a mode and sequence."""
+    workflow_id = DBOS.workflow_id
+    if not workflow_id:
+        return False
+    async with db.connect() as conn:
+        first = await conn.scalar(
+            sa.text(
+                "SELECT workflow_uuid FROM dbos.workflow_status "
+                "WHERE name = :name AND status = 'PENDING' "
+                "AND (deduplication_id = :key OR deduplication_id LIKE :legacy) "
+                "ORDER BY started_at_epoch_ms, created_at, workflow_uuid LIMIT 1"
+            ),
+            {
+                "name": DEEP_DIVE_WORKFLOW_NAME,
+                "key": f"deep-dive:{key}",
+                "legacy": f"deep-dive:{key}:%",
+            },
+        )
+    return first is not None and first != workflow_id
+
+
+async def _run_deep_dive_step(
+    config: HostedConfig, work: str | DeepDiveDraft, action: DeepDiveAction | None = None
+) -> DeepDiveDraft | str:
     db = create_hosted_async_engine(config.effective_worker_url(), poolclass=NullPool)
     try:
-        return await CompanyDeepDiveBuilder(
+        if isinstance(work, str) and await _another_build_running(db, adapters.bist_key(work)):
+            return "skipped"
+        builder = CompanyDeepDiveBuilder(
             db,
             model_profile=config.wiki_deep_dive_model_profile or config.model_profile,
             reader_profile=config.reader_profile,
@@ -175,50 +203,74 @@ async def _run_deep_dive_build(
             allowed_tools=config.allowed_tools,
             provider_credentials=config.provider_credentials,
             full_rebuild_days=config.wiki_deep_dive_full_rebuild_days,
-        ).build(symbol, force_mode=force_mode)
+        )
+        if isinstance(work, DeepDiveDraft):
+            result = await builder.finalize(work)
+        elif action == "verify_only":
+            return await builder.verify_only(work)
+        elif action == "unverified":
+            result = await builder.research(work, force_mode="full", only_unverified=True)
+        else:
+            result = await builder.research(work, force_mode=action)
+        if isinstance(result, DeepDiveDraft):
+            return result
+        if result.status == "failed":
+            raise RuntimeError(result.error or f"Deep-dive build failed for {result.symbol}.")
+        return result.status
     finally:
         await db.dispose()
 
 
+async def _deep_dive_due(
+    db: AsyncEngine, key: str, action: DeepDiveAction | None, now: datetime, full_rebuild_days: int
+) -> bool:
+    if action in ("full", "delta"):
+        return True
+    async with db.connect() as conn:
+        _, entity = await query.resolve_entity_key(conn, key)
+        current = await query.read_active_deep_dive(conn, entity["id"]) if entity else None
+        if action in ("verify_only", "unverified"):
+            return current is not None and not current["verified"]
+        if entity is None or current is None:
+            return True
+        seq = await query.latest_entity_commit_seq(conn, entity["id"])
+        events = await query.read_build_events(
+            conn,
+            entity["id"],
+            after_commit_seq=int(current["as_of_commit_seq"]),
+            through_commit_seq=seq,
+        )
+    mode = decide_deep_dive_mode(current, events, now=now, full_rebuild_days=full_rebuild_days)
+    return mode is not None
+
+
 async def run_deep_dive_sweep(
-    config: HostedConfig, client: DBOSClient | None, as_of: datetime | None = None
+    config: HostedConfig,
+    client: DBOSClient | None,
+    as_of: datetime | None = None,
+    *,
+    action: DeepDiveAction | None = None,
+    symbols: tuple[str, ...] | None = None,
 ) -> int:
-    if not config.wiki_deep_dive_enabled or not config.wiki_deep_dive_symbols or client is None:
+    if symbols is None:
+        if not config.wiki_deep_dive_enabled:
+            return 0
+        symbols = config.wiki_deep_dive_symbols
+    if not symbols or client is None:
         return 0
     now = as_of or utc_now()
     db = create_hosted_async_engine(config.effective_worker_url(), poolclass=NullPool)
     queued = 0
     try:
-        for raw_symbol in config.wiki_deep_dive_symbols:
+        for raw_symbol in symbols:
             key = adapters.bist_key(raw_symbol)
-            async with db.connect() as conn:
-                _, entity = await query.resolve_entity_key(conn, key)
-                if entity is None:
-                    mode: DeepDiveMode | None = "full"
-                    seq = 0
-                else:
-                    entity_id = entity["id"]
-                    current = await query.read_active_deep_dive(conn, entity_id)
-                    seq = await query.latest_entity_commit_seq(conn, entity_id)
-                    after_seq = int(current["as_of_commit_seq"]) if current else 0
-                    new_events = await query.read_build_events(
-                        conn, entity_id, after_commit_seq=after_seq, through_commit_seq=seq
-                    )
-                    mode = decide_deep_dive_mode(
-                        current,
-                        new_events,
-                        now=now,
-                        full_rebuild_days=config.wiki_deep_dive_full_rebuild_days,
-                    )
-            if mode is None:
+            if not await _deep_dive_due(
+                db, key, action, now, config.wiki_deep_dive_full_rebuild_days
+            ):
                 continue
             with suppress(DBOSQueueDeduplicatedError):
                 await enqueue_deep_dive(
-                    client,
-                    config.wiki_deep_dive_queue,
-                    symbol=key,
-                    mode=mode,
-                    dedup_key=f"deep-dive:{key}:{mode}:{seq}",
+                    client, config.wiki_deep_dive_queue, symbol=key, action=action
                 )
                 queued += 1
         return queued
@@ -230,15 +282,23 @@ def register_deep_dive_workflows(
     config: HostedConfig, client: DBOSClient | None = None
 ) -> tuple[Any, Any]:
     @DBOS.step(name="qua_wiki_run_deep_dive_build", retries_allowed=True)
-    def run_build_step(symbol: str, force_mode: DeepDiveMode | None = None) -> str:
-        result = asyncio.run(_run_deep_dive_build(config, symbol, force_mode))
-        if result.status == "failed":
-            raise RuntimeError(result.error or f"Deep-dive build failed for {symbol}.")
-        return result.status
+    def run_build_step(symbol: str, action: DeepDiveAction | None = None) -> DeepDiveDraft | str:
+        return asyncio.run(_run_deep_dive_step(config, symbol, action))
+
+    @DBOS.step(name="qua_wiki_finalize_deep_dive", retries_allowed=True)
+    def finalize_step(draft: DeepDiveDraft) -> str:
+        result = asyncio.run(_run_deep_dive_step(config, draft))
+        assert isinstance(result, str)
+        return result
 
     @DBOS.workflow(name=DEEP_DIVE_WORKFLOW_NAME)
-    def deep_dive_build_workflow(symbol: str, force_mode: DeepDiveMode | None = None) -> str:
-        return run_build_step(symbol, force_mode)
+    def deep_dive_build_workflow(
+        symbol: str, force_mode: DeepDiveMode | None = None, action: DeepDiveAction | None = None
+    ) -> str:
+        # Re-evaluate legacy sweep modes. Only explicit operator actions force work.
+        del force_mode
+        result = run_build_step(symbol, action)
+        return finalize_step(result) if isinstance(result, DeepDiveDraft) else result
 
     @DBOS.step(name="qua_wiki_run_deep_dive_sweep", retries_allowed=True)
     def run_sweep_step(scheduled_time: datetime | None = None) -> int:

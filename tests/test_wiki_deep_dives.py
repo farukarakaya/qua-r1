@@ -13,6 +13,8 @@ from uuid import uuid4
 
 from trading_r1.assembly import build_run_registry, builtin_skill_registry, catalog_tool_registry
 from trading_r1.cli import saas
+from trading_r1.providers import ModelProfile
+from trading_r1.providers.base import AssistantTurn
 from trading_r1.runtime.dispatch import dispatch
 from trading_r1.runtime.prompts import build_system_prompt
 from trading_r1.runtime.skill_registry import SkillSessionState
@@ -132,6 +134,100 @@ class WikiDeepDiveTests(unittest.IsolatedAsyncioTestCase):
         }
         self.assertEqual(deep_dives.decide_deep_dive_mode(stale_full, [], now=NOW), "full")
 
+    async def test_normalize_cached_period_without_guessing_ambiguous_fiscal_years(self):
+        conn = MagicMock()
+        rows = MagicMock()
+        conn.execute = AsyncMock(return_value=rows)
+        for stored, expected in (
+            ("2026Q3 (9M2026)", "2026Q3"),
+            ("9M2026 consolidated, FY2025 comparative", "2026Q3"),
+            ("Q2 2025", "2025Q2"),
+            ("FY2025", "2025FY"),
+            ("FY2026/27", "FY2026/27"),
+            (None, None),
+        ):
+            rows.mappings.return_value.first.return_value = {"as_of_period": stored}
+            row = await deep_dives.query.read_active_deep_dive(conn, uuid4())
+            self.assertEqual(row["as_of_period"], expected)
+
+    def test_markdown_preserves_narrative_and_rejects_cut_off_reports(self):
+        report = """## as_of_period
+**2026Q3** (consolidated interim period, previously FY2025)
+## change_summary
+Updated credit costs.
+## business_and_moat
+Management called demand "strong".
+### Pricing
+| Segment | Margin |
+| --- | --- |
+| Retail | 4% |
+## multi_year_history
+Growth [12] over three years.
+## earnings_quality_and_payout
+Credit costs declined.
+## structural_bear_case
+Deposit competition.
+## watch_triggers
+- 2027-01-31 | Margin rises | Margin falls
+
+*Data gaps: no separate margin guidance.*
+## end
+## References
+[12] Filing"""
+        period, sections, _ = deep_dives.parse_deep_dive_payload(report, [], now=NOW)
+        self.assertEqual(period, "2026Q3")
+        self.assertIn('"strong".\n### Pricing', sections["business_and_moat"])
+        self.assertIn("| Retail | 4% |", sections["business_and_moat"])
+        self.assertEqual(sections["multi_year_history"], "Growth over three years.")
+        self.assertIn("Data gaps:", sections["structural_bear_case"])
+        self.assertEqual(
+            sections["watch_triggers"],
+            [{"expected_date": "2027-01-31", "confirm": "Margin rises", "break": "Margin falls"}],
+        )
+        self.assertEqual(sections["changelog"][0]["summary"], "Updated credit costs.")
+        for invalid in (
+            report.split("## end")[0],
+            report.replace("## multi_year_history", "## business_and_moat"),
+            report.replace(" | Margin falls", ""),
+        ):
+            with self.assertRaises(ValueError):
+                deep_dives.parse_deep_dive_payload(invalid, [], now=NOW)
+
+    async def test_legacy_json_repaired_locally_without_rewriting_prose(self):
+        sections = dict.fromkeys(deep_dives.SECTION_KEYS, "Literal ,} and ,] in prose.")
+        raw = json.dumps(sections).replace("in prose.", "in\nprose.")[:-1] + ",}"
+        draft = deep_dives.DeepDiveDraft(
+            symbol="XIST:GWIND",
+            entity_id=uuid4(),
+            mode="full",
+            as_of_commit_seq=1,
+            now=NOW,
+            previous=None,
+            text=raw,
+            citations=[],
+            model="test",
+            verified=True,
+            notes="",
+            diagnostics="",
+        )
+        builder = deep_dives.CompanyDeepDiveBuilder(_FakeEngine())
+        with (
+            patch.object(builder, "_repair") as repair,
+            patch.object(
+                deep_dives.query,
+                "write_company_deep_dive",
+                return_value={"version": 1, "as_of_commit_seq": 1},
+            ) as write,
+            self.assertLogs(deep_dives.__name__, level="INFO") as logs,
+        ):
+            result = await builder.finalize(draft)
+        self.assertEqual(result.status, "built")
+        repair.assert_not_awaited()
+        saved = write.await_args.kwargs
+        self.assertTrue(saved["verified"])
+        self.assertEqual(saved["sections"]["business_and_moat"], "Literal ,} and ,] in\nprose.")
+        self.assertIn("persisted for XIST:GWIND", logs.output[-1])
+
     def test_parse_deep_dive_payload_full_and_delta_merge(self) -> None:
         full_json = json.dumps(
             {
@@ -197,6 +293,11 @@ class WikiDeepDiveTests(unittest.IsolatedAsyncioTestCase):
                 "https://www.kap.org.tr/tr/Bildirim/200",
             },
         )
+
+        with self.assertRaisesRegex(ValueError, "no section updates"):
+            deep_dives.parse_deep_dive_payload(
+                '{"sections": {}}', [], previous={"sections": sections}, build_mode="delta", now=NOW
+            )
 
         with self.assertRaisesRegex(ValueError, "missing non-empty section"):
             deep_dives.parse_deep_dive_payload(
@@ -327,6 +428,164 @@ class WikiDeepDiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("## Business and Moat\n14 CNG plants", out.text)
         self.assertNotIn("sections={", out.text)
 
+    async def test_verification_reports_provider_codes_without_the_response_body(self):
+        builder = deep_dives.CompanyDeepDiveBuilder(_FakeEngine())
+        error = RuntimeError("sensitive response")
+        error.status_code = 400
+        error.code = "3051"
+        provider = MagicMock()
+        provider.generate = AsyncMock(side_effect=[error, AssistantTurn(content="")])
+        with (
+            patch.object(
+                deep_dives, "get_profile", return_value=ModelProfile(name="test", model="test")
+            ),
+            patch.object(deep_dives, "provider_for", return_value=provider),
+        ):
+            self.assertEqual(
+                await builder._review("XIST:OBAMS", "2026Q3", {}, "evidence"),
+                "error_RuntimeError_http_400_code_3051",
+            )
+            self.assertEqual(
+                await builder._review("XIST:OBAMS", "2026Q3", {}, "evidence"), "empty_reply"
+            )
+
+    async def test_verify_only_requires_evidence_and_updates_the_reviewed_version(self):
+        runner = AsyncMock()
+        builder = deep_dives.CompanyDeepDiveBuilder(_FakeEngine(), runner=runner)
+        entity_id, dossier_id = uuid4(), uuid4()
+        current = {
+            "id": str(dossier_id),
+            "verified": False,
+            "version": 3,
+            "as_of_commit_seq": 8,
+            "sections": {"business_and_moat": "Revenue was 80 TRY."},
+            "as_of_period": "2026Q3",
+            "sources": [],
+        }
+        provider = MagicMock()
+        provider.generate = AsyncMock(
+            side_effect=[
+                AssistantTurn(content="INSUFFICIENT_EVIDENCE"),
+                AssistantTurn(content="VERIFIED", finish_reason="length"),
+                AssistantTurn(content="VERIFIED"),
+                AssistantTurn(content="VERIFIED"),
+            ]
+        )
+        with (
+            patch.object(
+                deep_dives.query,
+                "resolve_entity_key",
+                return_value=("XIST:AKBNK", {"id": entity_id}),
+            ),
+            patch.object(deep_dives.query, "read_active_deep_dive", return_value=current),
+            patch.object(deep_dives.query, "deep_dive_evidence", return_value=[]) as facts,
+            patch.object(
+                deep_dives.query, "mark_deep_dive_verified", side_effect=[False, True]
+            ) as mark,
+            patch.object(
+                deep_dives, "get_profile", return_value=ModelProfile(name="test", model="test")
+            ),
+            patch.object(deep_dives, "provider_for", return_value=provider),
+        ):
+            self.assertEqual(await builder.verify_only("AKBNK"), "no_evidence")
+            facts.assert_awaited_once()
+            self.assertEqual(facts.await_args.args[1:], (entity_id, 8, []))
+            provider.generate.assert_not_awaited()
+            facts.return_value = [
+                {"metric_key": "revenue", "value_numeric": "80", "currency": "TRY"}
+            ]
+            self.assertEqual(await builder.verify_only("AKBNK"), "insufficient_evidence")
+            self.assertEqual(await builder.verify_only("AKBNK"), "finish_length")
+            mark.assert_not_awaited()
+            self.assertEqual(await builder.verify_only("AKBNK"), "superseded")
+            self.assertEqual(await builder.verify_only("AKBNK"), "verified")
+            self.assertEqual(mark.await_args.args[1], dossier_id)
+            self.assertIsNone(provider.generate.await_args.kwargs["tools"])
+            runner.assert_not_awaited()
+
+    async def test_background_action_rechecks_verification_and_preserves_forced_mode(self):
+        db = _FakeEngine()
+        db.dispose = AsyncMock()
+        cfg = HostedConfig()
+        with (
+            patch.object(jobs, "create_hosted_async_engine", return_value=db),
+            patch.object(
+                jobs.query, "resolve_entity_key", return_value=("XIST:KCAER", {"id": uuid4()})
+            ),
+            patch.object(jobs.query, "read_active_deep_dive", return_value={"verified": True}),
+            patch.object(jobs.query, "latest_entity_commit_seq") as seq,
+            patch.object(
+                jobs.CompanyDeepDiveBuilder, "verify_only", return_value="mismatch"
+            ) as verify,
+        ):
+            self.assertEqual(await jobs._run_deep_dive_step(cfg, "KCAER", "unverified"), "skipped")
+            seq.assert_not_awaited()
+            self.assertEqual(
+                await jobs._run_deep_dive_step(cfg, "KCAER", "verify_only"), "mismatch"
+            )
+            verify.assert_awaited_once_with("KCAER")
+            with patch.object(
+                jobs.CompanyDeepDiveBuilder,
+                "research",
+                return_value=deep_dives.DeepDiveBuildResult(symbol="XIST:KCAER", status="skipped"),
+            ) as research:
+                await jobs._run_deep_dive_step(cfg, "KCAER", "full")
+                research.assert_awaited_once_with("KCAER", force_mode="full")
+
+    async def test_scheduled_build_skips_legacy_overlap_before_research(self):
+        db = MagicMock()
+        db.dispose = AsyncMock()
+        conn = db.connect.return_value.__aenter__.return_value
+        conn.scalar = AsyncMock(return_value="earlier-job")
+        with (
+            patch.object(jobs, "create_hosted_async_engine", return_value=db),
+            patch.object(jobs, "DBOS", workflow_id="later-job"),
+            patch.object(jobs.CompanyDeepDiveBuilder, "research") as research,
+        ):
+            self.assertEqual(await jobs._run_deep_dive_step(HostedConfig(), "AKBNK.IS"), "skipped")
+            self.assertEqual(conn.scalar.await_args.args[1]["legacy"], "deep-dive:XIST:AKBNK:%")
+            research.assert_not_awaited()
+
+    async def test_invalid_verifier_rewrite_preserves_original_without_model_repair(self):
+        original = json.dumps(
+            {
+                "as_of_period": "9M2026 (reported in TRY)",
+                "sections": dict.fromkeys(deep_dives.SECTION_KEYS, "Original research."),
+            }
+        )
+        runner = AsyncMock(
+            return_value={
+                "original_draft": original,
+                "text": "I need to run final verification calculations.",
+                "verification": "revised",
+                "verified": True,
+            }
+        )
+        builder = deep_dives.CompanyDeepDiveBuilder(_FakeEngine(), runner=runner, now=NOW)
+        with (
+            patch.object(
+                deep_dives.query, "resolve_entity_key", return_value=("XIST:GESAN", {"id": uuid4()})
+            ),
+            patch.object(deep_dives.query, "read_active_deep_dive", return_value=None),
+            patch.object(deep_dives.query, "latest_entity_commit_seq", return_value=1),
+            patch.object(deep_dives.query, "read_build_events", return_value=[]),
+            patch.object(
+                deep_dives.query,
+                "write_company_deep_dive",
+                return_value={"version": 1, "as_of_commit_seq": 1},
+            ) as write,
+            patch.object(builder, "_repair") as repair,
+            self.assertLogs(deep_dives.__name__, level="INFO") as logs,
+        ):
+            result = await builder.build("GESAN")
+        self.assertEqual(result.status, "built")
+        repair.assert_not_awaited()
+        self.assertIn("invalid_rewrite", str(logs.output))
+        saved = write.await_args.kwargs
+        self.assertFalse(saved["verified"])
+        self.assertEqual(saved["as_of_period"], "2026Q3")
+        self.assertEqual(saved["sections"]["multi_year_history"], "Original research.")
+
     async def test_builder_runs_full_with_verify_and_skips_when_current(self) -> None:
         entity_id = uuid4()
         entity = {"id": entity_id, "canonical_key": "XIST:ENKAI", "name": "ENKA"}
@@ -334,6 +593,7 @@ class WikiDeepDiveTests(unittest.IsolatedAsyncioTestCase):
 
         async def fake_runner(prompt, **kwargs):
             seen_verify.append(kwargs["config"].verify.enabled)
+            self.assertEqual(kwargs["config"].generation.max_tokens, 32_768)
             return {
                 "text": json.dumps(
                     {
@@ -477,6 +737,93 @@ class WikiDeepDiveTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DeepDiveCliTests(unittest.TestCase):
+    def test_dbos_retries_only_finalization_when_repair_fails(self):
+        def step(*, name, retries_allowed):
+            def wrap(fn):
+                def run(*args):
+                    try:
+                        return fn(*args)
+                    except RuntimeError:
+                        if not retries_allowed:
+                            raise
+                        return fn(*args)
+
+                return run
+
+            return wrap
+
+        text = '{"sections":{"business_and_moat":"Deposits'
+        runner = AsyncMock(
+            return_value={
+                "text": text,
+                "evidence": [{"output": "Reported credit costs"}],
+                "termination": "length",
+                "usage": {"analyst": {"completion": 8192}},
+                "verified": True,
+                "citations": [{"title": "Filing", "url": "https://example.org/report.pdf"}],
+            }
+        )
+        db = _FakeEngine()
+        db.dispose = AsyncMock()
+        builder = deep_dives.CompanyDeepDiveBuilder(db, runner=runner, now=NOW)
+        profile = ModelProfile(name="analyst", model="test", output_limit=8192)
+        provider = MagicMock()
+        repaired = json.dumps({"sections": dict.fromkeys(deep_dives.SECTION_KEYS, "Deposits")})
+        provider.generate = AsyncMock(
+            side_effect=[
+                AssistantTurn(content='{"sections":{}}'),
+                AssistantTurn(content=repaired),
+                AssistantTurn(content="VERIFIED"),
+            ]
+        )
+        with (
+            patch.object(jobs.DBOS, "step", step),
+            patch.object(jobs.DBOS, "workflow", lambda **kw: lambda fn: fn),
+            patch.object(jobs, "create_hosted_async_engine", return_value=db),
+            patch.object(jobs, "CompanyDeepDiveBuilder", return_value=builder),
+            patch.object(deep_dives, "get_profile", return_value=profile),
+            patch.object(deep_dives, "provider_for", return_value=provider),
+            patch.object(
+                deep_dives.query, "resolve_entity_key", return_value=("XIST:AKBNK", {"id": uuid4()})
+            ),
+            patch.object(deep_dives.query, "read_active_deep_dive", return_value=None),
+            patch.object(deep_dives.query, "latest_entity_commit_seq", return_value=42),
+            patch.object(deep_dives.query, "read_build_events", return_value=[]),
+            patch.object(
+                deep_dives.query,
+                "write_company_deep_dive",
+                return_value={"version": 1, "as_of_commit_seq": 42},
+            ) as write,
+            self.assertLogs(deep_dives.__name__, level="INFO") as logs,
+        ):
+            workflow, _ = jobs.register_deep_dive_workflows(
+                HostedConfig(database_url="postgresql://localhost/test")
+            )
+            self.assertEqual(workflow("AKBNK"), "built")
+
+        runner.assert_awaited_once()
+        self.assertEqual(runner.await_args.kwargs["config"].generation.max_tokens, 8192)
+        self.assertEqual(provider.generate.await_count, 3)
+        for call in provider.generate.await_args_list:
+            self.assertIsNone(call.kwargs["tools"])
+            self.assertEqual(call.kwargs["max_tokens"], 8192)
+            self.assertIn("Reported credit costs", call.args[0][-1]["content"])
+        for call in provider.generate.await_args_list[:2]:
+            self.assertIn(text, call.args[0][-1]["content"])
+        write.assert_awaited_once()
+        saved = write.await_args.kwargs
+        self.assertTrue(saved["verified"])
+        self.assertIn("Dossier:", provider.generate.await_args.args[0][-1]["content"])
+        self.assertEqual(saved["as_of_commit_seq"], 42)
+        self.assertEqual(saved["sources"][0]["title"], "Filing")
+        self.assertIn(f"termination=length output_chars={len(text)}", logs.output[0])
+        self.assertIn("8192", logs.output[0])
+        self.assertIn("termination=length", logs.output[1])
+        self.assertNotIn("Deposits", str(logs.output))
+        self.assertIn("model repair validated for XIST:AKBNK", logs.output[-3])
+        self.assertIn("outcome=verified", logs.output[-2])
+        self.assertIn("persisted for XIST:AKBNK", logs.output[-1])
+
     def test_sweep_queues_due_builds_and_counts_only_new_jobs(self):
         cfg = HostedConfig(
             database_url="postgresql://localhost/test",
@@ -508,22 +855,74 @@ class DeepDiveCliTests(unittest.TestCase):
         ):
             self.assertEqual(saas.main(["deep-dive", "--sweep"]), 0)
         calls = client.enqueue_async.await_args_list
-        self.assertEqual(
-            [c.args[1:] for c in calls], [("XIST:ENKAI", "full"), ("XIST:THYAO", "full")]
-        )
+        self.assertEqual([c.args[1:] for c in calls], [("XIST:ENKAI", None), ("XIST:THYAO", None)])
         self.assertEqual(calls[1].args[0]["queue_name"], "custom")
-        self.assertEqual(calls[1].args[0]["deduplication_id"], "deep-dive:XIST:THYAO:full:0")
+        self.assertEqual(calls[1].args[0]["deduplication_id"], "deep-dive:XIST:THYAO")
         self.assertIn("checked=3 queued=1", output.getvalue())
         client.destroy.assert_called_once()
         db.dispose.assert_awaited_once()
+
+    def test_background_commands_select_symbols_and_share_deduplication_keys(self):
+        cfg = HostedConfig(
+            database_url="postgresql://localhost/test",
+            wiki_deep_dive_enabled=True,
+            wiki_deep_dive_symbols=("GESAN", "KCAER", "OBAMS"),
+        )
+        for args, action, expected in (
+            (["--sweep", "--full"], "full", ["GESAN", "KCAER", "OBAMS"]),
+            (["--sweep", "--unverified"], "unverified", ["KCAER"]),
+            (["--sweep", "--verify-only"], "verify_only", ["KCAER"]),
+            (
+                ["--enqueue", "--full", "KCAER.IS", "XIST:KCAER", "TCELL"],
+                "full",
+                ["KCAER", "TCELL"],
+            ),
+        ):
+            client = MagicMock(enqueue_async=AsyncMock())
+            db = _FakeEngine()
+            db.dispose = AsyncMock()
+            with (
+                self.subTest(args=args),
+                patch.object(saas, "load_env_map", return_value={}),
+                patch.object(HostedConfig, "from_env", return_value=cfg),
+                patch.object(jobs, "DBOSClient", return_value=client),
+                patch.object(jobs, "create_hosted_async_engine", return_value=db),
+                patch.object(
+                    jobs.query,
+                    "resolve_entity_key",
+                    side_effect=[
+                        ("GESAN", {"id": uuid4()}),
+                        ("KCAER", {"id": uuid4()}),
+                        ("OBAMS", None),
+                    ],
+                ),
+                patch.object(
+                    jobs.query,
+                    "read_active_deep_dive",
+                    side_effect=[{"verified": True}, {"verified": False}],
+                ),
+                redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(saas.main(["deep-dive", *args]), 0)
+                calls = client.enqueue_async.await_args_list
+                self.assertEqual([call.args[1] for call in calls], ["XIST:" + s for s in expected])
+                for call in calls:
+                    options, key = call.args
+                    self.assertEqual(call.kwargs["action"], action)
+                    self.assertEqual(options["queue_name"], cfg.wiki_deep_dive_queue)
+                    self.assertEqual(options["deduplication_id"], f"deep-dive:{key}")
 
     def test_sweep_and_manual_build_arguments_are_exclusive(self):
         for args in (
             [],
             ["--sweep", "ENKAI"],
             ["--sweep", "--profile", "gpt"],
-            ["--sweep", "--full"],
+            ["--enqueue"],
+            ["--enqueue", "--sweep"],
+            ["--enqueue", "--profile", "gpt", "GESAN"],
+            ["--unverified", "KCAER"],
             ["--sweep", "--delta"],
+            ["--verify-only", "--full", "AKBNK"],
         ):
             with (
                 self.subTest(args=args),

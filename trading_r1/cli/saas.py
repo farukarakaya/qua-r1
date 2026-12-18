@@ -119,27 +119,39 @@ def _cmd_deep_dive(args: argparse.Namespace, cfg: HostedConfig) -> int:
     if not url:
         print("Error: QUA_SAAS_DATABASE_URL is required.", file=sys.stderr)
         return 2
-    if args.sweep:
-        if not cfg.wiki_deep_dive_enabled or not cfg.wiki_deep_dive_symbols:
+    force_mode = "full" if args.full else ("delta" if args.delta else None)
+    if args.sweep or args.enqueue:
+        if args.sweep and (not cfg.wiki_deep_dive_enabled or not cfg.wiki_deep_dive_symbols):
             print(
                 "Error: enable wiki_deep_dive_enabled and set wiki_deep_dive_symbols.",
                 file=sys.stderr,
             )
             return 2
+        symbols = None
+        if args.enqueue:
+            try:
+                symbols = HostedConfig.normalize_deep_dive_symbols(tuple(args.symbols))
+            except ValueError as exc:
+                print(f"Invalid deep-dive symbol: {exc}", file=sys.stderr)
+                return 2
+        action = force_mode
+        if args.verify_only:
+            action = "verify_only"
+        elif args.unverified:
+            action = "unverified"
         client = create_wiki_client(cfg)
         try:
-            queued = asyncio.run(run_deep_dive_sweep(cfg, client))
+            queued = asyncio.run(run_deep_dive_sweep(cfg, client, action=action, symbols=symbols))
         finally:
             client.destroy()
-        print(f"Deep-dive sweep: checked={len(cfg.wiki_deep_dive_symbols)} queued={queued}")
+        checked = len(symbols if symbols is not None else cfg.wiki_deep_dive_symbols)
+        print(f"Deep-dive sweep: checked={checked} queued={queued}")
         return 0
 
     from sqlalchemy.pool import NullPool
 
     from trading_r1.saas.db import create_hosted_async_engine
     from trading_r1.saas.wiki.deep_dives import CompanyDeepDiveBuilder
-
-    force_mode = "full" if args.full else ("delta" if args.delta else None)
 
     async def _run() -> int:
         db = create_hosted_async_engine(url, poolclass=NullPool)
@@ -154,6 +166,12 @@ def _cmd_deep_dive(args: argparse.Namespace, cfg: HostedConfig) -> int:
             )
             failed = 0
             for sym in args.symbols:
+                if args.verify_only:
+                    outcome = await builder.verify_only(sym)
+                    print(f"{sym} verification={outcome}")
+                    if outcome not in ("verified", "already_verified"):
+                        failed += 1
+                    continue
                 res = await builder.build(sym, force_mode=force_mode)
                 print(
                     f"{res.symbol}: status={res.status} mode={res.mode} "
@@ -214,9 +232,21 @@ def main(argv: list[str]) -> int:
         "deep-dive", help="Build or delta-update cached structural BIST deep dives"
     )
     p_dd.add_argument("symbols", nargs="*", help="One or more BIST symbols, e.g. ENKAI NTGAZ")
+    target = p_dd.add_mutually_exclusive_group()
+    target.add_argument(
+        "--sweep", action="store_true", help="Queue configured symbols, due builds by default"
+    )
+    target.add_argument("--enqueue", action="store_true", help="Queue the named symbols and exit")
     mode_grp = p_dd.add_mutually_exclusive_group()
     mode_grp.add_argument(
-        "--sweep", action="store_true", help="Queue due builds for configured symbols and exit"
+        "--unverified",
+        action="store_true",
+        help="With --sweep, fully rebuild only existing unverified dossiers",
+    )
+    mode_grp.add_argument(
+        "--verify-only",
+        action="store_true",
+        help="Check saved dossiers against retained evidence without rebuilding",
     )
     mode_grp.add_argument("--full", action="store_true", help="Force a clean-slate full rebuild")
     mode_grp.add_argument("--delta", action="store_true", help="Force an incremental delta update")
@@ -224,8 +254,12 @@ def main(argv: list[str]) -> int:
 
     args = ap.parse_args(argv)
     if args.command == "deep-dive":
-        if args.sweep and (args.symbols or args.profile is not None):
-            p_dd.error("--sweep cannot be combined with symbols or --profile")
+        if args.sweep and (args.symbols or args.delta):
+            p_dd.error("--sweep cannot be combined with symbols or --delta")
+        if args.unverified and not args.sweep:
+            p_dd.error("--unverified requires --sweep")
+        if (args.sweep or args.enqueue) and args.profile is not None:
+            p_dd.error("background jobs use the worker profile and cannot take --profile")
         if not args.sweep and not args.symbols:
             p_dd.error("provide at least one symbol or use --sweep")
     try:

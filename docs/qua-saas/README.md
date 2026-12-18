@@ -12,6 +12,40 @@ Launch an invite-only web workspace for small BIST research teams. An analyst as
 Historical Stock Wiki references include the [design](stock-wiki-design.md),
 [technical spec](stock-wiki-spec.md), and [architecture diagram](stock-wiki-architecture.html).
 
+## Background deep dives
+
+Start a worker with the updated code before queuing jobs. These commands return after enqueueing. The worker uses its configured model and `wiki_deep_dive_concurrency`.
+
+```sh
+# Queue all configured symbols for full rebuilds
+uv run trading-r1 saas deep-dive --sweep --full
+
+# Fully rebuild only existing unverified dossiers
+uv run trading-r1 saas deep-dive --sweep --unverified
+
+# Check only existing unverified dossiers using saved evidence
+uv run trading-r1 saas deep-dive --sweep --verify-only
+
+# Queue selected symbols for full rebuilds
+uv run trading-r1 saas deep-dive --enqueue --full GESAN KCAER OBAMS
+```
+
+Use `--sweep` alone for the normal schedule rules. Sweeps require `wiki_deep_dive_enabled` and a configured symbol list. Use `--enqueue` with named symbols for automatic mode, `--full`, `--delta`, or `--verify-only`.
+
+All background actions share one queue key per company. An existing job keeps its place and action. The queued count includes only newly accepted jobs. The worker rechecks verification status before starting an unverified-only rebuild.
+
+## Foreground deep-dive verification
+
+To check active dossiers using stored observations and source excerpts, run
+
+```sh
+uv run trading-r1 saas deep-dive --verify-only AKBNK THYAO
+```
+
+The command uses the deep-dive model without research tools. It skips verified versions and updates only the verification flag on the version reviewed. Missing evidence, a mismatch, or a newer version leaves the dossier unchanged. The command exits with a nonzero status if any requested dossier remains unchecked or fails review.
+
+Without `--enqueue` or `--sweep`, named builds run in the foreground. Manual `--full` and `--delta` builds still force the requested mode.
+
 ## 1. Pilot experience and scope
 
 The first pilot should answer whether teams return to Qua to produce and share source-backed company briefs. Recruit two or three teams that already do this work. Use a narrow source catalog and collect feedback on citation relevance, missing coverage, and how much editing analysts still do. Provision pilot workspaces through an operator and let workspace owners invite members.

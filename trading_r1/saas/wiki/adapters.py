@@ -100,6 +100,19 @@ def fold_tr(text: str) -> str:
     return " ".join(text.replace("İ", "i").replace("I", "ı").lower().split())
 
 
+def normalize_dossier_period(value: str) -> str:
+    """Recognize a leading fiscal period without picking up dates from surrounding prose."""
+    text = value.strip().strip("*`").upper()
+    match = re.match(r"^(\d{4})[ -]?(Q[1-4]|FY)\b", text)
+    if match:
+        return "".join(match.groups())
+    match = re.match(r"^(Q[1-4]|[369]M|12M|FY)[ -]?(\d{4})\b(?!/)", text)
+    if match:
+        label, year = match.groups()
+        return year + {"3M": "Q1", "6M": "Q2", "9M": "Q3", "12M": "FY"}.get(label, label)
+    return value.strip()
+
+
 def bist_key(symbol: str) -> str:
     symbol = symbol.strip().upper()
     ticker = bist.bist_ticker(symbol) or symbol

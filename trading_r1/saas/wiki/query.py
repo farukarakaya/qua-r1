@@ -20,7 +20,12 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 from trading_r1.saas.db import utc_now
 from trading_r1.saas.wiki import models as db
-from trading_r1.saas.wiki.adapters import bist_key, fold_tr, resolve_bist_reporting_group
+from trading_r1.saas.wiki.adapters import (
+    bist_key,
+    fold_tr,
+    normalize_dossier_period,
+    resolve_bist_reporting_group,
+)
 from trading_r1.tools.data.market.bist_data import BistDataRequest
 
 type Row = dict[str, Any]
@@ -557,7 +562,56 @@ async def read_active_deep_dive(conn: AsyncConnection, entity_id: UUID) -> Row |
         .mappings()
         .first()
     )
-    return json_row(row) if row is not None else None
+    if row is None:
+        return None
+    dossier = json_row(row)
+    if period := dossier.get("as_of_period"):
+        dossier["as_of_period"] = normalize_dossier_period(period)
+    return dossier
+
+
+async def deep_dive_evidence(
+    conn: AsyncConnection, entity_id: UUID, through_seq: int, sources: list[Row]
+) -> list[Row]:
+    """Use saved facts from the covered period and excerpts from pinned source revisions."""
+    obs = db.observations.c
+    rows = await conn.execute(
+        sa.select(
+            obs.metric_key,
+            obs.period_type,
+            obs.period_start,
+            obs.period_end,
+            obs.reporting_basis,
+            obs.value_numeric,
+            obs.unit,
+            obs.currency,
+            obs.source_revision_id,
+        )
+        .where(
+            obs.entity_id == entity_id,
+            obs.commit_seq <= through_seq,
+            obs.status == "available",
+        )
+        .order_by(obs.period_end.desc(), obs.metric_key)
+        .limit(500)
+    )
+    ids = [str(s["source_revision_id"]) for s in sources if s.get("source_revision_id")]
+    revisions = await fetch_source_revisions_by_ids(conn, ids)
+    return [r for r in revisions if r.get("excerpt")] + [json_row(r) for r in rows.mappings()]
+
+
+async def mark_deep_dive_verified(conn: AsyncConnection, dossier_id: UUID) -> bool:
+    """Never transfer a review to a newer version published during verification."""
+    table = db.company_deep_dives
+    return (
+        await conn.scalar(
+            table.update()
+            .where(table.c.id == dossier_id, table.c.superseded_by.is_(None))
+            .values(verified=True)
+            .returning(table.c.id)
+        )
+        is not None
+    )
 
 
 async def latest_entity_commit_seq(conn: AsyncConnection, entity_id: UUID) -> int:

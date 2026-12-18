@@ -326,6 +326,20 @@ class WikiService(WikiPort):
         except Exception as exc:
             if raise_on_error:
                 raise
+            if isinstance(exc, sa.exc.IntegrityError):
+                # asyncpg wraps the server error. Psycopg exposes the same fields via diag.
+                original = exc.orig
+                detail = getattr(original, "diag", None) or original.__cause__ or original
+                _LOG.warning(
+                    "Wiki write-through failed for %s (IntegrityError) key=%r dataset=%r "
+                    "sqlstate=%s constraint=%r",
+                    tool_name,
+                    key,
+                    dataset,
+                    getattr(original, "sqlstate", None) or getattr(detail, "sqlstate", None),
+                    getattr(detail, "constraint_name", None),
+                )
+                return
             _LOG.warning("Wiki write-through failed for %s (%s)", tool_name, type(exc).__name__)
 
     @staticmethod

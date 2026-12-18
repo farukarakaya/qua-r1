@@ -11,6 +11,7 @@ import dataclasses
 import logging
 import threading
 import time
+import warnings
 from collections import deque
 from dataclasses import dataclass
 from datetime import timedelta
@@ -1157,6 +1158,12 @@ def _init_dbos(
     return instance
 
 
+def _filter_pdf_font_warning(record: logging.LogRecord) -> bool:
+    return record.getMessage() != (
+        "Could not get FontBBox from font descriptor because None cannot be parsed as 4 floats"
+    )
+
+
 def start_worker(
     config: HostedConfig,
     *,
@@ -1166,6 +1173,17 @@ def start_worker(
 ) -> DBOS:
     """Initialize DBOS, register workflow and partitioned queue, and launch the worker."""
     global _RECONCILER
+    warnings.filterwarnings(
+        "ignore",
+        message="^Workbook contains no default style, apply openpyxl's default$",
+        category=UserWarning,
+        module=r"^openpyxl\.styles\.stylesheet$",
+    )
+    logging.getLogger("pdfminer.pdffont").addFilter(_filter_pdf_font_warning)
+    dossier_log = logging.getLogger("trading_r1.saas.wiki.deep_dives")
+    if not dossier_log.hasHandlers():
+        dossier_log.addHandler(logging.StreamHandler())
+        dossier_log.setLevel(logging.INFO)
     instance = _init_dbos(
         config,
         engine_factory=engine_factory,
