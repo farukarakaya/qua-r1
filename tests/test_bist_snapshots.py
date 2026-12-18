@@ -9,7 +9,6 @@ from uuid import uuid4
 import sqlalchemy as sa
 from pydantic import ValidationError
 
-from scripts.bist_snapshots import compare_ratios
 from trading_r1.contract.spec import ToolError
 from trading_r1.saas.db import create_hosted_async_engine
 from trading_r1.saas.wiki import ingestion
@@ -20,7 +19,6 @@ from trading_r1.saas.wiki.adapters import (
     normalize_kap_disclosures,
 )
 from trading_r1.saas.wiki.snapshots import SnapshotWiki, ValuationSnapshot
-from trading_r1.tools.data.market.istfin import RatiosOutput
 from trading_r1.tools.data.market.kap_financials import (
     comparative_filing_from_kap,
     filing_from_kap,
@@ -636,7 +634,7 @@ class SnapshotIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual((await self.call("kap_news", types=["CA"])).items, [])
 
-    async def test_recalculation_and_comparison(self):
+    async def test_recalculation(self):
         data = snapshot()
         await self.wiki.import_ratios(data)
         args = {"symbol": "XIST:TEST", "limit": 1, "metrics": ["pe", "pb"]}
@@ -646,7 +644,3 @@ class SnapshotIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await self.wiki.import_ratios(data)
         revised = await self.call("bist_ratios", **args)
         self.assertEqual(revised.rows[0].values, {"pe": 12, "pb": 2.4})
-        reference = RatiosOutput(
-            symbol=output.symbol, rows=output.rows, coverage={"narrowed": False}
-        )
-        self.assertEqual(len(compare_ratios(revised, reference)), 2)

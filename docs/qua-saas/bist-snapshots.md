@@ -74,16 +74,11 @@ uv run --locked python -m scripts.bist_snapshots query data.market.kap_news \
   '{"symbols":["NTGAZ.IS"],"types":["FR"],"start":"2026-11-01","query":"finansal"}'
 uv run --locked python -m scripts.bist_snapshots query data.market.kap_disclosure \
   '{"disclosure_id":1691844}'
-uv run --locked python -m scripts.audit_kap NTGAZ.html --istfin ntgaz-reference.json
 ```
 
-For market validation, save the Turkish member search JSON array and every
-unfiltered IstFin NewsOutput page for exactly the same dates. Supply the pages
-in cursor order from the first through the final page. Verify the capture has
-no gaps because NewsOutput omits the incoming cursor.
+For market snapshots, save the Turkish member search JSON array and import it directly:
 
 ```sh
-uv run --locked python -m scripts.audit_kap members.json --members ist-00.json ist-01.json
 uv run --locked python -m scripts.bist_snapshots members members.json
 ```
 
@@ -181,8 +176,3 @@ uv run --locked python -m scripts.bist_snapshots calculate inputs.json
 uv run --locked python -m scripts.bist_snapshots query data.market.bist_ratios \
   '{"symbol":"TEST.IS","metrics":["pe","pb","evSales","evEbitda","peg"]}'
 ```
-
-Add `--reference ratios.json` to the query with a saved IstFin RatiosOutput
-for the same symbol, days and metrics. Review missing dates, null mismatches,
-reporting periods and differences above 1% of the reference magnitude.
-See [the KAP audit](kap-feasibility.md).

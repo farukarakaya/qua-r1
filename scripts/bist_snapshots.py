@@ -6,7 +6,6 @@
 import argparse
 import asyncio
 import json
-import math
 import os
 from pathlib import Path
 
@@ -14,37 +13,12 @@ from borsapy.kap import parse_company, parse_disclosure
 
 from trading_r1.saas.db import create_hosted_async_engine
 from trading_r1.saas.wiki.snapshots import SnapshotWiki, ValuationSnapshot
-from trading_r1.tools.data.market.istfin import RatiosOutput
 from trading_r1.tools.data.market.kap import read_members
 from trading_r1.tools.data.market.kap_financials import (
     comparative_filing_from_kap,
     filing_from_kap,
 )
-from trading_r1.tools.data.market.snapshots import Ratios, snapshot_specs
-
-
-def compare_ratios(actual: Ratios, reference: RatiosOutput) -> list[dict]:
-    if actual.symbol != reference.symbol:
-        raise ValueError("Ratio symbols differ.")
-    observed = {row.day: row for row in actual.rows}
-    expected = {row.day: row for row in reference.rows}
-    differences = []
-    for day in sorted(observed.keys() | expected.keys()):
-        if day not in observed or day not in expected:
-            differences.append({"day": day, "missing": "qua" if day not in observed else "istfin"})
-            continue
-        left, right = observed[day], expected[day]
-        if left.as_of_quarter != right.as_of_quarter:
-            differences.append({"day": day, "quarter": [left.as_of_quarter, right.as_of_quarter]})
-        for key in sorted(left.values.keys() | right.values.keys()):
-            value, target = left.values.get(key), right.values.get(key)
-            if value is not None and target is not None:
-                if abs(value - target) <= abs(target) * 0.01 or math.isclose(value, target):
-                    continue
-            elif value == target and key in left.values and key in right.values:
-                continue
-            differences.append({"day": day, "metric": key, "qua": value, "istfin": target})
-    return differences
+from trading_r1.tools.data.market.snapshots import snapshot_specs
 
 
 async def run(args):
@@ -76,14 +50,6 @@ async def run(args):
                 specs = {spec.display_name: spec for spec in snapshot_specs(wiki)}
                 spec = specs[args.tool]
                 result = await spec.handler(spec.request_schema.model_validate_json(args.arguments))
-                if args.reference:
-                    if args.tool != "data.market.bist_ratios":
-                        raise ValueError("Use audit_kap for disclosure list comparisons.")
-                    ref = RatiosOutput.model_validate_json(args.reference.read_bytes())
-                    return {
-                        "coverage": ref.coverage.model_dump(),
-                        "differences": compare_ratios(result.output, ref),
-                    }
                 return result.payload
     finally:
         await engine.dispose()
@@ -112,7 +78,6 @@ def main():
         choices=["data.market.kap_news", "data.market.kap_disclosure", "data.market.bist_ratios"],
     )
     query.add_argument("arguments")
-    query.add_argument("--reference", type=Path)
     print(json.dumps(asyncio.run(run(parser.parse_args())), ensure_ascii=False, indent=2))
 
 

@@ -22,7 +22,7 @@ from trading_r1.saas.wiki import adapters, ingestion, jobs, query, service
 from trading_r1.saas.wiki.freshness import is_coverage_fresh
 from trading_r1.saas.wiki.service import WikiService
 from trading_r1.tools.core.evidence import build_evidence_spec
-from trading_r1.tools.data.market import bist_data, istfin, wiki
+from trading_r1.tools.data.market import bist_data, wiki
 from trading_r1.tools.data.wiki_port import WikiPort, wiki_scope
 
 
@@ -158,47 +158,6 @@ class BistCacheToolTests(unittest.IsolatedAsyncioTestCase):
 
 
 class IstfinCacheToolTests(unittest.IsolatedAsyncioTestCase):
-    async def test_live_disclosure_write_through_does_not_double_prefix_cached_symbols(
-        self,
-    ) -> None:
-        request = istfin.DisclosureRequest(disclosure_id=42)
-        detail = istfin.DisclosureDetail(
-            id=42,
-            title="Quarterly report",
-            type="FR",
-            symbols=["THYAO"],
-            published_at="2026-11-01T10:00:00+03:00",
-            is_update=False,
-            is_correction=False,
-            content=[],
-            attachments=[],
-        )
-        stored: dict = {}
-        port = AsyncMock(spec=WikiPort)
-
-        async def read_cached(_tool_name, _args):
-            return stored.get("payload")
-
-        async def record(_tool_name, _args, result_payload, *, as_of=None):
-            del as_of
-            stored["payload"] = result_payload
-
-        port.read_cached_fetch.side_effect = read_cached
-        port.record_tool_fetch.side_effect = record
-        fetch = AsyncMock(return_value=detail)
-        with (
-            patch.object(istfin, "fetch_disclosure", fetch),
-            wiki_scope(port),
-            source_scope(_Bibliography()),
-        ):
-            live = await istfin._disclosure(request)
-            cached = await istfin._disclosure(request)
-
-        self.assertEqual(stored["payload"]["disclosure"]["symbols"], ["XIST:THYAO"])
-        self.assertEqual(live.payload["disclosure"]["symbols"], ["XIST:THYAO"])
-        self.assertEqual(cached.payload["disclosure"]["symbols"], ["XIST:THYAO"])
-        self.assertEqual(fetch.await_count, 1)
-
     def test_disclosure_cache_freshness_is_immutable_until_invalidated(self) -> None:
         now = datetime(2026, 12, 2, tzinfo=UTC)
         old = now - timedelta(days=30)
