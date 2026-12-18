@@ -41,6 +41,7 @@ async def run_research(
     policy: RunPolicy = RunPolicy.HOSTED,
     sources: list[dict[str, Any]] | None = None,
     turn_guidance: str = "",
+    verify_guidance: str = "",
     use_kap: bool = True,
     use_wiki: bool = False,
     allowed_tools: Collection[str] | None = None,
@@ -93,6 +94,7 @@ async def run_research(
                 on_event=on_event,
                 history=history,
                 reference_data=turn_guidance,
+                verify_guidance=verify_guidance,
                 attachments=attachments,
             )
     traj["citations"] = [c.to_dict() for c in cache.citations]

@@ -167,6 +167,10 @@ _DOSSIER_HEADING = re.compile(
     r"^## (as_of_period|change_summary|" + "|".join(SECTION_KEYS) + r"|watch_triggers|end)[ \t]*$",
     re.MULTILINE,
 )
+_TRIGGER_STATUS_RE = re.compile(
+    r"^(?:pending|confirmed|broken|intact|unresolved|triggered|passed|failed|mixed|partial)\b",
+    re.IGNORECASE,
+)
 
 
 def _markdown_dossier(text: str) -> Row:
@@ -180,20 +184,26 @@ def _markdown_dossier(text: str) -> Row:
         raise ValueError("Missing deep-dive period or change summary.")
     triggers = []
     if data["watch_triggers"].lower() != "none":
+        prose_notes: list[str] = []
         for line in data["watch_triggers"].splitlines():
             line = line.strip()
             if not line:
                 continue
-            if triggers and "|" not in line and not re.match(r"^(?:[-*+]\s|\d{4}-)", line):
-                # A final data-gap note is prose, not a malformed trigger.
-                data["structural_bear_case"] += "\n\n" + line
+            if "|" not in line:
+                if re.match(r"^(?:[-*+]\s*)?\d{4}-", line):
+                    raise ValueError("Invalid deep-dive watch trigger.")
+                prose_notes.append(line)
                 continue
             fields = [field.strip() for field in line.removeprefix("- ").split("|")]
+            if len(fields) == 4 and all(fields) and _TRIGGER_STATUS_RE.match(fields[1]):
+                fields = [fields[0], f"{fields[1]}: {fields[2]}", fields[3]]
             if len(fields) != 3 or not all(fields):
                 raise ValueError("Invalid deep-dive watch trigger.")
             triggers.append({"expected_date": fields[0], "confirm": fields[1], "break": fields[2]})
         if not triggers:
             raise ValueError("Missing deep-dive watch triggers.")
+        if prose_notes:
+            data["structural_bear_case"] += "\n\n" + "\n".join(prose_notes)
     return {
         "as_of_period": data["as_of_period"],
         "change_summary": data["change_summary"],
@@ -224,6 +234,17 @@ def _extract_json_object(text: str) -> dict[str, Any]:
     return parsed
 
 
+def _is_deep_dive_source_url(url: str) -> bool:
+    if not url.startswith(("http://", "https://")):
+        return False
+    lower = url.lower()
+    return (
+        "://api.istfin.com/" not in lower
+        and "sirket-karti.aspx" not in lower
+        and "tradingview.com/symbols/" not in lower
+    )
+
+
 def _normalize_sources(
     raw_sources: Any,
     run_citations: list[dict[str, Any]],
@@ -231,7 +252,7 @@ def _normalize_sources(
 ) -> list[dict[str, Any]]:
     by_url: dict[str, dict[str, Any]] = {}
     for item in previous_sources:
-        if url := str(item.get("url") or "").strip():
+        if (url := str(item.get("url") or "").strip()) and _is_deep_dive_source_url(url):
             by_url[url] = {
                 "title": str(item.get("title") or url).strip(),
                 "url": url,
@@ -242,7 +263,7 @@ def _normalize_sources(
                 ),
             }
     for cite in run_citations:
-        if url := str(cite.get("url") or "").strip():
+        if (url := str(cite.get("url") or "").strip()) and _is_deep_dive_source_url(url):
             by_url[url] = {
                 "title": str(cite.get("title") or url).strip(),
                 "url": url,
@@ -257,7 +278,7 @@ def _normalize_sources(
             if not isinstance(item, Mapping):
                 continue
             url = str(item.get("url") or "").strip()
-            if not url.startswith(("http://", "https://")):
+            if not _is_deep_dive_source_url(url):
                 continue
             by_url.setdefault(
                 url,
@@ -352,7 +373,8 @@ _SCHEMA_NOTE = (
     "## earnings_quality_and_payout\nOCF, footnotes, tax/TMS-29/FX, dividends.\n"
     "## structural_bear_case\nTest the top structural threat against external data.\n"
     "## watch_triggers\nOne bullet per trigger in the following format, or None if absent. "
-    "Use pipes only as separators.\n- YYYY-MM-DD | confirming signal | invalidating signal\n"
+    "Use pipes only as separators, with exactly three fields and no intro prose, subheadings, "
+    "or extra status column.\n- YYYY-MM-DD | confirming signal | invalidating signal\n"
     "## end\n\n"
     "CRITICAL: Keep ephemeral share prices, current P/E or EV/EBITDA multiples, and target "
     "prices OUT of the cached structural sections. Live valuation is computed fresh at query "
@@ -404,10 +426,29 @@ def build_deep_dive_prompt(
         f"Run a delta update on the existing structural deep-dive dossier for {symbol}. "
         f"Load `bist-deep-dive-update` first. Inspect ONLY the new filings and material events "
         f"below (do not redo old multi-year research unless restated), grade prior watch "
-        f"triggers, update affected sections, and return the complete updated dossier.\n\n"
+        f"triggers in `change_summary` or the relevant narrative section, update affected "
+        f"sections, and return the complete updated dossier.\n\n"
         f"## Existing structural dossier\n{existing_json}\n\n"
         f"## New events since last build\n{events_json}\n\n{_SCHEMA_NOTE}"
     )
+
+
+def build_deep_dive_verify_guidance(mode: DeepDiveMode, current: Mapping[str, Any] | None) -> str:
+    """Scope post-draft verification to cached dossier rules and, for deltas, new updates."""
+    parts = [
+        "This is a cached structural deep-dive dossier. Do NOT call `compose_citations` or add "
+        "numeric `[N]` citation markers; keep inline document names, exact level-two headings, "
+        "and the final `## end` marker."
+    ]
+    if mode == "delta" and current is not None:
+        parts.append(
+            "This is an incremental delta update on an existing dossier. Verify all new or "
+            "modified claims, figures, calculations, and watch-trigger updates against this "
+            "run's recorded tool evidence. Do NOT return INSUFFICIENT_EVIDENCE solely because "
+            "unchanged historical sections carried over from the existing dossier were not "
+            "re-fetched in this run."
+        )
+    return "\n\n".join(parts)
 
 
 class CompanyDeepDiveBuilder:
@@ -540,6 +581,7 @@ class CompanyDeepDiveBuilder:
                     use_wiki=True,
                     allowed_tools=self.allowed_tools,
                     skill_registry=builtin_skill_registry(),
+                    verify_guidance=build_deep_dive_verify_guidance(mode, current),
                 )
             text = str(traj.get("text") or "").strip()
             original = traj.get("original_draft")

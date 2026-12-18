@@ -35,6 +35,11 @@ _EVIDENCE_LOOP_NOTE = (
     "Stop reloading old records one by one: use figures already gathered or reference them "
     "with `prev:<id>.<path>` in `calc`, then continue remaining research or write the report."
 )
+_VERIFY_FINAL_PROMPT = (
+    "Tools are unavailable in this step. Finish verification now using the evidence "
+    "already gathered: return only VERIFIED_UNCHANGED, only INSUFFICIENT_EVIDENCE, "
+    "or the complete corrected report preserving the original format and section headings."
+)
 _SUBJECT_ARGS = ("symbol", "symbols", "series", "category", "query", "date")
 _TOOL_BARRIERS = {
     "load_tool",
@@ -288,7 +293,7 @@ class Run:
             self.send(events.DataRecord(call_id=tc.id, **record))
         return result
 
-    async def verify_answer(self) -> None:
+    async def verify_answer(self, guidance: str = "") -> None:
         """Review either kind of completed report within the remaining run deadline."""
         state = self.state
         if not state.termination.completed:
@@ -302,7 +307,7 @@ class Run:
             state.verification = "no_evidence"
             return
         state.original_draft = draft
-        checked = await self.verify(draft)
+        checked = await self.verify(draft, guidance=guidance)
         if checked is None:
             if state.verification == "disabled":
                 state.verification = "empty_reply"
@@ -311,24 +316,28 @@ class Run:
         else:
             state.verification = "unchanged" if checked == draft else "revised"
 
-    async def verify(self, draft: str) -> str | None:
+    async def verify(self, draft: str, *, guidance: str = "") -> str | None:
         """Check report numbers against recorded evidence and recompute derived values."""
         state = self.state
         self.send(events.Phase(label="verify"))
         before = list(state.messages)
         report: str | None = None
         report_turn: AssistantTurn | None = None
+        prompt = f"{VERIFY_PROMPT}\n\n{guidance}" if guidance else VERIFY_PROMPT
         try:
-            state.messages.append({"role": "user", "content": VERIFY_PROMPT})
             for step in range(self.cfg.verify.max_rounds + 1):
                 last = step == self.cfg.verify.max_rounds or self._tool_limit_reached()
-                if last:
-                    state.messages.append({"role": "user", "content": "Finish verification now."})
+                if step == 0:
+                    content = f"{prompt}\n\n{_VERIFY_FINAL_PROMPT}" if last else prompt
+                    state.messages.append({"role": "user", "content": content})
+                elif last:
+                    state.messages.append({"role": "user", "content": _VERIFY_FINAL_PROMPT})
                 try:
                     turn = await self.agent.caller.turn(
                         self.model_messages(),
                         None if last else self.session_state.visible_schemas(self.registry),
                         purpose=Purpose.OPTIONAL,
+                        escalate_length=True,
                     )
                 except Exception as exc:
                     state.verification = f"error_{type(exc).__name__}"

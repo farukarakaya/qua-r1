@@ -110,3 +110,96 @@ class LoopReasoningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state.termination, Termination.BUDGET_REPORT)
         self.assertEqual(state.messages[-1]["content"], "Budget report.")
         self.assertEqual(state.messages[-1]["_native"], _NATIVE)
+
+    async def test_verify_final_turn_retries_once_on_tool_call_and_passes_guidance(self):
+        registry = ToolRegistry()
+        registry.register(CALC_SPEC)
+        cfg = RuntimeConfig(verify=VerifyConfig(enabled=True, max_rounds=1))
+        calc_call = ToolCall(id="c1", name="calc", arguments='{"expression":"2+2"}')
+        verify_call = ToolCall(id="c2", name="calc", arguments='{"expression":"2+2"}')
+        blocked_call = ToolCall(id="c3", name="calc", arguments='{"expression":"2+2"}')
+        stray_turn = AssistantTurn(tool_calls=[blocked_call], finish_reason="tool_calls")
+
+        # Attempt 1: stray tool call on final no-tools verification turn recovers on retry.
+        replies = iter(
+            [
+                AssistantTurn(tool_calls=[calc_call], finish_reason="tool_calls"),
+                AssistantTurn(content="Four."),
+                AssistantTurn(tool_calls=[verify_call], finish_reason="tool_calls"),
+                stray_turn,
+                AssistantTurn(content="VERIFIED_UNCHANGED"),
+            ]
+        )
+        seen_calls: list[tuple[list[dict], object]] = []
+
+        async def generate(messages, *, tools=None, max_tokens=0):
+            seen_calls.append(([dict(m) for m in messages], tools))
+            return next(replies)
+
+        with patch(
+            "trading_r1.runtime.agent.provider_for",
+            return_value=SimpleNamespace(generate=generate),
+        ):
+            agent = Agent(profile=_PROFILE, registry=registry, config=cfg)
+            result = await agent.run(
+                "Calculate twice two.",
+                verify_guidance="Verify only delta updates.",
+            )
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["verification"], "unchanged")
+        self.assertEqual(len(seen_calls), 5)
+        self.assertIn("Verify only delta updates.", seen_calls[2][0][-1]["content"])
+        self.assertIsNone(seen_calls[3][1])
+        self.assertIn("Tools are unavailable", seen_calls[3][0][-1]["content"])
+        self.assertIsNone(seen_calls[4][1])
+        self.assertIn("Do not call tools", seen_calls[4][0][-1]["content"])
+
+        # Attempt 2: repeated tool calls on retry still fail cleanly as finish_tool_calls.
+        generate_fail = AsyncMock(
+            side_effect=[
+                AssistantTurn(tool_calls=[calc_call], finish_reason="tool_calls"),
+                AssistantTurn(content="Four."),
+                AssistantTurn(tool_calls=[verify_call], finish_reason="tool_calls"),
+                stray_turn,
+                stray_turn,
+            ]
+        )
+        with patch(
+            "trading_r1.runtime.agent.provider_for",
+            return_value=SimpleNamespace(generate=generate_fail),
+        ):
+            agent = Agent(profile=_PROFILE, registry=registry, config=cfg)
+            failed = await agent.run("Calculate twice two.")
+        self.assertFalse(failed["verified"])
+        self.assertEqual(failed["verification"], "finish_tool_calls")
+        self.assertEqual(generate_fail.await_count, 5)
+
+    async def test_verify_escalates_max_tokens_on_length_truncation(self):
+        registry = ToolRegistry()
+        registry.register(CALC_SPEC)
+        cfg = RuntimeConfig(verify=VerifyConfig(enabled=True, max_rounds=1))
+        calc_call = ToolCall(id="c1", name="calc", arguments='{"expression":"2+2"}')
+        replies = iter(
+            [
+                AssistantTurn(tool_calls=[calc_call], finish_reason="tool_calls"),
+                AssistantTurn(content="Four."),
+                AssistantTurn(content="Corrected partial", finish_reason="length"),
+                AssistantTurn(content="Corrected full report."),
+            ]
+        )
+        seen_max_tokens: list[int] = []
+
+        async def generate(messages, *, tools=None, max_tokens=0):
+            seen_max_tokens.append(max_tokens)
+            return next(replies)
+
+        with patch(
+            "trading_r1.runtime.agent.provider_for",
+            return_value=SimpleNamespace(generate=generate),
+        ):
+            agent = Agent(profile=_PROFILE, registry=registry, config=cfg)
+            result = await agent.run("Calculate twice two.")
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["verification"], "revised")
+        self.assertEqual(result["text"], "Corrected full report.")
+        self.assertEqual(seen_max_tokens[2:], [16384, 32768])

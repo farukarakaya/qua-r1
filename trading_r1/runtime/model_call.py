@@ -144,6 +144,7 @@ class ModelCaller:
         deadline: float | None = None,
         keep_recent: int | None = None,
         on_trim: Callable[[Trimmed], None] | None = None,
+        escalate_length: bool | None = None,
     ) -> AssistantTurn | None:
         """Execute one backbone turn with retry, compaction, escalation, and blank-turn recovery."""
         loop = asyncio.get_running_loop()
@@ -220,7 +221,10 @@ class ModelCaller:
                 await asyncio.sleep(delay)
                 continue
 
-            if response.finish_reason == "length" and purpose is not Purpose.OPTIONAL:
+            allow_escalate = (
+                purpose is not Purpose.OPTIONAL if escalate_length is None else escalate_length
+            )
+            if response.finish_reason == "length" and allow_escalate:
                 nxt = budget.escalate(
                     max_tokens, self.max_tokens(cfg.generation.max_tokens_ceiling)
                 )
@@ -233,6 +237,19 @@ class ModelCaller:
             )
             if invalid_tool_reply or not response.is_actionable:
                 if purpose is Purpose.OPTIONAL:
+                    if (
+                        invalid_tool_reply
+                        and not tools
+                        and budget.regenerated == 0
+                        and budget.after_blank()
+                    ):
+                        reminder = harness_note(
+                            "Tools are unavailable in this step. Do not call tools; reply "
+                            "directly in plain text as instructed above."
+                        )
+                        if work[-1:] != [reminder]:
+                            work = [*work, reminder]
+                        continue
                     self.last_failure = (
                         "unexpected_tool_call" if invalid_tool_reply else "empty_reply"
                     )

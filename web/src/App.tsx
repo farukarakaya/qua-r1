@@ -52,6 +52,7 @@ import {
 import type { MessageKey } from "./lib/messages.ts";
 import { type AppRoute, navigateTo, parseRoute } from "./lib/router.ts";
 import { createSessionListLoader, type SessionListScope } from "./lib/session-list.ts";
+import { createSourcesLoader, type TrailState } from "./lib/sources-loader.ts";
 import type {
   AttachmentRef,
   AuthConfig,
@@ -65,12 +66,13 @@ import type {
   PlanItemData,
   ReportPayload,
   RunRecord,
-  RunSourcesResponse,
   SessionMeta,
   SessionSummary,
   User,
   Workspace,
 } from "./lib/types.ts";
+
+const ACTIVITY_EVENT_KINDS = new Set(["phase", "plan", "done", "error"]);
 
 export function App() {
   const [route, setRoute] = createSignal<AppRoute>(parseRoute(window.location.pathname));
@@ -87,7 +89,7 @@ export function App() {
   const [activeSession, setActiveSession] = createSignal<SessionMeta | null>(null);
   const [sessionRuns, setSessionRuns] = createSignal<RunRecord[]>([]);
   const [reportsByRunId, setReportsByRunId] = createSignal<Record<string, ReportPayload>>({});
-  const [trail, setTrail] = createSignal<Pick<RunSourcesResponse, "sources" | "publications">>({ sources: [], publications: [] });
+  const [trail, setTrail] = createSignal<TrailState>({ sources: [], publications: [] });
   const [events, setEvents] = createSignal<HostedEventFrame[]>([]);
   const [livePhaseByRun, setLivePhaseByRun] = createSignal<Record<string, string>>({});
   const [livePlanByRun, setLivePlanByRun] = createSignal<Record<string, PlanItemData[]>>({});
@@ -137,8 +139,8 @@ export function App() {
   let streamAbort: AbortController | null = null;
   let ideaLoadGen = 0;
   let sessionLoadGen = 0;
-  let sourcesLoadGen = 0;
   let clarificationLoadGen = 0;
+  const sourcesLoader = createSourcesLoader(getRunSources, setTrail);
   let loadedSessionsScope: SessionListScope | null = null;
   let pendingSubmission: { input: string; key: string } | undefined;
   let pendingFollowUp: { input: string; key: string } | undefined;
@@ -156,11 +158,10 @@ export function App() {
 
   function resetSessionState() {
     abortStream();
-    sourcesLoadGen += 1;
+    sourcesLoader.reset();
     setActiveSession(null);
     setSessionRuns([]);
     setReportsByRunId({});
-    setTrail({ sources: [], publications: [] });
     setEvents([]);
     setLivePhaseByRun({});
     setLivePlanByRun({});
@@ -399,11 +400,7 @@ export function App() {
       if (latest) {
         const active = latest.status === "queued" || latest.status === "running";
         startRunStream(workspaceId, sessionId, latest.id, latest.cursor, !active);
-        const srcGen = ++sourcesLoadGen;
-        const srcData = await getRunSources(workspaceId, latest.id).catch(() => null);
-        if (gen === sessionLoadGen && srcGen === sourcesLoadGen && srcData) {
-          setTrail({ sources: srcData.sources, publications: srcData.publications ?? [] });
-        }
+        await sourcesLoader.load(workspaceId, latest.id);
       }
     } catch (err) {
       if (gen !== sessionLoadGen) {
@@ -474,7 +471,9 @@ export function App() {
         ) {
           return;
         }
-        setEvents((prev) => [...prev, frame]);
+        if (ACTIVITY_EVENT_KINDS.has(frame.kind)) {
+          setEvents((prev) => [...prev, frame]);
+        }
         if (replayOnly) {
           return;
         }
@@ -497,34 +496,23 @@ export function App() {
           }));
         } else if (frame.kind === "clarification_changed") {
           void refreshClarification(workspaceId, runId);
-        } else if (frame.kind === "source") {
-          const srcGen = ++sourcesLoadGen;
-          void getRunSources(workspaceId, runId)
-            .then((srcData) => {
-              if (!ac.signal.aborted && srcGen === sourcesLoadGen) {
-                setTrail({ sources: srcData.sources, publications: srcData.publications ?? [] });
-              }
-            })
-            .catch(() => {});
+        } else if (frame.kind === "source" && frame.seq > snapshotCursor) {
+          sourcesLoader.schedule(workspaceId, runId);
         } else if (frame.kind === "done") {
           clarificationLoadGen += 1;
           clearClarification(runId);
           void sessionList.refresh(scope, "completed");
           void (async () => {
             try {
-              const [detail, srcData] = await Promise.all([
+              const [detail] = await Promise.all([
                 getSession(workspaceId, sessionId),
-                getRunSources(workspaceId, runId).catch(() => null),
+                sourcesLoader.load(workspaceId, runId),
               ]);
               if (ac.signal.aborted) {
                 return;
               }
               setActiveSession(detail.session);
               setSessionRuns(detail.runs);
-              if (srcData) {
-                sourcesLoadGen += 1;
-                setTrail({ sources: srcData.sources, publications: srcData.publications ?? [] });
-              }
               await loadMissingReports(workspaceId, detail.runs, () => ac.signal.aborted);
               const finished = detail.runs.find((r) => r.id === runId);
               if (finished?.status === "completed") {
@@ -569,6 +557,7 @@ export function App() {
     onCleanup(() => {
       window.removeEventListener("popstate", onPop);
       abortStream();
+      sourcesLoader.cancel();
       sessionList.reset();
     });
 

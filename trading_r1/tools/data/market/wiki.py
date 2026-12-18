@@ -7,7 +7,9 @@ import contextlib
 import datetime as dt
 import math
 import re
+from collections.abc import Collection
 from typing import Annotated, Any
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -37,6 +39,51 @@ _KAP_RED_FLAGS = re.compile(
     r"devre kesici|idari para cezası|istifa|görevden|ertelen|temerrüt",
     re.IGNORECASE,
 )
+_NON_PUBLIC_SOURCE_HOSTS = frozenset({"api.istfin.com"})
+_ROUTINE_KAP_TITLE = re.compile(
+    r"spk işlem yasağı|temerrüt işlemi|bistech pay piyasası",
+    re.IGNORECASE,
+)
+_MAX_DOSSIER_VISIBLE_EVENTS = 8
+_MAX_DEEP_DIVE_VISIBLE_EVENTS = 12
+_MAX_DEEP_DIVE_SOURCES = 25
+_MAX_RADAR_REVISIONS_PER_ITEM = 2
+
+
+def _url_host(url: str) -> str:
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        return ""
+    if parts.scheme.lower() not in {"http", "https"} or not parts.hostname:
+        return ""
+    return parts.hostname.lower().removeprefix("www.")
+
+
+def _is_citable_url(url: str) -> bool:
+    host = _url_host(url)
+    return bool(host) and host not in _NON_PUBLIC_SOURCE_HOSTS
+
+
+def _is_market_data_card_url(url: str) -> bool:
+    host = _url_host(url)
+    if not host:
+        return False
+    lower = url.lower()
+    return (host == "isyatirim.com.tr" and "sirket-karti.aspx" in lower) or host in {
+        "tradingview.com",
+        "tr.tradingview.com",
+    }
+
+
+def _deep_dive_source_priority(src: Row) -> int:
+    url = str(src.get("url") or "").lower()
+    title = str(src.get("title") or "")
+    if ".pdf" in url or "#page=" in url or "/file/download/" in url:
+        return 0
+    if _ROUTINE_KAP_TITLE.search(title):
+        return 2
+    return 1
 
 
 def _try_float(value: Any) -> float | None:
@@ -629,13 +676,13 @@ class DeepDiveCacheOutput(Output):
     sections: Annotated[Row | None, hint(hidden=True)] = None
     sources: Annotated[
         list[Annotated[Row, hint(fields=("citation", "title", "url"))]],
-        hint(rows=80),
+        hint(rows=_MAX_DEEP_DIVE_SOURCES),
     ] = Field(default_factory=list)
     new_events_since: Annotated[
         list[
             Annotated[Row, hint(fields=("title", "summary", "event_at", "event_kind", "citation"))]
         ],
-        hint(rows=12),
+        hint(rows=_MAX_DEEP_DIVE_VISIBLE_EVENTS),
     ] = Field(default_factory=list)
     source_revisions: Annotated[list[Row], hint(hidden=True)] = Field(default_factory=list)
 
@@ -654,7 +701,7 @@ class NewsRadarOutput(Output):
     fresh_catalysts: list[Row]
     curated_at: str | None = None
     articles: Annotated[list[Row], hint(rows=12)]
-    source_revisions: list[Row] = Field(default_factory=list)
+    source_revisions: Annotated[list[Row], hint(hidden=True)] = Field(default_factory=list)
 
 
 class DossierOutput(Output):
@@ -743,7 +790,10 @@ def _port() -> WikiPort:
 async def _dossier(req: DossierRequest) -> Result:
     raw = await _port().read_bist_dossier(req.symbol, force_refresh=req.force_refresh)
     view = DossierOutput.model_validate(raw)
-    _cite_revisions(view.source_revisions)
+    visible_rev_ids = _collect_revision_ids(
+        (*view.key_metrics, *view.events[:_MAX_DOSSIER_VISIBLE_EVENTS])
+    )
+    _cite_revisions(view.source_revisions, allowed_ids=visible_rev_ids)
     citations = {
         str(rev["id"]): rev["citation"]
         for rev in view.source_revisions
@@ -817,7 +867,22 @@ async def _news_radar(req: NewsRadarRequest) -> Result:
         )
     )
     _cite_revisions(view.articles)
-    _cite_revisions(view.source_revisions)
+    radar_rev_ids = _collect_revision_ids(
+        (*view.active_themes, *view.fresh_catalysts),
+        per_item=_MAX_RADAR_REVISIONS_PER_ITEM,
+    )
+    _cite_revisions(view.source_revisions, allowed_ids=radar_rev_ids)
+    rev_cites = {
+        str(rev["id"]): rev["citation"]
+        for rev in (*view.articles, *view.source_revisions)
+        if rev.get("id") is not None and rev.get("citation") is not None
+    }
+    for item in (*view.active_themes, *view.fresh_catalysts):
+        ids = item.get("source_revision_ids")
+        if isinstance(ids, list):
+            cites = [rev_cites[str(rid)] for rid in ids if str(rid) in rev_cites]
+            if cites:
+                item["citations"] = list(dict.fromkeys(cites))
     return Result(view, Provenance(source="News radar", subject=req.symbol or req.query or "macro"))
 
 
@@ -852,25 +917,44 @@ def _format_deep_dive_memo(sections: Row | None) -> str | None:
 async def _deep_dive_cache(req: DeepDiveCacheRequest) -> Result:
     raw = await _port().read_bist_deep_dive(req.symbol)
     view = DeepDiveCacheOutput.model_validate(raw)
-    _cite_revisions(view.source_revisions)
+    visible_rev_ids = _collect_revision_ids(view.new_events_since[:_MAX_DEEP_DIVE_VISIBLE_EVENTS])
+    _cite_revisions(view.source_revisions, allowed_ids=visible_rev_ids)
     rev_cites = {
         str(rev["id"]): rev["citation"]
         for rev in view.source_revisions
         if rev.get("id") is not None and rev.get("citation") is not None
     }
-    sources = [dict(src) for src in view.sources]
-    for src in sources:
+    cited_urls = {
+        str(rev["url"]).strip(): rev["citation"]
+        for rev in view.source_revisions
+        if rev.get("url") and rev.get("citation") is not None
+    }
+    candidates: list[Row] = []
+    seen_urls: set[str] = set()
+    for src in view.sources:
         url = str(src.get("url") or "").strip()
-        if not url:
+        if not url or url in seen_urls or not _is_citable_url(url) or _is_market_data_card_url(url):
+            continue
+        seen_urls.add(url)
+        candidates.append(dict(src))
+    candidates.sort(key=_deep_dive_source_priority)
+    sources = candidates[:_MAX_DEEP_DIVE_SOURCES]
+    for src in sources:
+        url = str(src["url"]).strip()
+        if url in cited_urls:
+            src["citation"] = cited_urls[url]
             continue
         title = str(src.get("title") or url)
         rev_id = src.get("source_revision_id")
-        src["citation"] = cite_source(
+        citation = cite_source(
             url,
             title,
             title,
             wiki_source_revision_id=str(rev_id) if rev_id is not None else None,
         )
+        src["citation"] = citation
+        if citation is not None:
+            cited_urls[url] = citation
     new_events = [dict(ev) for ev in view.new_events_since]
     for ev in new_events:
         for rev_id in ev.get("source_revision_ids") or ():
@@ -894,18 +978,38 @@ async def _deep_dive_cache(req: DeepDiveCacheRequest) -> Result:
     )
 
 
-def _cite_revisions(revisions: list[Row]) -> None:
+def _collect_revision_ids(rows: Collection[Row], *, per_item: int | None = None) -> set[str]:
+    selected: set[str] = set()
+    for row in rows:
+        item_ids: list[str] = []
+        if (primary := row.get("source_revision_id")) is not None:
+            item_ids.append(str(primary))
+        if isinstance(linked := row.get("source_revision_ids"), list):
+            item_ids.extend(str(rid) for rid in linked if rid is not None)
+        if per_item is not None:
+            item_ids = item_ids[:per_item]
+        selected.update(item_ids)
+    return selected
+
+
+def _cite_revisions(
+    revisions: list[Row],
+    *,
+    allowed_ids: Collection[str] | None = None,
+) -> None:
     for source in revisions:
-        url = source.get("url")
+        url = str(source.get("url") or "").strip()
         rev_id = source.get("id")
-        if not url or rev_id is None:
+        if not url or rev_id is None or not _is_citable_url(url):
+            continue
+        if allowed_ids is not None and str(rev_id) not in allowed_ids:
             continue
         title = str(source.get("title") or url)
         source["citation"] = cite_source(
-            str(url),
+            url,
             title,
             title,
-            revision_tag=source.get("revision_key"),
+            revision_tag=source.get("revision_key") or str(rev_id),
             wiki_source_revision_id=str(rev_id),
         )
 

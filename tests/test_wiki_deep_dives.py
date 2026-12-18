@@ -189,9 +189,35 @@ Deposit competition.
             report.split("## end")[0],
             report.replace("## multi_year_history", "## business_and_moat"),
             report.replace(" | Margin falls", ""),
+            report.replace("## end", "- 2027-02-28: Margin falls\n## end"),
+            report.replace("## end", "2027-02-28 Margin falls\n## end"),
+            report.replace(
+                "- 2027-01-31 | Margin rises | Margin falls", "Only prose, no triggers."
+            ),
         ):
             with self.assertRaises(ValueError):
                 deep_dives.parse_deep_dive_payload(invalid, [], now=NOW)
+
+        annotated = report.replace(
+            "- 2027-01-31 | Margin rises | Margin falls",
+            "### Delta grading\n"
+            "- **Prior trigger:** Pending.\n"
+            "Analytical checkpoints below.\n\n"
+            "- 2027-01-31 | PENDING; awaiting FY | Margin rises | Margin falls",
+        )
+        _, ann_sections, _ = deep_dives.parse_deep_dive_payload(annotated, [], now=NOW)
+        self.assertEqual(
+            ann_sections["watch_triggers"],
+            [
+                {
+                    "expected_date": "2027-01-31",
+                    "confirm": "PENDING; awaiting FY: Margin rises",
+                    "break": "Margin falls",
+                }
+            ],
+        )
+        self.assertIn("### Delta grading", ann_sections["structural_bear_case"])
+        self.assertIn("Analytical checkpoints below.", ann_sections["structural_bear_case"])
 
     async def test_legacy_json_repaired_locally_without_rewriting_prose(self):
         sections = dict.fromkeys(deep_dives.SECTION_KEYS, "Literal ,} and ,] in prose.")
@@ -590,9 +616,11 @@ Deposit competition.
         entity_id = uuid4()
         entity = {"id": entity_id, "canonical_key": "XIST:ENKAI", "name": "ENKA"}
         seen_verify: list[bool] = []
+        seen_guidance: list[str] = []
 
         async def fake_runner(prompt, **kwargs):
             seen_verify.append(kwargs["config"].verify.enabled)
+            seen_guidance.append(kwargs.get("verify_guidance", ""))
             self.assertEqual(kwargs["config"].generation.max_tokens, 32_768)
             return {
                 "text": json.dumps(
@@ -658,8 +686,16 @@ Deposit competition.
         self.assertEqual(res.mode, "full")
         self.assertEqual(res.version, 1)
         self.assertEqual(seen_verify, [True])
+        self.assertIn("compose_citations", seen_guidance[0])
+        self.assertNotIn("incremental delta update", seen_guidance[0])
         write_mock.assert_awaited_once()
         self.assertEqual(write_mock.await_args.kwargs["as_of_commit_seq"], 15)
+
+        # Delta builds scope verification to new updates so carried-over sections pass.
+        delta_guidance = deep_dives.build_deep_dive_verify_guidance("delta", stored_row)
+        self.assertIn("compose_citations", delta_guidance)
+        self.assertIn("incremental delta update", delta_guidance)
+        self.assertIn("INSUFFICIENT_EVIDENCE", delta_guidance)
 
         # Re-running with no new events skips without calling the runner.
         with (

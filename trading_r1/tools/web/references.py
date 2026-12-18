@@ -31,15 +31,16 @@ _REF_LINE_RE = re.compile(
 )
 _HEADING_RE = re.compile(r"^(#{1,6})\s", flags=re.MULTILINE)
 _PARAGRAPH_RE = re.compile(r"\S(?:.|\n(?![ \t]*\n))*")
-# Longer standalone numbers such as [2023] are report text.
+# Match 1-to-5 digit citations; standalone 4+ digit numbers not in by_index (e.g. [2026]) are kept.
 _CITATION_RANGE_SEP = r"[-\u2013]"
-_CITATION_PART = rf"\d{{1,3}}(?:\s*{_CITATION_RANGE_SEP}\s*\d{{1,3}})?"
+_YEAR_RANGE_RE = re.compile(rf"(?:19|20)\d{{2}}\s*{_CITATION_RANGE_SEP}\s*(?:19|20)\d{{2}}")
+_CITATION_PART = rf"\d{{1,5}}(?:\s*{_CITATION_RANGE_SEP}\s*\d{{1,5}})?"
 _BRACKET_RE = re.compile(
     r"(?P<code>(?<!`)(?P<ticks>`+)(?!`).*?(?<!`)(?P=ticks)(?!`))"
     # Citations may include a data note, as in [13, data: fundamentals].
     rf"|(?P<lead>\s*)\[(?:(?P<digits>{_CITATION_PART}(?:\s*,\s*{_CITATION_PART})*)"
     r"(?:\s*[,;]\s*)?)?"
-    r"(?:data:[^\]\n]*)?\](?!\()"
+    r"(?P<data>data:[^\]\n]*)?\](?!\()"
 )
 _EVIDENCE_TAG_RE = re.compile(
     r"(?P<code>(?<!`)(?P<ticks>`+)(?!`).*?(?<!`)(?P=ticks)(?!`))"
@@ -145,15 +146,27 @@ def validate_and_append_references(text: str, citations: list[Any]) -> tuple[str
         if match.group("code"):
             return match.group("code")
         digits = match.group("digits")
+        has_data = bool(match.group("data"))
         if digits is None and match.group(0).strip() == "[]":  # empty brackets are the writer's
             return match.group(0)
+        if digits and not has_data and _YEAR_RANGE_RE.fullmatch(digits):
+            return match.group(0)
+        parts = [part.strip() for part in digits.split(",")] if digits else []
+        tokens = [
+            tok.strip()
+            for part in parts
+            for tok in re.split(_CITATION_RANGE_SEP, part)
+            if tok.strip()
+        ]
         nums: set[int] = set()
-        for part in digits.split(",") if digits else ():
+        for part in parts:
             start, *end = map(int, re.split(_CITATION_RANGE_SEP, part))
             stop = end[0] if end else start
             if 0 <= stop - start <= 50:
                 nums.update(range(start, stop + 1))
         kept = nums.intersection(by_index)
+        if not kept and not has_data and tokens and all(len(tok) >= 4 for tok in tokens):
+            return match.group(0)
         cited.update(kept)
         orphans.update(nums.difference(by_index))
         if not kept:

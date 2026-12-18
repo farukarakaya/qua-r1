@@ -78,18 +78,23 @@ def in_run() -> bool:
 
 
 def active_source_lines(limit: int = 80) -> list[str]:
-    """Return formatted `[N] Title - URL` lines for the active bibliography, if any."""
+    """Return formatted `[N] Title (URL)` lines for the active bibliography, if any."""
     bib = _active.get()
     citations = getattr(bib, "citations", None) if bib is not None else None
     if not citations:
         return []
-    lines = [
-        f"- [{c.index}] {c.title} ({c.url})"
-        for c in list(citations)[:limit]
+    items = [
+        c
+        for c in list(citations)
         if getattr(c, "index", None) is not None and getattr(c, "url", None)
     ]
-    if len(citations) > limit:
-        lines.append(f"- ... ({len(citations) - limit} more sources)")
+    if not items:
+        return []
+    lines: list[str] = []
+    if len(items) > limit:
+        lines.append(f"- ... ({len(items) - limit} earlier sources omitted)")
+        items = items[-limit:]
+    lines.extend(f"- [{c.index}] {c.title} ({c.url})" for c in items)
     return lines
 
 

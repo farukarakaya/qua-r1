@@ -312,9 +312,14 @@ export async function answerRun(
   });
 }
 
-export async function getRunSources(workspaceId: string, runId: string): Promise<RunSourcesResponse> {
+export async function getRunSources(
+  workspaceId: string,
+  runId: string,
+  signal?: AbortSignal,
+): Promise<RunSourcesResponse> {
   return apiJson(
     `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/runs/${encodeURIComponent(runId)}/sources`,
+    { signal },
   );
 }
 

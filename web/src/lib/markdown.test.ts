@@ -106,3 +106,17 @@ test("extractHeadings returns H1 to H3 entries with deterministic IDs", () => {
     { id: "run-1-h-2", level: 3, text: "Fuel Costs" },
   ]);
 });
+
+test("parseMarkdown expands comma-separated citation brackets into individual citations", () => {
+  const blocks = parseMarkdown("Tenant turnover rose [139, 140] and margin held [3647, 3648].");
+  assert.equal(blocks[0].kind, "paragraph");
+  if (blocks[0].kind === "paragraph") {
+    const cites = blocks[0].children.filter((n) => n.kind === "citation");
+    assert.deepEqual(cites, [
+      { kind: "citation", index: 139 },
+      { kind: "citation", index: 140 },
+      { kind: "citation", index: 3647 },
+      { kind: "citation", index: 3648 },
+    ]);
+  }
+});

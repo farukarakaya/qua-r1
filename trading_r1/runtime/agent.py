@@ -109,6 +109,7 @@ class Agent:
         on_event: EventCallback | None = None,
         history: list[dict[str, Any]] | None = None,
         reference_data: str = "",
+        verify_guidance: str = "",
         attachments: list[dict[str, Any]] | None = None,
         checkpoint: DecisionCheckpoint | None = None,
     ) -> dict[str, Any]:
@@ -178,7 +179,7 @@ class Agent:
             if self.config.verify.enabled:
                 try:
                     async with asyncio.timeout_at(deadline):
-                        await run.verify_answer()
+                        await run.verify_answer(verify_guidance)
                 except TimeoutError:
                     state.verification = "timeout"
 

@@ -35,7 +35,7 @@ export function sanitizeHref(raw: string): string | null {
 }
 
 const TOKEN_RE =
-  /(\*\*[^*]+\*\*|\*(?!\s)[^*]+(?<!\s)\*|`[^`]+`|\[[^\]]+\]\((?:[^()\s]+|\([^()\s]*\))+\)|\[(\d+)\](?!\())/;
+  /(\*\*[^*]+\*\*|\*(?!\s)[^*]+(?<!\s)\*|`[^`]+`|\[[^\]]+\]\((?:[^()\s]+|\([^()\s]*\))+\)|\[(\d+(?:\s*,\s*\d+)*)\](?!\())/;
 
 export function parseInlines(input: string): InlineNode[] {
   const nodes: InlineNode[] = [];
@@ -67,9 +67,11 @@ export function parseInlines(input: string): InlineNode[] {
         nodes.push({ kind: "text", text: label });
       }
     } else if (m[2]) {
-      const idx = Number.parseInt(m[2], 10);
-      if (Number.isFinite(idx) && idx > 0) {
-        nodes.push({ kind: "citation", index: idx });
+      const indices = m[2].split(",").map((part) => Number.parseInt(part.trim(), 10));
+      if (indices.every((idx) => Number.isFinite(idx) && idx > 0)) {
+        for (const index of indices) {
+          nodes.push({ kind: "citation", index });
+        }
       } else {
         nodes.push({ kind: "text", text: token });
       }
