@@ -108,7 +108,7 @@ class SnapshotWiki:
                 raise ValueError(f"Conflicting KAP snapshot rows for {key}.")
             unique[key] = row
         items = [unique[k] for k in sorted(unique)]
-        digest = _hash(items)
+        digest = _hash({"format": 2, "items": items})
         start = await self._resume("kap", "kap_disclosures", "global:kap", digest)
         for offset in range(start, len(items), 100):
             page = items[offset : offset + 100]
@@ -136,7 +136,9 @@ class SnapshotWiki:
             symbols = [adapters.bist_key(s) for s in req.symbols]
             query = query.where(item["symbols"].has_any(pg.array(symbols)))
         if req.types:
-            query = query.where(item["type"].astext.in_(req.types))
+            query = query.where(
+                sa.or_(item["type"].astext.in_(req.types), item["event_type"].astext.in_(req.types))
+            )
         if req.start:
             query = query.where(
                 source.c.published_at >= datetime.combine(req.start, time.min, istanbul())

@@ -20,6 +20,23 @@ from trading_r1.tools.data.market.bist_schemas import (
 )
 
 
+def kap_flags(item: dict) -> tuple[bool | None, bool | None]:
+    """Read explicit KAP answers. A related filing alone implies neither flag."""
+    answers = {}
+    for row in item.get("content") or ():
+        if row.get("type") != "row":
+            continue
+        label = " ".join((row.get("label") or "").rstrip(" ?").split()).casefold()
+        value = (row.get("value") or "").strip().casefold()
+        if value in ("evet", "hayır"):
+            answers[label] = value == "evet"
+    update = answers.get("yapılan açıklama güncelleme mi")
+    correction = answers.get("yapılan açıklama düzeltme mi")
+    if correction is None and item.get("change") == "DUZENLENEN":
+        correction = True
+    return update, correction
+
+
 class Search(NewsRequest):
     types: list[Literal["FR", "ODA", "DG", "DKB", "CA", "DUY", "FON"]] = Field(default_factory=list)
 
@@ -37,6 +54,9 @@ class Filing(BaseModel):
     summary: Text
     url: Code
     change: Code = None
+    is_update: bool | None = None
+    is_correction: bool | None = None
+    event_type: Code = None
     related_id: int | None = None
     attachment_count: int | None = None
     revision_tag: str

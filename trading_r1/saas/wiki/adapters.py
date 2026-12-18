@@ -32,6 +32,7 @@ from trading_r1.saas.wiki.ingestion import (
 )
 from trading_r1.tools.data import bist
 from trading_r1.tools.data.market import bist_data, istfin
+from trading_r1.tools.data.market.snapshots import kap_flags
 
 _LOG = logging.getLogger(__name__)
 
@@ -80,7 +81,6 @@ _MATERIAL_ODA_TITLES = (
     "Sözleşme",
 )
 _DISCLOSURE_EVENT_KINDS = {"FR": "earnings", "CA": "corporate_action"}
-_KAP_UPDATE_MARKER = "DUZENLENEN"
 _KAP_CORPORATE_ACTION_TITLES = (
     "Payların Geri Alınması",
     "Kar Payı Dağıtım",
@@ -257,8 +257,7 @@ def normalize_kap_disclosures(
         has_content = "content" in item
         body = condense_disclosure_content(item.get("content") or []) if has_content else ""
         if provider == "kap":
-            is_update = str(item.get("change") or "").strip().upper() == _KAP_UPDATE_MARKER
-            is_correction = item.get("related_id") is not None
+            is_update, is_correction = kap_flags(item)
         else:
             is_update = bool(item.get("is_update", item.get("isUpdate", False)))
             is_correction = bool(item.get("is_correction", item.get("isCorrection", False)))
@@ -274,6 +273,7 @@ def normalize_kap_disclosures(
             "is_correction": is_correction,
         }
         if provider == "kap":
+            raw["event_type"] = disclosure_type
             raw.update(
                 {
                     k: item.get(k)
@@ -292,8 +292,8 @@ def normalize_kap_disclosures(
             url=f"https://www.kap.org.tr/tr/Bildirim/{filing_id}",
             published_at=published,
             updated_at=updated,
-            is_update=raw["is_update"],
-            is_correction=raw["is_correction"],
+            is_update=bool(is_update),
+            is_correction=bool(is_correction),
             disclosure_type=disclosure_type,
             entity_keys=keys,
         )

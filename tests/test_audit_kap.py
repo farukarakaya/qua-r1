@@ -177,6 +177,8 @@ class KapAuditTests(unittest.TestCase):
             {
                 "kap_change": "DUZENLENEN",
                 "kap_related_id": 4,
+                "kap_is_update": None,
+                "kap_is_correction": True,
                 "istfin_is_update": True,
                 "istfin_is_correction": False,
                 "istfin_updated_at": None,

@@ -65,7 +65,7 @@ Raw disclosure class differed on 46 items:
 | DKB | ODA | 2 |
 
 KAP DKB is absent from IstFin's request type list and IstFin splits those filings
-across three types. Preserve raw KAP class values in storage; the snapshot adapter
+across three types. The snapshot adapter
 keeps the raw class in raw payloads. It maps FR to an earnings event, ODA and DKB
 titles for buybacks, dividends, capital changes, conversions, non-equity
 instrument transactions and debt redemptions to a corporate action event and the
@@ -77,16 +77,21 @@ applies to both ODA and DKB and marks 184 rows.
 
 ### Update and correction flags
 
-IstFin marked 14 GARAN buyback notices (Payların Geri Alınmasına İlişkin
-Bildirim) as updates. The KAP company page carried no isChanged value for any of
-them. KAP's 19 DUZENLENEN rows on the six pages fall outside both windows, from
-2026-01-20 to 2026-12-17. No reference item was marked as a correction, and KAP's
-relatedDisclosureOid and relatedDisclosureIndex were null on all 907 rows. The
-two sources do not use equivalent update or correction signals. For saved KAP
-rows the adapter maps change DUZENLENEN to is_update (19 of 848 unique IDs) and
-keeps raw change values. A non-null related_id is treated as a correction link
-and maps to is_correction. No saved row carries one, so that mapping still needs
-a live correction example.
+IstFin marked 14 GARAN buybacks as updates. None had an isChanged marker on
+the KAP company list. On 2026-12-18 we checked the original detail pages.
+
+| Filing | List marker | Update answer | Correction answer |
+| --- | --- | --- | --- |
+| [GARAN 1712776](https://www.kap.org.tr/tr/Bildirim/1712776) | Empty | Yes | No |
+| [ASELS 1607068](https://www.kap.org.tr/tr/Bildirim/1607068) | DUZENLENEN | No | Yes |
+| [GARAN 1712944](https://www.kap.org.tr/tr/Bildirim/1712944) | DUZENLENEN | No | Yes |
+
+All three related IDs were null. The adapter reads the explicit Turkish
+answers from the detail first. It uses DUZENLENEN as a correction signal
+when the detail has no answer. It preserves related IDs separately.
+The snapshot tools return null for an unknown flag. The wiki's boolean
+columns record positive evidence only. The list alone cannot verify the
+14 updates, and the two correction samples fall outside the reference windows.
 
 ### Disclosure detail 1691844
 
@@ -163,18 +168,16 @@ Two point-in-time problems follow from the factors. The 2025-12 window dates
 the 2026-03 filing published 2026-05-04. The 2026-06 window dates (2026-08-03
 to 2026-08-14) use the 1.243172 restatement from the 2026-09 filing published
 2026-11-03 instead of the 1.177585 restatement available on 2026-08-03. IstFin
-therefore applies later restatements retroactively and inconsistently across
-windows. Its historical ratio series is not point-in-time and should not be
-used as the parity reference. Our engine also requires matching basis labels:
-the snapshot must either carry a distinct basis per restatement vintage, which
-produces null mixed-basis trailing metrics, or supply comparison statements in
-a common basis. The extractor does not rebase figures automatically.
+appears to apply later restatements retroactively in these samples. The
+reference history cannot establish point-in-time correctness.
 
-The borsapy parser exposes the prior comparative column as `previous` and
-`comparative_filing_from_kap` maps it, and it also emits basic and diluted EPS
-from typed-dimension rows with `eps` mapped into filings. NTGAZ PEG in the
-2026-12-10 row is null because the 2024-09-30 comparative EPS falls outside the
-saved company pages.
+**Ratio policy.** Use only statements published by the close. Require matching
+monetary basis, scope and sector for trailing inputs. No automatic rebasing.
+The mixed-basis values above are a diagnostic experiment. Replaying December 10
+with a distinct basis per statement vintage and its corresponding comparative
+gives P/B 0.8848. P/E, EV/sales, EV/EBITDA and PEG are null. Prior-year trailing
+EPS also lacks the September 2024 comparative. Missing values must remain visible
+in comparisons.
 
 ## Repeat the audit offline
 

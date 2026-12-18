@@ -109,7 +109,10 @@ class HistoricalTests(unittest.TestCase):
         data = snapshot()
         original = next(filing for filing in data.filings if filing.period == date(2024, 3, 31))
         original.basis = "2024-03"
-        self.assertIsNone(data.calculate()[1]["values"]["pe"])
+        values = data.calculate()[1]["values"]
+        self.assertEqual(
+            values, {"pe": None, "pb": 2, "evSales": None, "evEbitda": None, "peg": None}
+        )
         revised = original.model_dump()
         revised.update(
             basis="nominal", published_at="2025-05-05T15:30:00Z", earnings=10, source="restated"
@@ -259,6 +262,21 @@ class HistoricalTests(unittest.TestCase):
 
 
 class KapAdapterTests(unittest.TestCase):
+    def test_explicit_kap_answers_distinguish_updates_from_corrections(self):
+        for key, update, correction in [(1712776, "Evet", "Hayır"), (1607068, "Hayır", "Evet")]:
+            row = {
+                **disclosure(key),
+                "related_id": None,
+                "content": [
+                    {"type": "row", "label": "Yapılan Açıklama Güncelleme mi ?", "value": update},
+                    {"type": "row", "label": "Yapılan Açıklama Düzeltme mi ?", "value": correction},
+                ],
+            }
+            (source,) = normalize_kap_disclosures(None, [row], provider="kap").source_revisions
+            self.assertEqual(
+                (source.is_update, source.is_correction), (update == "Evet", correction == "Evet")
+            )
+
     def test_kap_classes_corporate_actions_and_flags(self):
         rows = [
             {**disclosure(1), "type": "FR"},
@@ -307,16 +325,17 @@ class KapAdapterTests(unittest.TestCase):
             {key: (source.is_update, source.is_correction) for key, source in sources.items()},
             {
                 "1": (False, False),
-                "2": (True, False),
-                "3": (False, True),
+                "2": (False, True),
+                "3": (False, False),
                 "4": (False, False),
                 "6": (False, False),
             },
         )
         self.assertEqual(sources["2"].raw_payload["change"], "DUZENLENEN")
-        self.assertTrue(sources["2"].raw_payload["is_update"])
+        self.assertIsNone(sources["2"].raw_payload["is_update"])
+        self.assertTrue(sources["2"].raw_payload["is_correction"])
         self.assertEqual(sources["3"].raw_payload["related_id"], 2)
-        self.assertTrue(sources["3"].raw_payload["is_correction"])
+        self.assertIsNone(sources["3"].raw_payload["is_correction"])
         changes = ingestion._Changes()
         ingestion._flag_disclosure(
             changes, {"XIST:TEST": uuid4()}, {sources["2"].disclosure_type}, False
@@ -422,6 +441,16 @@ class SnapshotIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 await conn.scalar(sa.text("select count(*) from wiki_validation.events")), 101
             )
             self.assertIsNone(await conn.scalar(sa.text("select to_regclass('wiki.events')")))
+
+    async def test_corporate_action_filter_preserves_class_and_unknown_flags(self):
+        row = {**disclosure(42), "type": "ODA", "title": "Payların Geri Alınması"}
+        await self.wiki.import_kap([row])
+        for kind in ("ODA", "CA"):
+            result = await self.call("kap_news", types=[kind])
+            (item,) = result.items
+            self.assertEqual((item.type, item.event_type), ("ODA", "CA"))
+            self.assertIsNone(item.is_update)
+            self.assertIsNone(item.is_correction)
 
     async def test_recalculation_and_comparison(self):
         data = snapshot()

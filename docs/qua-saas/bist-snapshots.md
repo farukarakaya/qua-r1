@@ -31,7 +31,10 @@ Imports commit in groups of 100 and checkpoint the input digest and offset in
 the same transaction. Rerun an interrupted import with the same inputs. Run
 one importer at a time. Import lists before details. Repeated IDs across
 companies must agree. A new revision of an ID preserves earlier sources.
-Full-text search uses the Turkish dictionary and Istanbul dates. Continue
+Full-text search uses the Turkish dictionary and Istanbul dates. Filters
+match either the raw KAP class (type) or the event classification (event_type).
+Unknown update and correction answers remain null. Import details to recover
+explicit answers that are absent from company lists. Continue
 with the same query and its returned cursor. All results represent partial
 coverage. A missing disclosure body produces an explicit error.
 

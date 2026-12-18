@@ -13,6 +13,7 @@ from borsapy.exceptions import DataNotAvailableError
 from borsapy.kap import parse_company, parse_disclosure
 
 from trading_r1.tools.data.market.istfin import DisclosureDetail, NewsOutput
+from trading_r1.tools.data.market.snapshots import kap_flags
 
 
 def read_list(html: str) -> dict[int, dict]:
@@ -75,7 +76,11 @@ def compare(filings: dict[int, dict], reference: NewsOutput) -> dict:
         if mismatch := [name for name, value in fields.items() if filings[row.id][name] != value]:
             differences[row.id] = mismatch
         change = filings[row.id]["change"]
-        if bool(change) != row.is_update or row.is_correction or row.updated_at is not None:
+        update, correction = kap_flags(filings[row.id])
+        if (bool(update), bool(correction)) != (
+            row.is_update,
+            row.is_correction,
+        ) or row.updated_at is not None:
             flags[row.id] = {
                 "kap_change": change,
                 "istfin_is_update": row.is_update,
@@ -107,6 +112,7 @@ def compare_detail(detail: dict, reference: DisclosureDetail) -> dict:
         "published_at": datetime.fromisoformat(detail["published_at"]),
         "symbols": set(detail["symbols"]),
     }
+    update, correction = kap_flags(detail)
     kap_attachments = {(a["name"] or "", a["url"] or "") for a in detail["attachments"]}
     istfin_attachments = {(a.name or "", a.url or "") for a in reference.attachments}
     return {
@@ -121,6 +127,8 @@ def compare_detail(detail: dict, reference: DisclosureDetail) -> dict:
         "flags": {
             "kap_change": detail.get("change"),
             "kap_related_id": detail.get("related_id"),
+            "kap_is_update": update,
+            "kap_is_correction": correction,
             "istfin_is_update": reference.is_update,
             "istfin_is_correction": reference.is_correction,
             "istfin_updated_at": reference.updated_at,
