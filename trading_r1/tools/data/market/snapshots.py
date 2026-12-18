@@ -57,6 +57,7 @@ class Filing(BaseModel):
     is_update: bool | None = None
     is_correction: bool | None = None
     event_type: Code = None
+    disclosure_class: Code = None
     related_id: int | None = None
     attachment_count: int | None = None
     revision_tag: str
@@ -104,7 +105,7 @@ class SnapshotReader(Protocol):
 def snapshot_specs(reader: SnapshotReader) -> tuple[ToolSpec, ...]:
     async def search(req: Search) -> Result:
         result = await reader.search(req)
-        return Result(result, Provenance(source="KAP company snapshots"))
+        return Result(result, Provenance(source="KAP snapshots"))
 
     async def read(req: Read) -> Result:
         item = await reader.disclosure(req.disclosure_id)

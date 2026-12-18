@@ -112,6 +112,20 @@ class SnapshotWiki:
         start = await self._resume("kap", "kap_disclosures", "global:kap", digest)
         for offset in range(start, len(items), 100):
             page = items[offset : offset + 100]
+            # Company and detail HTML carry only the broad class. Keep a known
+            # member-search type when enriching the same disclosure.
+            ids = [str(r["id"]) for r in page if "disclosure_class" not in r]
+            if ids:
+                item = _latest().c.item
+                query = sa.select(item).where(
+                    item["id"].astext.in_(ids), item.has_key("disclosure_class")
+                )
+                async with self.engine.connect() as conn:
+                    known = {int(r["id"]): r for r in await conn.scalars(query)}
+                for i, row in enumerate(page):
+                    previous = known.get(row["id"])
+                    if previous and previous["disclosure_class"] == row["type"]:
+                        page[i] = {**row, "disclosure_class": row["type"], "type": previous["type"]}
             batch = adapters.normalize_kap_disclosures(None, page, provider="kap")
             await self._write(batch, digest, offset + len(page))
 

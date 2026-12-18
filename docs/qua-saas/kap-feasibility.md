@@ -1,12 +1,53 @@
-# KAP feasibility audit, 2026-12-17
+# KAP feasibility audit, 2026-12-18
 
-**Decision.** Continue with company-level KAP ingestion. Keep IstFin in production
-and keep historical ratios on a separate validation track. After IstFin's daily
-quota reset, same-day references were captured for two disclosure windows, one
-disclosure detail and one day of NTGAZ ratios. The disclosure comparison matched
-IstFin on IDs, publication instants, titles, symbols and attachments. KAP class
-values, update flags and IstFin ratio values differ and must be resolved before
-any cutover. Market-wide ingestion and historical completeness remain unverified.
+**Decision.** Use native KAP member search types for market snapshot validation.
+Keep hosted routing unchanged. The sampled lists cover every IstFin ID, but
+update flags need detail reads and older history lacks an independent reference.
+Valuation remains a separate validation track.
+
+## Market and historical checks, 2026-12-18
+
+The Turkish [search form](https://www.kap.org.tr/tr/bildirim-sorgu) posts
+to `/tr/api/disclosure/members/byCriteria`. Use inclusive Istanbul dates and
+leave member type and other filters empty for the market comparison. Restricting
+member type to IGS missed 21 IstFin IDs on December 16. This sample covers the
+member search only. Separate fund coverage and server limits remain untested.
+
+| Istanbul date | KAP | IstFin | KAP only | IstFin only |
+| --- | ---: | ---: | ---: | ---: |
+| 2025-06-16 | 206 | Plan limit | | |
+| 2026-06-16 | 293 | Plan limit | | |
+| 2026-08-03 | 369 | Plan limit | | |
+| 2026-10-01 | 330 | 330 | 0 | 0 |
+| 2026-11-03 | 344 | 344 | 0 | 0 |
+| 2026-12-12 | 0 | 0 | 0 | 0 |
+| 2026-12-16 | 477 | 476 | 1 | 0 |
+| 2026-12-17 | 457 | 457 | 0 | 0 |
+
+All 1,607 shared IDs matched on publication instant, symbol set and
+`disclosureType` across 19 IstFin pages. KAP returned [1712525](https://www.kap.org.tr/tr/Bildirim/1712525)
+for DGNMO and OSTIM. Its detail loaded on KAP and returned HTTP 404 on IstFin.
+Keep the filing. Eleven KAP titles read Finansal Rapor where IstFin specified
+a bank (9), insurer (1) or financial institution (1). Preserve KAP titles.
+
+All 27 IstFin corrections had DUZENLENEN. The one DUZELTILEN filing was
+the superseded record. All 293 IstFin updates lacked a positive list marker.
+Detail checks on 1712776, 1712944 and 1691918 agreed with IstFin for an update,
+a correction and a superseded record respectively. These spot checks do not
+verify all 293 updates. Missing answers stay unknown.
+
+Single-day KAP records matched the corresponding slices of two-day searches
+for the three plan-limited days and December 16 and 17. Across four consecutive
+windows from 2025-12-17 through 2026-12-17, the six issuers below returned the
+same 848 unique IDs, titles, times, classes and symbol sets as their company
+pages. Native types matched all 74 earlier IstFin references, resolving the 46
+raw class differences below. These comparisons cannot rule out shared omissions
+or establish full archive coverage.
+
+Replaying all eight dates twice into fresh PostgreSQL produced 2,476 source
+revisions and 2,476 events. Paging by date and by native type reproduced
+exact IDs, timestamps and symbols for CA (615), DG (391), DUY (747), FR (111)
+and ODA (612). No provider responses or credentials are stored in the repo.
 
 ## Public pages sampled
 
@@ -32,8 +73,6 @@ does not establish a guaranteed retention period.
 
 | Capability | Finding |
 | --- | --- |
-| Search | The [search form](https://www.kap.org.tr/tr/bildirim-sorgu) offers dates. Custom historical queries, server pagination and older backfills remain unverified. |
-| Market-wide feed | The [home page](https://www.kap.org.tr/tr) and results page without a member supplied no usable filing list in initial HTML. Browser-loaded results remain unverified. |
 | Metadata | Next.js disclosureBasic records carry ID, Istanbul publication time, title, summary, class, stock codes, related stocks and attachment count. All 907 rows included the requested symbol after resolving long text references in filings 1700080 and 1671000. |
 | Classification | Observed FR, ODA, DG and DKB. DKB has no direct match in our IstFin request enum. Preserve raw values. The 19 DUZENLENEN rows do not establish separate correction and update flags. |
 | Details | Existing parser extracted text and one attachment name each for [1691844](https://www.kap.org.tr/tr/Bildirim/1691844) and [1691846](https://www.kap.org.tr/tr/Bildirim/1691846). Download links were present. A HEAD request for the first PDF returned HTTP 200 and application/pdf. Structured block equivalence remains unverified. |
@@ -65,7 +104,7 @@ Raw disclosure class differed on 46 items:
 | DKB | ODA | 2 |
 
 KAP DKB is absent from IstFin's request type list and IstFin splits those filings
-across three types. The snapshot adapter
+across three types. For company HTML alone the snapshot adapter
 keeps the raw class in raw payloads. It maps FR to an earnings event, ODA and DKB
 titles for buybacks, dividends, capital changes, conversions, non-equity
 instrument transactions and debt redemptions to a corporate action event and the
@@ -216,10 +255,8 @@ last index, blocked disclosures, details and attachments for hosted ingestion.
 Confirm historical coverage, permitted storage and redistribution, quota and
 hosted access before scheduling collection. No load testing was performed.
 
-The reference comparison covered complete recent and older windows for all six
-symbols. Before switching, resolve the type mapping for KAP DKB and ODA filings,
-the update and correction flag mismatch, and the detail body and EPS extraction
-gaps, then verify restartable ingestion without duplicate events. Historical
-ratios stay on a separate track: IstFin applies restatements retroactively, so
-the engine needs comparable-basis statement inputs before any ratio cutover.
+Before switching, verify archive coverage independently, validate update flags
+and detail bodies at scale, and resolve the EPS extraction gaps. Use native types
+for market ingestion. Company HTML alone still requires inference. Historical
+ratios require comparable statement bases because IstFin revises history.
 Prior-period comparative extraction is available through `--comparative`.

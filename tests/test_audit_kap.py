@@ -3,7 +3,14 @@
 import json
 import unittest
 
-from scripts.audit_kap import compare, compare_detail, read_detail, read_list
+from scripts.audit_kap import (
+    compare,
+    compare_detail,
+    compare_members,
+    read_detail,
+    read_list,
+    read_members,
+)
 from trading_r1.tools.data.market.istfin import DisclosureDetail, NewsOutput
 
 
@@ -75,6 +82,40 @@ def item(key: int, **fields) -> dict:
 
 
 class KapAuditTests(unittest.TestCase):
+    def test_member_search_native_types_and_page_coverage(self):
+        record = {
+            "disclosureIndex": 2,
+            "subject": item(2)["title"],
+            "publishDate": "03.11.2026 00:05:00",
+            "stockCodes": "TEST, ABC",
+            "relatedStocks": "ABC, XYZ",
+            "disclosureClass": "DKB",
+            "disclosureType": "DUY",
+            "modifyStatus": "DUZENLENEN",
+            "summary": None,
+            "attachmentCount": 0,
+        }
+        rows = read_members(json.dumps([record]))
+        self.assertEqual(rows[0]["disclosure_class"], "DKB")
+        coverage = {"queried_from": "2026-11-03", "queried_to": "2026-11-03", "narrowed": False}
+        first = NewsOutput(
+            coverage=coverage, items=[item(2, type="DUY", is_correction=True)], next_cursor=2
+        )
+        last = NewsOutput(coverage=coverage, items=[item(1)])
+        audit = compare_members(rows, [first, last])
+        self.assertEqual(audit["field_differences"], {})
+        self.assertEqual(audit["flag_differences"], {})
+        self.assertEqual(audit["reference_only"], [1])
+        for pages in ([first], [last, first], [first, first, last]):
+            with self.assertRaises(ValueError):
+                compare_members(rows, pages)
+        with self.assertRaises(ValueError):
+            read_members(json.dumps([record, record]))
+        with self.assertRaises(ValueError):
+            compare_members(
+                read_members(json.dumps([{**record, "publishDate": "02.11.2026 23:59:59"}])), [last]
+            )
+
     def test_midnight_and_incomplete_reference(self):
         filings = read_list(page(1, 2))
         reference = NewsOutput.model_validate(

@@ -27,11 +27,25 @@ uv run --locked python -m scripts.bist_snapshots query data.market.kap_disclosur
 uv run --locked python -m scripts.audit_kap NTGAZ.html --istfin ntgaz-reference.json
 ```
 
+For market validation, save the Turkish member search JSON array and every
+unfiltered IstFin NewsOutput page for exactly the same dates. Supply the pages
+in cursor order from the first through the final page. Verify the capture has
+no gaps because NewsOutput omits the incoming cursor.
+
+```sh
+uv run --locked python -m scripts.audit_kap members.json --members ist-00.json ist-01.json
+uv run --locked python -m scripts.bist_snapshots members members.json
+```
+
+Member results use KAP disclosureType for both type and event_type and retain
+disclosureClass as disclosure_class. Import member results before details to
+preserve the native type. See the [comparison results](kap-feasibility.md).
+
 Imports commit in groups of 100 and checkpoint the input digest and offset in
 the same transaction. Rerun an interrupted import with the same inputs. Run
 one importer at a time. Import lists before details. Repeated IDs across
 companies must agree. A new revision of an ID preserves earlier sources.
-Full-text search uses the Turkish dictionary and Istanbul dates. Filters
+Full-text search uses the Turkish dictionary and Istanbul dates. For HTML alone, filters
 match either the raw KAP class (type) or the event classification (event_type).
 Unknown update and correction answers remain null. Import details to recover
 explicit answers that are absent from company lists. Continue

@@ -1,7 +1,7 @@
 # Copyright 2026 Tauric Research
 # SPDX-License-Identifier: Apache-2.0
 
-"""Audit a saved KAP company results page or disclosure against IstFin references."""
+"""Audit saved KAP member results, company pages or disclosures against IstFin references."""
 
 import argparse
 import json
@@ -12,6 +12,7 @@ from pathlib import Path
 from borsapy.exceptions import DataNotAvailableError
 from borsapy.kap import parse_company, parse_disclosure
 
+from trading_r1.tools.data.bist import istanbul
 from trading_r1.tools.data.market.istfin import DisclosureDetail, NewsOutput
 from trading_r1.tools.data.market.snapshots import kap_flags
 
@@ -21,6 +22,47 @@ def read_list(html: str) -> dict[int, dict]:
         rows = parse_company(html)
     except DataNotAvailableError:
         raise ValueError("No valid KAP company rows found. Coverage is unknown.") from None
+    return index_rows(rows)
+
+
+def read_members(data: str) -> list[dict]:
+    """Decode the Turkish member search response, including related tickers."""
+    records = json.loads(data)
+    if not isinstance(records, list):
+        raise ValueError("Expected a KAP member results array.")
+    rows = []
+    seen = set()
+    for record in records:
+        key = record["disclosureIndex"]
+        if type(key) is not int or key <= 0 or key in seen:
+            raise ValueError("Invalid or duplicate KAP member ID.")
+        seen.add(key)
+        stamp = datetime.strptime(record["publishDate"], "%d.%m.%Y %H:%M:%S")
+        symbols = {
+            code.strip()
+            for field in ("stockCodes", "relatedStocks")
+            for code in (record[field] or "").split(",")
+            if code.strip()
+        }
+        if not record["disclosureType"] or not record["disclosureClass"]:
+            raise ValueError(f"Missing KAP classification for {key}.")
+        rows.append(
+            {
+                "id": key,
+                "title": record["subject"],
+                "published_at": stamp.replace(tzinfo=istanbul()).isoformat(),
+                "type": record["disclosureType"],
+                "disclosure_class": record["disclosureClass"],
+                "symbols": sorted(symbols),
+                "change": record["modifyStatus"],
+                "summary": record["summary"],
+                "attachment_count": record["attachmentCount"],
+            }
+        )
+    return rows
+
+
+def index_rows(rows: list[dict]) -> dict[int, dict]:
     filings = {}
     for item in rows:
         key = item["id"]
@@ -97,6 +139,30 @@ def compare(filings: dict[int, dict], reference: NewsOutput) -> dict:
     }
 
 
+def compare_members(rows: list[dict], pages: list[NewsOutput]) -> dict:
+    coverage = pages[0].coverage
+    if coverage.narrowed or not coverage.queried_from or not coverage.queried_to:
+        raise ValueError("Use an explicit, unnarrowed IstFin window.")
+    items = []
+    for i, page in enumerate(pages):
+        if page.coverage != coverage or (page.next_cursor is None) != (i == len(pages) - 1):
+            raise ValueError("Inconsistent or incomplete IstFin pages.")
+        if page.next_cursor is not None and (
+            not page.items or page.next_cursor != page.items[-1].id
+        ):
+            raise ValueError("Unexpected IstFin cursor.")
+        items.extend(page.items)
+    ids = [item.id for item in items]
+    if ids != sorted(set(ids), reverse=True):
+        raise ValueError("Duplicate or unordered IstFin IDs.")
+    filings = index_rows(rows)
+    dates = {r["published_at"].date() for r in filings.values()}
+    dates.update(_stamp(item.published_at).astimezone(istanbul()).date() for item in items)
+    if any(not coverage.queried_from <= d.isoformat() <= coverage.queried_to for d in dates):
+        raise ValueError("Records outside the reference window.")
+    return compare(filings, NewsOutput(items=items, coverage=coverage))
+
+
 def compare_detail(detail: dict, reference: DisclosureDetail) -> dict:
     fields = {
         "id": reference.id,
@@ -139,6 +205,12 @@ def compare_detail(detail: dict, reference: DisclosureDetail) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("page", type=Path, help="Saved Turkish results or disclosure HTML")
+    parser.add_argument(
+        "--members",
+        nargs="+",
+        type=Path,
+        help="Ordered market NewsOutput pages for a KAP member JSON file",
+    )
     parser.add_argument("--istfin", type=Path, help="Unfiltered single-symbol NewsOutput JSON")
     parser.add_argument("--report", type=Path, help="Markdown report citing KAP filings")
     parser.add_argument(
@@ -147,7 +219,17 @@ def main() -> None:
     parser.add_argument("--istfin-detail", type=Path, help="DisclosureDetail JSON for --detail-id")
     args = parser.parse_args()
     html = args.page.read_text(encoding="utf-8")
-    if args.detail_id is not None:
+    if args.members:
+        if args.detail_id or args.istfin_detail or args.istfin or args.report:
+            parser.error("Use --members alone.")
+        rows = read_members(html)
+        pages = [NewsOutput.model_validate_json(p.read_bytes()) for p in args.members]
+        result = {
+            "rows": len(rows),
+            "reference_rows": sum(len(p.items) for p in pages),
+            "comparison": compare_members(rows, pages),
+        }
+    elif args.detail_id is not None:
         if args.istfin_detail is None or args.istfin or args.report:
             parser.error("--detail-id compares one disclosure and requires --istfin-detail only.")
         result = {

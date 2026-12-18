@@ -247,7 +247,11 @@ def normalize_kap_disclosures(
         title = item.get("title") or f"KAP disclosure {filing_id}"
         raw_type = str(item.get("type") or "").upper()
         disclosure_type = raw_type
-        if provider == "kap" and is_kap_corporate_action({"type": raw_type, "title": title}):
+        if (
+            provider == "kap"
+            and "disclosure_class" not in item
+            and is_kap_corporate_action({"type": raw_type, "title": title})
+        ):
             disclosure_type = "CA"
         tags = {bist_key(tag) for tag in item.get("symbols") or ()}
         if not tags and symbol:
@@ -274,6 +278,8 @@ def normalize_kap_disclosures(
         }
         if provider == "kap":
             raw["event_type"] = disclosure_type
+            if "disclosure_class" in item:
+                raw["disclosure_class"] = item["disclosure_class"]
             raw.update(
                 {
                     k: item.get(k)

@@ -12,6 +12,7 @@ from pathlib import Path
 
 from borsapy.kap import parse_company, parse_disclosure
 
+from scripts.audit_kap import read_members
 from trading_r1.saas.db import create_hosted_async_engine
 from trading_r1.saas.wiki.snapshots import SnapshotWiki, ValuationSnapshot
 from trading_r1.tools.data.market.istfin import RatiosOutput
@@ -59,8 +60,9 @@ async def run(args):
         wiki = SnapshotWiki(engine)
         await wiki.initialize()
         match args.command:
-            case "companies":
-                rows = [row for page in args.pages for row in parse_company(page.read_text())]
+            case "companies" | "members":
+                parse = read_members if args.command == "members" else parse_company
+                rows = [row for page in args.pages for row in parse(page.read_text())]
                 await wiki.import_kap(rows)
                 return {"unique_ids": len({row["id"] for row in rows})}
             case "detail":
@@ -90,6 +92,7 @@ async def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("members").add_argument("pages", nargs="+", type=Path)
     commands.add_parser("companies").add_argument("pages", nargs="+", type=Path)
     filing = commands.add_parser("filing")
     filing.add_argument("--basis", required=True)

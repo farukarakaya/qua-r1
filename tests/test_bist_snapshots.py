@@ -452,6 +452,25 @@ class SnapshotIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(item.is_update)
             self.assertIsNone(item.is_correction)
 
+    async def test_native_type_survives_detail_and_overrides_title(self):
+        row = {**disclosure(42), "type": "ODA", "title": "Payların Geri Alınması"}
+        await self.wiki.import_kap([{**row, "disclosure_class": "DKB"}])
+        await self.wiki.import_kap(
+            [
+                {
+                    **row,
+                    "type": "DKB",
+                    "content": [{"type": "text", "value": "Body"}],
+                    "attachments": [],
+                }
+            ]
+        )
+        detail = (await self.call("kap_disclosure", disclosure_id=42)).disclosure
+        self.assertEqual(
+            (detail.type, detail.disclosure_class, detail.event_type), ("ODA", "DKB", "ODA")
+        )
+        self.assertEqual((await self.call("kap_news", types=["CA"])).items, [])
+
     async def test_recalculation_and_comparison(self):
         data = snapshot()
         await self.wiki.import_ratios(data)
