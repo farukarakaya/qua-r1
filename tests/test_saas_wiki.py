@@ -219,6 +219,49 @@ class WikiAdapterTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(field, message)
         self.assertNotIn("sensitive", message)
 
+    async def test_kap_reports_write_through_and_disclosure_reuse(self):
+        self.assertEqual(
+            service._cache_target("data.market.kap_reports", {"symbol": "NTGAZ.IS"}, {}),
+            ("kap", "kap_disclosures", "global:kap"),
+        )
+        batch = service.WikiService._tool_batch(
+            "data.market.kap_reports",
+            {"symbol": "NTGAZ.IS", "report_type": "activity"},
+            {
+                "items": [
+                    {
+                        "id": 1691846,
+                        "title": "Faaliyet Raporu (Konsolide)",
+                        "type": "FR",
+                        "disclosure_class": "FR",
+                        "symbols": ["NTGAZ"],
+                        "published_at": "2026-11-03T18:21:03+03:00",
+                        "year": 2026,
+                        "quarter": 3,
+                        "period": "3AB",
+                    }
+                ]
+            },
+            sector=None,
+        )
+        self.assertIsNotNone(batch)
+        self.assertEqual(batch.actor_kind, "write_through")
+        self.assertEqual(batch.source_revisions[0].raw_payload["period"], "3AB")
+
+        db = MagicMock()
+        db.connect.return_value.__aenter__ = AsyncMock(return_value=MagicMock())
+        db.connect.return_value.__aexit__ = AsyncMock(return_value=False)
+        wiki = service.WikiService(db)
+        stored = {"id": 1691844, "content": [{"type": "text", "value": "body"}]}
+        with patch.object(
+            service.wiki_query, "read_kap_disclosure_body", AsyncMock(return_value=stored)
+        ) as read_body:
+            found = await wiki.read_cached_fetch(
+                "data.market.kap_disclosure", {"disclosure_id": 1691844}
+            )
+        self.assertEqual(found, stored)
+        read_body.assert_awaited_once()
+
     def test_kap_silent_edit_keeps_the_event_and_changes_the_source_revision(self) -> None:
         row = {
             "id": 912345,

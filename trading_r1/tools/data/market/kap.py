@@ -5,7 +5,7 @@
 
 import hashlib
 import json
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import httpx
 
@@ -13,7 +13,7 @@ from trading_r1.contract.spec import ToolError
 from trading_r1.tools.data import bist
 from trading_r1.tools.data.bist import istanbul
 from trading_r1.tools.data.market.bist_ratios import calculate
-from trading_r1.tools.data.market.bist_schemas import RatiosRequest, ticker, window
+from trading_r1.tools.data.market.bist_schemas import RatiosRequest, ReportsRequest, ticker, window
 from trading_r1.tools.data.market.snapshots import (
     Daily,
     Detail,
@@ -22,6 +22,7 @@ from trading_r1.tools.data.market.snapshots import (
     Ratios,
     Search,
     kap_flags,
+    reports_spec,
     snapshot_specs,
 )
 from trading_r1.tools.data.wiki_port import current_wiki_port
@@ -177,22 +178,79 @@ class PublicBistReader:
             queried_to=end.isoformat(),
         )
 
-    async def disclosure(self, key: int) -> Detail:
+    async def _read_disclosure_raw(self, key: int) -> dict:
+        port = current_wiki_port()
+        if port is not None:
+            cached = await port.read_cached_fetch(
+                "data.market.kap_disclosure", {"disclosure_id": key}
+            )
+            if cached is not None and cached.get("id") == key and cached.get("content"):
+                return cached
         row = await bist.run(str(key), "KAP disclosure", lambda bp: bp.kap_disclosure(key))
         if row.get("id") != key or not row.get("content"):
             raise ToolError("KAP did not return the requested disclosure body.")
-        detail = _filing(row)
-        if port := current_wiki_port():
+        if port is not None:
+            detail = _filing(row)
             await port.record_tool_fetch(
                 "data.market.kap_disclosure",
                 {"disclosure_id": key},
                 {"disclosure": detail.model_dump(exclude_none=True)},
             )
-        return detail
+        return row
+
+    async def disclosure(self, key: int) -> Detail:
+        return _filing(await self._read_disclosure_raw(key))
+
+    async def reports(self, req: ReportsRequest) -> News:
+        code = ticker(req.symbol)
+        if req.report_type == "financial":
+            end = req.end or datetime.now(istanbul()).date()
+            start = req.start or (end - timedelta(days=365 * req.years))
+            if not 0 <= (end - start).days < 3653:
+                raise ToolError("Use a date range of 1 to 10 years for financial reports.")
+            rows = await bist.run(
+                code,
+                "KAP financial reports",
+                lambda bp: bp.kap_financial_reports(code, start=start, end=end, years=req.years),
+            )
+            queried_from, queried_to = start.isoformat(), end.isoformat()
+        else:
+            rows = await bist.run(
+                code,
+                f"KAP {req.report_type} reports",
+                lambda bp: bp.kap_company_reports(code, req.report_type),
+            )
+            queried_from = req.start.isoformat() if req.start else None
+            queried_to = req.end.isoformat() if req.end else None
+            if req.start or req.end:
+                rows = [
+                    row
+                    for row in rows
+                    if (not req.start or date.fromisoformat(row["published_at"][:10]) >= req.start)
+                    and (not req.end or date.fromisoformat(row["published_at"][:10]) <= req.end)
+                ]
+        matches = sorted(
+            (row for row in rows if not req.cursor or row["id"] < req.cursor),
+            key=lambda row: row["id"],
+            reverse=True,
+        )
+        page = matches[: req.limit]
+        items = [_filing(row) for row in page]
+        if items and (port := current_wiki_port()):
+            await port.record_tool_fetch(
+                "data.market.kap_reports", req.model_dump(mode="json"), {"items": page}
+            )
+        return News(
+            items=items,
+            next_cursor=items[-1].id if len(matches) > req.limit else None,
+            coverage="bounded",
+            queried_from=queried_from,
+            queried_to=queried_to,
+        )
 
     async def ratios(self, req: RatiosRequest) -> Ratios:
         symbol = "XIST:" + ticker(req.symbol)
-        rows = await calculate(req)
+        rows = await calculate(req, fetch_detail=self._read_disclosure_raw)
         if rows and (port := current_wiki_port()):
             await port.record_tool_fetch(
                 "data.market.bist_ratios",
@@ -215,4 +273,5 @@ class PublicBistReader:
         )
 
 
-KAP_SPECS = snapshot_specs(PublicBistReader(), live=True)
+_READER = PublicBistReader()
+KAP_SPECS = (*snapshot_specs(_READER, live=True), reports_spec(_READER))

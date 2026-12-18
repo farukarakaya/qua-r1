@@ -26,6 +26,7 @@ from trading_r1.saas.wiki.adapters import (
     normalize_dossier_period,
     resolve_bist_reporting_group,
 )
+from trading_r1.tools.data.bist import istanbul
 from trading_r1.tools.data.market.bist_data import BistDataRequest
 
 type Row = dict[str, Any]
@@ -524,6 +525,50 @@ async def fetch_source_revisions_by_ids(
         .order_by(revisions.c.id, links.c.is_primary.desc(), links.c.event_id)
     )
     return [_news_article(row) for row in (await conn.execute(stmt)).mappings()]
+
+
+async def read_kap_disclosure_body(conn: AsyncConnection, disclosure_id: int) -> Row | None:
+    """Reuse a previously stored KAP disclosure body and attachments from source_revisions."""
+    revisions = db.source_revisions.c
+    row = (
+        (
+            await conn.execute(
+                sa.select(revisions.raw_payload, revisions.url)
+                .where(
+                    revisions.provider == "kap",
+                    revisions.source_kind == "kap_disclosure",
+                    revisions.external_id == str(disclosure_id),
+                )
+                .order_by(revisions.commit_seq.desc())
+                .limit(1)
+            )
+        )
+        .mappings()
+        .first()
+    )
+    if row is None:
+        return None
+    raw = row["raw_payload"]
+    if not isinstance(raw, Mapping) or not raw.get("content"):
+        return None
+    published = raw.get("published_at")
+    if isinstance(published, str):
+        published = datetime.fromisoformat(published).astimezone(istanbul()).isoformat()
+    symbols = sorted(
+        {
+            str(sym).removeprefix("XIST:").strip()
+            for sym in (raw.get("symbols") or ())
+            if str(sym).strip()
+        }
+    )
+    item = dict(raw)
+    item["id"] = disclosure_id
+    item["symbols"] = symbols
+    if published is not None:
+        item["published_at"] = published
+    item["url"] = row["url"] or f"https://www.kap.org.tr/tr/Bildirim/{disclosure_id}"
+    item.setdefault("attachments", [])
+    return item
 
 
 async def search_stored_news(

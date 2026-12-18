@@ -18,21 +18,35 @@ Repeat the same query and dates with the returned cursor for the next page.
 Coverage is bounded. Read the detail to verify updates and corrections.
 An unknown flag stays null.
 
+Multi-year report archives are available through `data.market.kap_reports`:
+`financial` (up to 10 years of `Finansal Rapor` filings via `byCriteria`,
+preserving original filings and corrections), `activity` (`FAR`), `governance`
+(`KYUR`), `sustainability` (`SUR`), `dividend_policy` (`KDP`), and `valuation`
+(`DEG`).
+
 The ratio tool requests historical TRY market values (PD) from İş Yatırım and
-reads up to five financial reports from the available KAP company page. It
+discovers the required multi-year financial reports via KAP subject search. It
 uses a cutoff of 18:15 Istanbul time. The default window is 120 calendar days
-with up to 60 observations. A request can span at most 366 days. Only supported
-calendar-year TRY corporate reports can be parsed. Each reporting vintage has
-its own monetary basis. Interim reports can supply P/B but cannot establish
-trailing earnings or enterprise multiples across different bases. Missing
-or incompatible values stay null. Missing history and unsupported reports can
-produce an explicit error. Do not interpret a missing multiple as zero.
+with up to 60 observations. A request can span at most 366 days. It supports
+calendar-year TRY corporate, bank (`banks_role_*`), finance/leasing/factoring
+(`finance_role_*`), insurance (`insurance_role_*`), brokerage
+(`general_role_310003`), and holding (`holding_role_*`) reports in `TL`,
+`1.000 TL`, and `1.000.000 TL` scales, preferring consolidated filings over
+standalone when both exist. Interim trailing figures rebase the prior annual
+statement strictly point-in-time using only the prior fiscal year-end equity
+disclosed inside the current interim balance sheet. Financial firms omit
+enterprise multiples. Missing or incompatible values stay null. Missing history
+and unsupported reports produce an explicit error. Do not interpret a missing
+multiple as zero.
 
 Hosted tools write through to the stock wiki. Filtered tool results do not
-mark a company's whole history fresh. Dossiers refresh recent disclosures and
-ratios on demand. Scheduled bulk refreshes skip both, including jobs queued
-before the switch. Scheduled deep dives do not enable these public tools.
-There is no automatic fallback to IstFin.
+mark a company's whole history fresh. Previously retrieved KAP disclosure bodies
+and attachments stored in `source_revisions` are reused on subsequent
+`data.market.kap_disclosure` and `data.market.bist_ratios` calls without
+re-fetching from KAP. Dossiers refresh recent disclosures and ratios on demand.
+Scheduled bulk refreshes skip both, including jobs queued before the switch.
+Scheduled deep dives do not enable these public tools. There is no automatic
+fallback to IstFin.
 
 ## Offline validation
 

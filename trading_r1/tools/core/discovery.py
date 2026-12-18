@@ -37,6 +37,7 @@ _PUBLICATION = {
     "data_market_kap_disclosure": re.compile(r"(disclosure)\.published_at"),
     "data_market_istfin_news": re.compile(r"(items\[[0-9]+\])\.published_at"),
     "data_market_kap_news": re.compile(r"(items\[[0-9]+\])\.published_at"),
+    "data_market_kap_reports": re.compile(r"(items\[[0-9]+\])\.published_at"),
     "data_market_news": re.compile(r"(items\[[0-9]+\])\.published"),
 }
 _NOT_COMPANY_EVIDENCE = {NAME, BIST_SCREEN.name, "search"}

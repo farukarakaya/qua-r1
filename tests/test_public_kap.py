@@ -11,6 +11,7 @@ from trading_r1.assembly import catalog_tool_registry
 from trading_r1.contract.spec import ToolError
 from trading_r1.saas.wiki import adapters
 from trading_r1.tools.data.market import kap
+from trading_r1.tools.data.wiki_port import wiki_scope
 
 
 def member(key, kind="CA"):
@@ -157,8 +158,8 @@ class PublicKapTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(
                 borsapy,
-                "kap_disclosures",
-                return_value=dict(items=list(reports.values()), next_cursor=None),
+                "kap_financial_reports",
+                return_value=list(reports.values()),
             ),
             patch.object(borsapy, "kap_disclosure", side_effect=reports.__getitem__),
         ):
@@ -174,9 +175,295 @@ class PublicKapTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.rows[1].as_of_quarter, "2025-03")
         self.assertEqual(self.calls[0].url.host, "www.isyatirim.com.tr")
 
+    async def test_interim_point_in_time_rebasing_and_bank_taxonomy(self):
+        self.body = {
+            "ok": True,
+            "value": [dict(HGDG_HS_KODU="BNK", HGDG_TARIH="10-12-2026", PD=2_000_000)],
+        }
+        reports = {
+            10: dict(
+                id=10,
+                title="Finansal Rapor",
+                symbols=["BNK"],
+                type="FR",
+                year=2025,
+                quarter=4,
+                published_at="2026-02-20T18:30:00+03:00",
+                url="https://www.kap.org.tr/tr/Bildirim/10",
+                content=[
+                    dict(type="row", label="Sunum Para Birimi", value="1.000 TL"),
+                    dict(type="row", label="Finansal Tablo Niteliği", value="Konsolide"),
+                    dict(type="row", label="", value="Cari Dönem 01.01.2025 - 31.12.2025"),
+                    dict(
+                        type="fact",
+                        role="banks_role_210011",
+                        label="ifrs-full_Equity",
+                        value="1100",
+                    ),
+                    dict(
+                        type="fact",
+                        role="banks_role_210011",
+                        label="ifrs-full_NoncontrollingInterests",
+                        value="100",
+                    ),
+                    dict(
+                        type="fact",
+                        role="banks_role_310017",
+                        label="ifrs-full_ProfitLossAttributableToOwnersOfParent",
+                        value="400",
+                    ),
+                ],
+            ),
+            11: dict(
+                id=11,
+                title="Finansal Rapor",
+                symbols=["BNK"],
+                type="FR",
+                year=2026,
+                quarter=3,
+                published_at="2026-11-03T18:20:00+03:00",
+                url="https://www.kap.org.tr/tr/Bildirim/11",
+                content=[
+                    dict(type="row", label="Sunum Para Birimi", value="1.000 TL"),
+                    dict(type="row", label="Finansal Tablo Niteliği", value="Konsolide"),
+                    dict(
+                        type="row",
+                        label="",
+                        value="Cari Dönem 30.09.2026 | Önceki Dönem 31.12.2025",
+                    ),
+                    dict(
+                        type="row",
+                        label="",
+                        value=(
+                            "Cari Dönem 01.01.2026 - 30.09.2026"
+                            " | Önceki Dönem 01.01.2025 - 30.09.2025"
+                        ),
+                    ),
+                    dict(
+                        type="fact",
+                        role="banks_role_210011",
+                        label="ifrs-full_Equity",
+                        value="1350",
+                        previous="1100",
+                    ),
+                    dict(
+                        type="fact",
+                        role="banks_role_210011",
+                        label="ifrs-full_NoncontrollingInterests",
+                        value="100",
+                        previous="100",
+                    ),
+                    dict(
+                        type="fact",
+                        role="banks_role_310017",
+                        label="ifrs-full_ProfitLossAttributableToOwnersOfParent",
+                        value="400",
+                        previous="300",
+                    ),
+                ],
+            ),
+            # Standalone published 20 seconds later must not overwrite consolidated.
+            12: dict(
+                id=12,
+                title="Finansal Rapor",
+                symbols=["BNK"],
+                type="FR",
+                year=2026,
+                quarter=3,
+                published_at="2026-11-03T18:20:20+03:00",
+                url="https://www.kap.org.tr/tr/Bildirim/12",
+                content=[
+                    dict(type="row", label="Sunum Para Birimi", value="1.000 TL"),
+                    dict(type="row", label="Finansal Tablo Niteliği", value="Konsolide Olmayan"),
+                    dict(type="row", label="", value="Cari Dönem 01.01.2026 - 30.09.2026"),
+                    dict(
+                        type="fact", role="banks_role_210011", label="ifrs-full_Equity", value="500"
+                    ),
+                    dict(
+                        type="fact",
+                        role="banks_role_310017",
+                        label="ifrs-full_ProfitLoss",
+                        value="100",
+                    ),
+                ],
+            ),
+        }
+        with (
+            patch.object(borsapy, "kap_financial_reports", return_value=list(reports.values())),
+            patch.object(borsapy, "kap_disclosure", side_effect=reports.__getitem__),
+        ):
+            result = await self.call(
+                "bist_ratios",
+                symbol="BNK.IS",
+                metrics=["pe", "pb", "evSales", "evEbitda"],
+                start="2026-12-10",
+                end="2026-12-10",
+            )
+        # Consolidated bank: attributable equity = 1250k TRY, TTM earnings = 500k TRY.
+        self.assertEqual(
+            result.rows[0].values, {"pe": 4.0, "pb": 1.6, "evSales": None, "evEbitda": None}
+        )
+        self.assertEqual(result.rows[0].as_of_source, "https://www.kap.org.tr/tr/Bildirim/11")
+
     async def test_dossier_refresh_uses_one_bounded_company_request(self):
         with patch.object(kap, "fetch_members", return_value=[]) as fetch:
             batch = await adapters.fetch_kap_batch("XIST:ABC")
         codes, start, end = fetch.await_args.args
         self.assertEqual((codes, (end - start).days), (["ABC"], 29))
         self.assertEqual(batch.coverage.provider, "kap")
+
+    async def test_kap_reports_financial_and_specialized_archives_write_through(self):
+        recorded = []
+
+        class StubWiki:
+            async def read_cached_fetch(self, tool_name, args):
+                return None
+
+            async def record_tool_fetch(self, tool_name, args, result_payload, *, as_of=None):
+                recorded.append((tool_name, args, result_payload))
+
+        fin_rows = [
+            dict(
+                id=1352326,
+                title="Finansal Rapor",
+                type="FR",
+                disclosure_class="FR",
+                published_at="2024-10-31T18:18:37+03:00",
+                symbols=["NTGAZ"],
+                summary="",
+                change="DUZENLENEN",
+                attachment_count=1,
+                year=2024,
+                quarter=3,
+                url="https://www.kap.org.tr/tr/Bildirim/1352326",
+            ),
+            dict(
+                id=1351689,
+                title="Finansal Rapor",
+                type="FR",
+                disclosure_class="FR",
+                published_at="2024-10-30T18:19:17+03:00",
+                symbols=["NTGAZ"],
+                summary="",
+                change="DUZELTILEN",
+                attachment_count=1,
+                year=2024,
+                quarter=3,
+                url="https://www.kap.org.tr/tr/Bildirim/1351689",
+            ),
+        ]
+        act_rows = [
+            dict(
+                id=1691846,
+                title="Faaliyet Raporu (Konsolide)",
+                type="FR",
+                disclosure_class="FR",
+                published_at="2026-11-03T18:21:03+03:00",
+                symbols=["NTGAZ"],
+                summary="",
+                change=None,
+                attachment_count=1,
+                year=2026,
+                quarter=3,
+                period="3AB",
+                url="https://www.kap.org.tr/tr/Bildirim/1691846",
+            )
+        ]
+        with (
+            wiki_scope(StubWiki()),
+            patch.object(borsapy, "kap_financial_reports", return_value=fin_rows) as fin_mock,
+            patch.object(borsapy, "kap_company_reports", return_value=act_rows) as rep_mock,
+        ):
+            page1 = await self.call(
+                "kap_reports",
+                symbol="NTGAZ.IS",
+                report_type="financial",
+                years=3,
+                limit=1,
+            )
+            page2 = await self.call(
+                "kap_reports",
+                symbol="NTGAZ.IS",
+                report_type="financial",
+                years=3,
+                cursor=page1.next_cursor,
+                limit=1,
+            )
+            activity = await self.call(
+                "kap_reports",
+                symbol="XIST:NTGAZ",
+                report_type="activity",
+            )
+        self.assertEqual(fin_mock.call_count, 2)
+        rep_mock.assert_called_once_with("NTGAZ", "activity")
+        self.assertEqual([i.id for i in page1.items], [1352326])
+        self.assertTrue(page1.items[0].is_correction)
+        self.assertEqual(page1.next_cursor, 1352326)
+        self.assertEqual([i.id for i in page2.items], [1351689])
+        self.assertIsNone(page2.next_cursor)
+        self.assertEqual((activity.items[0].id, activity.items[0].period), (1691846, "3AB"))
+        self.assertEqual([r[0] for r in recorded], ["data.market.kap_reports"] * 3)
+
+    async def test_cached_kap_disclosure_reused_by_disclosure_and_ratios_without_refetch(self):
+        stored = {
+            10: dict(
+                id=10,
+                title="Finansal Rapor",
+                symbols=["ABC"],
+                type="FR",
+                year=2025,
+                quarter=4,
+                published_at="2026-02-20T18:30:00+03:00",
+                url="https://www.kap.org.tr/tr/Bildirim/10",
+                attachments=[
+                    {"name": "report.pdf", "url": "https://www.kap.org.tr/tr/api/file/download/a1"}
+                ],
+                content=[
+                    dict(type="row", label="Sunum Para Birimi", value="TL"),
+                    dict(type="row", label="Finansal Tablo Niteliği", value="Konsolide Olmayan"),
+                    dict(type="row", label="", value="Cari Dönem 01.01.2025 - 31.12.2025"),
+                    dict(
+                        type="fact",
+                        role="general_role_210015",
+                        label="ifrs-full_Equity",
+                        value="500",
+                    ),
+                    dict(
+                        type="fact",
+                        role="general_role_310000",
+                        label="ifrs-full_ProfitLoss",
+                        value="100",
+                    ),
+                ],
+            )
+        }
+        self.body = {
+            "ok": True,
+            "value": [dict(HGDG_HS_KODU="ABC", HGDG_TARIH="25-02-2026", PD=1000)],
+        }
+
+        class CachedWiki:
+            async def read_cached_fetch(self, tool_name, args):
+                if tool_name == "data.market.kap_disclosure":
+                    return stored.get(args["disclosure_id"])
+                return None
+
+            async def record_tool_fetch(self, tool_name, args, result_payload, *, as_of=None):
+                return None
+
+        with (
+            wiki_scope(CachedWiki()),
+            patch.object(borsapy, "kap_financial_reports", return_value=[stored[10]]),
+            patch.object(borsapy, "kap_disclosure", side_effect=AssertionError("must not refetch")),
+        ):
+            detail = await self.call("kap_disclosure", disclosure_id=10)
+            ratios = await self.call(
+                "bist_ratios",
+                symbol="ABC.IS",
+                metrics=["pe", "pb"],
+                start="2026-02-25",
+                end="2026-02-25",
+            )
+        self.assertEqual(detail.disclosure.id, 10)
+        self.assertEqual(detail.disclosure.attachments[0].name, "report.pdf")
+        self.assertEqual(ratios.rows[0].values, {"pe": 10.0, "pb": 2.0})

@@ -295,7 +295,14 @@ def normalize_kap_disclosures(
             raw.update(
                 {
                     k: item.get(k)
-                    for k in ("change", "related_id", "attachment_count", "year", "quarter")
+                    for k in (
+                        "change",
+                        "related_id",
+                        "attachment_count",
+                        "year",
+                        "quarter",
+                        "period",
+                    )
                 }
             )
         if has_content:

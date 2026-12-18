@@ -56,7 +56,11 @@ def _cache_target(tool_name: str, args: Row, payload: Row) -> tuple[str, str, st
             return None
         symbol = payload.get("symbol") or args.get("symbol")
         return ("borsapy", dataset, adapters.bist_key(symbol)) if symbol else None
-    if tool_name in {"data.market.kap_news", "data.market.kap_disclosure"}:
+    if tool_name in {
+        "data.market.kap_news",
+        "data.market.kap_disclosure",
+        "data.market.kap_reports",
+    }:
         return "kap", "kap_disclosures", "global:kap"
     if tool_name == "data.market.bist_ratios":
         return "qua", "daily_ratios", adapters.bist_key(args["symbol"])
@@ -260,6 +264,12 @@ class WikiService(WikiPort):
         )
 
     async def read_cached_fetch(self, tool_name: str, args: Row) -> Row | None:
+        if tool_name == "data.market.kap_disclosure":
+            disclosure_id = args.get("disclosure_id")
+            if isinstance(disclosure_id, int) and disclosure_id > 0:
+                async with self.worker_db.connect() as conn:
+                    return await wiki_query.read_kap_disclosure_body(conn, disclosure_id)
+            return None
         target = _cache_target(tool_name, args, {})
         if target is None:
             return None
@@ -351,7 +361,7 @@ class WikiService(WikiPort):
         financial_group: str | None = None,
     ) -> IngestBatch | None:
         match tool_name:
-            case "data.market.kap_news":
+            case "data.market.kap_news" | "data.market.kap_reports":
                 batch = adapters.normalize_kap_disclosures(None, payload["items"], provider="kap")
             case "data.market.kap_disclosure":
                 batch = adapters.normalize_kap_disclosures(

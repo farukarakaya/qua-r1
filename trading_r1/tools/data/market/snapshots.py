@@ -17,6 +17,7 @@ from trading_r1.tools.data.market.bist_schemas import (
     NewsRequest,
     RatioRow,
     RatiosRequest,
+    ReportsRequest,
 )
 
 
@@ -60,6 +61,9 @@ class Filing(BaseModel):
     disclosure_class: Code = None
     related_id: int | None = None
     attachment_count: int | None = None
+    year: int | None = None
+    quarter: int | None = None
+    period: Code = None
     revision_tag: str
     citation: int | None = None
 
@@ -70,8 +74,6 @@ class Block(ContentBlock):
 
 
 class Detail(Filing):
-    year: int | None = None
-    quarter: int | None = None
     content: list[Block]
     attachments: list[Attachment]
 
@@ -102,6 +104,28 @@ class SnapshotReader(Protocol):
     async def search(self, req: Search) -> News: ...
     async def disclosure(self, key: int) -> Detail: ...
     async def ratios(self, req: RatiosRequest) -> Ratios: ...
+
+
+def reports_spec(reader: object) -> ToolSpec:
+    async def reports(req: ReportsRequest) -> Result:
+        result = await reader.reports(req)
+        return Result(result, Provenance(source="KAP"))
+
+    return ToolSpec(
+        name="data_market_kap_reports",
+        display_name="data.market.kap_reports",
+        result_kind="data",
+        tier="deferred",
+        description=(
+            "List multi-year KAP report archives for one BIST company: financial reports "
+            "(up to 10 years, preserving corrections), activity reports, corporate governance, "
+            "sustainability, dividend policy, or valuation reports. Continue with next_cursor."
+        ),
+        request_schema=ReportsRequest,
+        handler=reports,
+        output=News,
+        tags=("BIST", "KAP"),
+    )
 
 
 def snapshot_specs(reader: SnapshotReader, *, live: bool = False) -> tuple[ToolSpec, ...]:

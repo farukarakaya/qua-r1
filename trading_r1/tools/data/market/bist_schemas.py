@@ -98,3 +98,30 @@ class RatioRow(ProviderRow):
     as_of_quarter: Code = Field(validation_alias="asOfQuarter")
     as_of_source: Code = Field(validation_alias="asOfSource")
     values: dict[str, Multiple]
+
+
+ReportType = Literal[
+    "financial",
+    "activity",
+    "governance",
+    "sustainability",
+    "dividend_policy",
+    "valuation",
+]
+
+
+class ReportsRequest(DateWindow):
+    symbol: Symbol = Field(description="Qualified BIST stock, e.g. XIST:THYAO or THYAO.IS.")
+    report_type: ReportType = Field(
+        description="financial (Finansal Rapor), activity (Faaliyet Raporu), "
+        "governance (Kurumsal Yönetim Uyum Raporu), sustainability (Sürdürülebilirlik or TSRS), "
+        "dividend_policy (Kar Dağıtım Politikası), or valuation (Değerleme Raporu)."
+    )
+    years: int = Field(
+        3,
+        ge=1,
+        le=10,
+        description="Lookback years when start is omitted for financial reports (1 to 10).",
+    )
+    cursor: int | None = Field(None, gt=0, description="next_cursor from the previous page.")
+    limit: int = Field(20, ge=1, le=100)

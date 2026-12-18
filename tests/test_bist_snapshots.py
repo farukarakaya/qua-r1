@@ -260,6 +260,171 @@ class HistoricalTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "prior-period"):
             comparative_filing_from_kap(detail, basis="nominal", sector="industrial")
 
+    def test_point_in_time_ias29_rebasing_and_correction_timeline(self):
+        # Strictly point-in-time: Q2 uses its own 1.2x factor (not Q3's later 1.25x);
+        # day before a correction sees the original filing and day after sees the correction.
+        filings = [
+            statement(
+                "2025-12-31",
+                "2026-02-25T19:00:00+03:00",
+                100,
+                basis="fy25",
+                equity=500,
+                sales=1000,
+                ebitda=200,
+                eps=1.0,
+                source="KAP:1",
+            ),
+            statement(
+                "2026-06-30",
+                "2026-08-03T19:00:00+03:00",
+                60,
+                basis="q2_orig",
+                equity=600,
+                prior_year_end_equity=600,  # factor = 600 / 500 = 1.2
+                sales=600,
+                ebitda=120,
+                net_debt=0,
+                eps=0.6,
+                source="KAP:2",
+            ),
+            statement(
+                "2025-06-30",
+                "2026-08-03T19:00:00+03:00",
+                50,
+                basis="q2_orig",
+                equity=None,
+                sales=500,
+                ebitda=100,
+                net_debt=None,
+                eps=0.5,
+                source="KAP:2#comparative",
+            ),
+            # Correction issued next day revises Q2 earnings from 60 to 80.
+            statement(
+                "2026-06-30",
+                "2026-08-04T19:00:00+03:00",
+                80,
+                basis="q2_corr",
+                equity=600,
+                prior_year_end_equity=600,
+                sales=600,
+                ebitda=120,
+                net_debt=0,
+                eps=0.8,
+                source="KAP:3",
+            ),
+            statement(
+                "2025-06-30",
+                "2026-08-04T19:00:00+03:00",
+                50,
+                basis="q2_corr",
+                equity=None,
+                sales=500,
+                ebitda=100,
+                net_debt=None,
+                eps=0.5,
+                source="KAP:3#comparative",
+            ),
+        ]
+        snap = ValuationSnapshot.model_validate(
+            {
+                "symbol": "TEST.IS",
+                "filings": filings,
+                "capital": [
+                    {
+                        "effective": "2025-01-01",
+                        "published_at": "2025-01-01T00:00Z",
+                        "shares": 100,
+                        "source": "cap",
+                    }
+                ],
+                "closes": [
+                    {"at": "2026-08-04T18:15:00+03:00", "source": "raw", "unadjusted_try": 13},
+                    {"at": "2026-08-05T18:15:00+03:00", "source": "raw", "unadjusted_try": 15},
+                ],
+            }
+        )
+        before_corr, after_corr = snap.calculate()
+        # Before correction: TTM earnings = 1.2 * 100 + 60 - 50 = 130 -> PE = 1300 / 130 = 10.
+        self.assertAlmostEqual(before_corr["values"]["pe"], 10.0)
+        self.assertAlmostEqual(before_corr["values"]["evSales"], 1.0)
+        self.assertEqual(before_corr["as_of_source"], "KAP:2")
+        # After correction: TTM earnings = 1.2 * 100 + 80 - 50 = 150 -> PE = 1500 / 150 = 10.
+        self.assertAlmostEqual(after_corr["values"]["pe"], 10.0)
+        self.assertEqual(after_corr["as_of_source"], "KAP:3")
+
+    def test_multi_sector_scales_and_taxonomies(self):
+        # Holding company in 1.000.000 TL scale and insurance company in TL scale.
+        holding = {
+            **disclosure(20),
+            "year": 2026,
+            "quarter": 3,
+            "url": "KAP:20",
+            "content": [
+                {"type": "row", "label": "Sunum Para Birimi", "value": "1.000.000 TL"},
+                {"type": "row", "label": "Finansal Tablo Niteliği", "value": "Konsolide"},
+                {
+                    "type": "row",
+                    "label": "",
+                    "value": "Cari Dönem 30.09.2026 | Önceki Dönem 31.12.2025",
+                },
+                {"type": "row", "label": "", "value": "Cari Dönem 01.01.2026 - 30.09.2026"},
+                {
+                    "type": "fact",
+                    "role": "holding_role_210015",
+                    "label": "ifrs-full_EquityAttributableToOwnersOfParent",
+                    "value": "850",
+                    "previous": "840",
+                },
+                {
+                    "type": "fact",
+                    "role": "holding_role_310004",
+                    "label": "ifrs-full_ProfitLossAttributableToOwnersOfParent",
+                    "value": "56",
+                },
+            ],
+        }
+        h = filing_from_kap(holding, basis="KAP:20")
+        self.assertEqual(h.sector, "financial")
+        self.assertEqual(h.equity, 850_000_000.0)
+        self.assertEqual(h.prior_year_end_equity, 840_000_000.0)
+        self.assertEqual(h.earnings, 56_000_000.0)
+
+        insurer = {
+            **disclosure(21),
+            "year": 2026,
+            "quarter": 3,
+            "url": "KAP:21",
+            "content": [
+                {"type": "row", "label": "Sunum Para Birimi", "value": "TL"},
+                {"type": "row", "label": "Finansal Tablo Niteliği", "value": "Konsolide"},
+                {"type": "row", "label": "", "value": "Cari Dönem 01.01.2026 - 30.09.2026"},
+                {
+                    "type": "fact",
+                    "role": "insurance_role_210004",
+                    "label": "ifrs-full_Equity",
+                    "value": "5000",
+                },
+                {
+                    "type": "fact",
+                    "role": "insurance_role_210004",
+                    "label": "ifrs-full_NoncontrollingInterests",
+                    "value": "500",
+                },
+                {
+                    "type": "fact",
+                    "role": "insurance_role_310010",
+                    "label": "ifrs-full_ProfitLossAttributableToOwnersOfParent",
+                    "value": "1200",
+                },
+            ],
+        }
+        ins = filing_from_kap(insurer, basis="KAP:21")
+        self.assertEqual(ins.sector, "financial")
+        self.assertEqual(ins.equity, 4500.0)
+        self.assertEqual(ins.earnings, 1200.0)
+
 
 class KapAdapterTests(unittest.TestCase):
     def test_explicit_kap_answers_distinguish_updates_from_corrections(self):

@@ -31,6 +31,8 @@ class Filing(Evidence):
     net_debt: float | None = None
     # Cumulative year-to-date basic earnings per share from continuing operations.
     eps: float | None = None
+    # Prior fiscal year-end attributable equity disclosed inside this filing (point-in-time).
+    prior_year_end_equity: float | None = None
 
     @field_validator("period")
     @classmethod
@@ -77,11 +79,29 @@ def _year_before(day: date) -> date:
     return day.replace(year=day.year - 1)
 
 
+def _is_comparative(filing: Filing) -> bool:
+    return filing.source.endswith("#comparative")
+
+
+def _select_scope(visible_all: list[Filing]) -> str | None:
+    if not visible_all:
+        return None
+    primaries = [f for f in visible_all if not _is_comparative(f)]
+    pool = primaries or visible_all
+    if any(f.scope == "consolidated" for f in pool):
+        return "consolidated"
+    return pool[-1].scope
+
+
 def _ttm(
-    visible: dict[date, Filing], anchor: Filing, end: date
+    primary: dict[date, Filing],
+    latest: dict[date, Filing],
+    by_basis: dict[tuple[str, date], Filing],
+    anchor: Filing,
+    end: date,
 ) -> tuple[dict[str, float | None] | None, list[Filing]]:
     """Trailing values for a period end from calendar-year cumulative statements."""
-    current = visible.get(end)
+    current = by_basis.get((anchor.basis, end)) or latest.get(end)
     if current is None:
         return None, []
     if end.month == 12:
@@ -92,20 +112,77 @@ def _ttm(
         ):
             return None, []
         return {name: getattr(current, name) for name in _INCOME}, [current]
-    annual = visible.get(date(end.year - 1, 12, 31))
-    prior = visible.get(_year_before(end))
+
+    annual_end = date(end.year - 1, 12, 31)
+    prior_end = _year_before(end)
+    annual = (
+        by_basis.get((anchor.basis, annual_end))
+        or primary.get(annual_end)
+        or latest.get(annual_end)
+    )
+    prior = by_basis.get((anchor.basis, prior_end)) or latest.get(prior_end)
     if annual is None or prior is None:
         return None, []
-    used = (annual, prior, current)
     if any(
-        (f.scope, f.basis, f.sector) != (anchor.scope, anchor.basis, anchor.sector) for f in used
+        (f.scope, f.basis, f.sector) != (anchor.scope, anchor.basis, anchor.sector)
+        for f in (prior, current)
     ):
         return None, []
+
+    if (annual.scope, annual.basis, annual.sector) == (
+        anchor.scope,
+        anchor.basis,
+        anchor.sector,
+    ):
+        factor = 1.0
+    elif (
+        (annual.scope, annual.sector) == (anchor.scope, anchor.sector)
+        and current.prior_year_end_equity is not None
+        and current.prior_year_end_equity > 0
+        and annual.equity is not None
+        and annual.equity > 0
+    ):
+        # Strictly point-in-time restatement ratio disclosed in current's balance sheet.
+        factor = current.prior_year_end_equity / annual.equity
+    else:
+        return None, []
+
     values = {}
     for name in _INCOME:
-        av, pv, yv = (getattr(f, name) for f in used)
-        values[name] = av + yv - pv if None not in (av, pv, yv) else None
+        av, pv, yv = (getattr(f, name) for f in (annual, prior, current))
+        values[name] = factor * av + yv - pv if None not in (av, pv, yv) else None
     return values, [prior, annual, current]
+
+
+def _prior_ttm_eps(
+    primary: dict[date, Filing],
+    latest: dict[date, Filing],
+    by_basis: dict[tuple[str, date], Filing],
+    current: Filing,
+) -> tuple[float | None, list[Filing]]:
+    prior_end = _year_before(current.period)
+    direct, components = _ttm(primary, latest, by_basis, current, prior_end)
+    if direct is not None and direct["eps"] is not None:
+        return direct["eps"], components
+    if current.period.month == 12:
+        return None, []
+    prev_anchor = primary.get(prior_end)
+    prior_comp = by_basis.get((current.basis, prior_end))
+    if prev_anchor is None or prior_comp is None:
+        return None, []
+    prev_ttm, prev_components = _ttm(primary, latest, by_basis, prev_anchor, prior_end)
+    if prev_ttm is None or prev_ttm["eps"] is None:
+        return None, []
+    if (
+        prev_anchor.eps is None
+        or prior_comp.eps is None
+        or prev_anchor.eps <= 0
+        or prior_comp.eps <= 0
+    ):
+        return None, []
+    # Rebase prior-year TTM EPS to current's basis and share count via current's comparative.
+    rebase = prior_comp.eps / prev_anchor.eps
+    return prev_ttm["eps"] * rebase, prev_components
 
 
 def multiples(
@@ -113,16 +190,30 @@ def multiples(
 ) -> dict:
     at = price.at.astimezone(_ISTANBUL)
     day = at.date()
-    visible = {}
-    for filing in sorted(filings, key=lambda f: f.published_at):
-        if filing.published_at <= at and filing.period <= day:
-            visible[filing.period] = filing
+    visible_all = [
+        filing
+        for filing in sorted(filings, key=lambda f: f.published_at)
+        if filing.published_at <= at and filing.period <= day
+    ]
+    scope = _select_scope(visible_all)
+    scoped = [f for f in visible_all if f.scope == scope] if scope else []
+
+    latest: dict[date, Filing] = {}
+    primary: dict[date, Filing] = {}
+    by_basis: dict[tuple[str, date], Filing] = {}
+    for filing in scoped:
+        latest[filing.period] = filing
+        by_basis[(filing.basis, filing.period)] = filing
+        if not _is_comparative(filing):
+            primary[filing.period] = filing
+
     shares = max(
         (s for s in capital if s.published_at <= at and s.effective <= day),
         key=lambda s: (s.effective, s.published_at),
         default=None,
     )
-    current = visible[max(visible)] if visible else None
+    anchor_pool = primary or latest
+    current = anchor_pool[max(anchor_pool)] if anchor_pool else None
     inputs = [price]
     if isinstance(price, Close) and shares:
         inputs.append(shares)
@@ -135,7 +226,7 @@ def multiples(
         else (price.unadjusted_try * shares.shares if shares and shares.shares else None)
     )
     if cap and current:
-        trailing, components = _ttm(visible, current, current.period)
+        trailing, components = _ttm(primary, latest, by_basis, current, current.period)
         if current.period.month != 12 and components:
             inputs.extend([components[1], components[0]])
 
@@ -152,8 +243,7 @@ def multiples(
             values["evSales"] = ratio(ev, ttm("sales"))
             values["evEbitda"] = ratio(ev, ttm("ebitda"))
         eps = ttm("eps")
-        prior_ttm, prior_components = _ttm(visible, current, _year_before(current.period))
-        previous = prior_ttm["eps"] if prior_ttm is not None else None
+        previous, prior_components = _prior_ttm_eps(primary, latest, by_basis, current)
         if values["pe"] and eps and previous and eps > previous > 0:
             values["peg"] = ratio(values["pe"], 100 * (eps / previous - 1))
             inputs.extend(prior_components)
