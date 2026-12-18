@@ -300,21 +300,6 @@ class DatasetFreshnessTests(unittest.TestCase):
         self.assertFalse(decision.fresh)
         self.assertEqual(decision.reason, "invalidated")
 
-    def test_istfin_ratios_cached_before_the_close_expire_after_it(self) -> None:
-        row = {
-            "fetched_at": datetime(2026, 12, 2, 15, 0, tzinfo=UTC),
-            "invalidated_at": None,
-            "as_of": "2026-12-02",
-        }
-        before_close = service._cache_fresh(
-            row, "istfin_ratios", datetime(2026, 12, 2, 15, 0, tzinfo=UTC)
-        )
-        after_close = service._cache_fresh(
-            row, "istfin_ratios", datetime(2026, 12, 2, 15, 30, tzinfo=UTC)
-        )
-        self.assertTrue(before_close.fresh)
-        self.assertFalse(after_close.fresh)
-
 
 class DisclosureInvalidationTests(unittest.TestCase):
     def test_fr_and_ca_disclosures_invalidate_the_matching_datasets(self) -> None:
@@ -354,7 +339,7 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
             yield conn
 
         conn.begin = connect
-        dossier = WikiService(Mock(connect=connect, begin=connect), enable_istfin=False)
+        dossier = WikiService(Mock(connect=connect, begin=connect), enable_kap=False)
 
         @asynccontextmanager
         async def lock(_key, _deadline):
@@ -936,7 +921,7 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(failed["status"], "refresh_failed")
         self.assertEqual(failed["failed_statement_sources"], ["balance_sheet"])
 
-    def test_missing_datasets_include_core_and_enabled_istfin_families(self) -> None:
+    def test_missing_datasets_include_core_and_enabled_kap_families(self) -> None:
         now = datetime(2026, 12, 2, tzinfo=UTC)
         fresh = {"fetched_at": now, "invalidated_at": None}
         bundle = {dataset: fresh for dataset in ("income_statement", "balance_sheet")}
@@ -955,7 +940,7 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
         key = "XIST:LILAK"
         worker_db = Mock()
         worker_db.connect = lambda: _ConnectionContext()
-        wiki = WikiService(worker_db, enable_istfin=False)
+        wiki = WikiService(worker_db, enable_kap=False)
         locked = False
         profile_started = False
         profile_cancelled = False
@@ -1044,7 +1029,7 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
         }
         worker_db = Mock()
         worker_db.connect = lambda: _ConnectionContext()
-        service = WikiService(worker_db, enable_istfin=False)
+        service = WikiService(worker_db, enable_kap=False)
         with (
             patch.object(query, "resolve_entity_key", AsyncMock(return_value=(key, entity))),
             patch.object(query, "read_entity_cache_bundle", AsyncMock(return_value={})),
@@ -1132,7 +1117,7 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
         ]
         worker_db = Mock()
         worker_db.connect = lambda: _ConnectionContext()
-        wiki_service = WikiService(worker_db, enable_istfin=False)
+        wiki_service = WikiService(worker_db, enable_kap=False)
         with (
             patch.object(service, "utc_now", return_value=now),
             patch.object(query, "resolve_entity_key", AsyncMock(side_effect=resolve)),
@@ -1185,7 +1170,7 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
             patch.object(query, "resolve_entity_key", AsyncMock(return_value=(key, entity))),
             patch.object(wiki, "_persist_tool_fetch", persist),
             patch.object(bist_data, "_fetch", side_effect=fetch),
-            patch.object(service.bist, "run", side_effect=run),
+            patch.object(bist_data.bist, "run", side_effect=run),
         ):
             await wiki._refresh_bist_dataset(key, "income_statement")
             await wiki._refresh_bist_dataset(key, "cash_flow")
@@ -1220,7 +1205,7 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
             patch.object(query, "resolve_entity_key", AsyncMock(return_value=(key, entity))),
             patch.object(wiki, "_persist_tool_fetch", persist),
             patch.object(bist_data, "_fetch", side_effect=fetch),
-            patch.object(service.bist, "run", side_effect=run),
+            patch.object(bist_data.bist, "run", side_effect=run),
         ):
             await wiki._refresh_bist_dataset(key, "income_statement")
         payload = persist.await_args.args[2]
@@ -1240,7 +1225,7 @@ class BistDossierTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cached.payload["notes"], live.payload["notes"])
 
 
-class IstfinPacingTests(unittest.IsolatedAsyncioTestCase):
+class DisclosureRefreshTests(unittest.IsolatedAsyncioTestCase):
     def test_material_disclosure_filter_and_body_condensing(self) -> None:
         self.assertTrue(adapters.is_material_kap_disclosure({"type": "FR"}))
         self.assertTrue(adapters.is_material_kap_disclosure({"type": "CA"}))
@@ -1264,21 +1249,7 @@ class IstfinPacingTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(text), 20)
         self.assertTrue(text.startswith("Başlık Sözleşme"))
 
-    def test_retry_after_above_the_retry_window_is_not_retried_early(self) -> None:
-        self.assertIsNone(
-            jobs._retry_after_seconds(
-                ToolError("IstFin rate limit reached. Retry after 9 seconds.")
-            )
-        )
-        self.assertEqual(
-            jobs._retry_after_seconds(
-                ToolError("IstFin rate limit reached. Retry after 4 seconds.")
-            ),
-            4.0,
-        )
-        self.assertEqual(jobs._retry_after_seconds(ToolError("rate limited")), 1.1)
-
-    async def _run_refresh(self, family: str, responses: list) -> tuple:
+    async def test_stale_queued_jobs_skip_public_kap_and_ratios(self):
         registered = {}
 
         def register(**options):
@@ -1288,105 +1259,17 @@ class IstfinPacingTests(unittest.IsolatedAsyncioTestCase):
 
             return decorate
 
-        @asynccontextmanager
-        async def lock(_self, _key, _deadline):
-            yield Mock(begin=_ConnectionContext)
-
-        fetch = AsyncMock(side_effect=responses)
-        record = AsyncMock()
-        ingest = AsyncMock()
-        database = Mock(dispose=AsyncMock())
-        fetch_name = "fetch_news" if family == "kap_disclosures" else "fetch_ratios"
         with (
             patch.object(jobs.DBOS, "step", side_effect=register),
             patch.object(jobs.DBOS, "workflow", side_effect=register),
-            patch.object(jobs, "create_hosted_async_engine", return_value=database),
-            patch.object(service.SourceRefresher, "refresh_lock", lock),
-            patch.object(service.SourceRefresher, "coverage", AsyncMock(return_value={})),
-            patch.object(service.IngestionService, "ingest_batch", ingest),
-            patch.object(service.IngestionService, "record_coverage_failure", record),
-            patch.object(query, "resolve_entity_key", AsyncMock(return_value=("XIST:TEST", None))),
-            patch.object(istfin, fetch_name, fetch),
-            patch.object(jobs, "_refresh_material_bodies", AsyncMock(return_value=0)),
-            patch.object(jobs.asyncio, "sleep", AsyncMock()) as sleep,
+            patch.object(jobs, "create_hosted_async_engine") as engine,
         ):
-            jobs.register_refresh_workflow(
-                HostedConfig(database_url="postgresql://test", enable_istfin=True)
-            )
-            count = await registered["qua_wiki_refresh_sources"](["XIST:TEST"], family)
-        database.dispose.assert_awaited_once()
-        return count, fetch, sleep, record, ingest
-
-    @staticmethod
-    def _kap_page(disclosure_id: int, next_cursor: int | None) -> istfin.NewsOutput:
-        return istfin.NewsOutput(
-            items=[
-                istfin.Disclosure(
-                    id=disclosure_id,
-                    title="Company disclosure",
-                    type="ODA",
-                    published_at="2026-12-02",
-                    symbols=["XIST:TEST"],
-                    is_update=False,
-                    is_correction=False,
+            jobs.register_refresh_workflow(HostedConfig())
+            for family in ("kap_disclosures", "daily_ratios"):
+                self.assertEqual(
+                    await registered["qua_wiki_refresh_sources"](["XIST:TEST"], family), 0
                 )
-            ],
-            next_cursor=next_cursor,
-            coverage=istfin.Coverage(narrowed=False),
-        )
-
-    async def test_istfin_retries_the_rate_limited_kap_page_with_its_cursor(self) -> None:
-        rate_limit = ToolError("Retry after 2 seconds.", code="istfin_rate_limit")
-        count, fetch, sleep, record, ingest = await self._run_refresh(
-            "kap_disclosures", [self._kap_page(101, 10), rate_limit, self._kap_page(102, None)]
-        )
-
-        self.assertEqual(count, 1)
-        self.assertEqual([call.args[0].cursor for call in fetch.await_args_list], [None, 10, 10])
-        self.assertEqual(sleep.await_count, 2)
-        self.assertAlmostEqual(sleep.await_args_list[0].args[0], 1.1, delta=0.1)
-        self.assertAlmostEqual(sleep.await_args_list[1].args[0], 2.0, delta=0.1)
-        record.assert_not_awaited()
-        ingest.assert_awaited_once()
-        batch = ingest.await_args.args[1]
-        self.assertEqual({r.external_id for r in batch.source_revisions}, {"101", "102"})
-        self.assertIsNone(batch.coverage.error_code)
-
-    async def test_istfin_keeps_partial_kap_pages_when_a_rate_limit_cannot_be_retried(self) -> None:
-        rate_limit = ToolError("Retry after 9 seconds.", code="istfin_rate_limit")
-        count, fetch, sleep, record, ingest = await self._run_refresh(
-            "kap_disclosures", [self._kap_page(101, 10), rate_limit]
-        )
-
-        self.assertEqual(count, 0)
-        self.assertEqual([call.args[0].cursor for call in fetch.await_args_list], [None, 10])
-        sleep.assert_awaited_once()  # Pacing between pages, without a rate-limit retry.
-        record.assert_not_awaited()
-        ingest.assert_awaited_once()
-        batch = ingest.await_args.args[1]
-        self.assertEqual([r.external_id for r in batch.source_revisions], ["101"])
-        self.assertEqual(batch.coverage.cursor_state["next_cursor"], 10)
-        self.assertEqual(batch.coverage.error_code, "istfin_rate_limit")
-
-    async def test_istfin_persists_final_ratios_failure_once(self) -> None:
-        for code, message, attempts in (
-            ("istfin_rate_limit", "Retry after 9 seconds.", 1),
-            ("istfin_quota", "Retry after 2 seconds.", 1),
-            ("istfin_rate_limit", "Rate limited.", 2),
-        ):
-            with self.subTest(code=code, message=message):
-                count, fetch, sleep, record, ingest = await self._run_refresh(
-                    "daily_ratios", [ToolError(message, code=code) for _ in range(attempts)]
-                )
-
-                self.assertEqual(count, 0)
-                self.assertEqual(fetch.await_count, attempts)
-                self.assertEqual(sleep.await_count, attempts - 1)
-                if attempts > 1:
-                    self.assertAlmostEqual(sleep.await_args.args[0], 1.1, delta=0.1)
-                record.assert_awaited_once()
-                self.assertEqual(record.await_args.kwargs["error_code"], code)
-                ingest.assert_not_awaited()
+            engine.assert_not_called()
 
     def test_hosted_config_accepts_retired_wiki_keys(self) -> None:
         cfg = HostedConfig.from_env(

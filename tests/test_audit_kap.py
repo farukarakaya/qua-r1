@@ -9,9 +9,9 @@ from scripts.audit_kap import (
     compare_members,
     read_detail,
     read_list,
-    read_members,
 )
 from trading_r1.tools.data.market.istfin import DisclosureDetail, NewsOutput
+from trading_r1.tools.data.market.kap import read_members
 
 
 def page(*ids: int, change: dict[int, str] | None = None) -> str:

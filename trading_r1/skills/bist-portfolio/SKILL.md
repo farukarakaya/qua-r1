@@ -89,16 +89,16 @@ requires_tools:
      Never cite structured feed lag behind a newer KAP `Finansal Rapor` as a late company filing.
      When a dossier shows a newer KAP financial report, mixed statement periods, or statement
      refresh errors, reconcile against the newer filing (`data_market_bist` with
-     `cadence="quarterly"`, `data_market_istfin_disclosure`, or primary sources) before using
+     `cadence="quarterly"`, `data_market_kap_disclosure`, or primary sources) before using
      older statements to justify a trim, sell, or ranking change; if still unresolved, report it
      as a data gap and keep the action conditional. Filter out GYO and holding-company fair-value
      revaluation noise here by checking operating cash flow less capex (with period and material
      one-offs), not headline ROE or P/E alone.
    - **Governance:** Dossier events only cover recent items. For finalists, check the latest
      annual audit opinion, key notes, board oversight, related-party transactions, and material
-     legal, customs, or regulatory disputes. When IstFin is available, filter a dated range with
-     `data_market_istfin_news` (using `types`/`query` or higher `limit` before paginating
-     `next_cursor`) and read key filings via `data_market_istfin_disclosure`. Without IstFin,
+     legal, customs, or regulatory disputes. When KAP tools are available, filter a dated range with
+     `data_market_kap_news` (using `types`/`query` or higher `limit` before paginating
+     `next_cursor`) and read key filings via `data_market_kap_disclosure`. Without those tools,
      use `data_market_news` with `data_market_bist` (`dataset="disclosure"`) or web search. Cite
      filings read and dates covered. For governance-sensitive rankings, move finalists with a
      material concern or unresolved check to a watchlist (or state if none qualify).

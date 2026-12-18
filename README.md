@@ -46,7 +46,7 @@ uv run trading-r1
 
 No API key is needed to open the terminal UI. For Tauric model or data access, [sign up](https://tauric.ai/signup), [create a key](https://tauric.ai/settings/api-keys), and run `uv run trading-r1 secrets set TAURIC_API_KEY`. You can also set `TAURIC_API_KEY` in the backend's environment.
 
-Tauric is the default source for macro data and U.S. market data; no data-mode setting is needed. There are no direct FRED/ALFRED or TCMB EVDS3 adapters. For BIST price history and optional IstFin tools, see the [manual](MANUAL.md).
+Tauric is the default source for macro data and U.S. market data; no data-mode setting is needed. There are no direct FRED/ALFRED or TCMB EVDS3 adapters. For on-demand KAP filings and BIST multiples, see [BIST data and coverage](docs/qua-saas/bist-snapshots.md).
 
 ## Choose a model
 

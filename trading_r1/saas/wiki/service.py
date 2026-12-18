@@ -10,7 +10,7 @@ import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
-from datetime import date, datetime, time
+from datetime import date, datetime
 from typing import Any, Protocol
 
 import sqlalchemy as sa
@@ -28,21 +28,18 @@ from trading_r1.saas.wiki.freshness import (
 )
 from trading_r1.saas.wiki.ingestion import CoverageWindow, IngestBatch, IngestionService
 from trading_r1.saas.wiki.radar import prune_radar_view
-from trading_r1.tools.data import bist
-from trading_r1.tools.data.market import bist_data, istfin
+from trading_r1.tools.data.market import bist_data
 from trading_r1.tools.data.wiki_port import WikiPort
 
 _LOG = logging.getLogger(__name__)
 BACKGROUND_REFRESH_TIMEOUT_S = 60.0
 SOURCE_PROVIDERS = {
-    "kap_disclosures": "istfin",
+    "kap_disclosures": "kap",
     "daily_prices": "borsapy",
     "financial_statements": "borsapy",
-    "daily_ratios": "istfin",
+    "daily_ratios": "qua",
 }
-_CACHEABLE_DATASETS = frozenset(
-    bist_data._CACHEABLE_DATASETS | {"istfin_disclosure", "istfin_ratios"}
-)
+_CACHEABLE_DATASETS = bist_data._CACHEABLE_DATASETS
 type Row = dict[str, Any]
 
 
@@ -59,14 +56,10 @@ def _cache_target(tool_name: str, args: Row, payload: Row) -> tuple[str, str, st
             return None
         symbol = payload.get("symbol") or args.get("symbol")
         return ("borsapy", dataset, adapters.bist_key(symbol)) if symbol else None
-    if tool_name == "data.market.istfin_disclosure":
-        return "istfin", "istfin_disclosure", f"KAP:{args['disclosure_id']}"
-    if tool_name == "data.market.istfin_ratios":
-        return "istfin", "istfin_ratios", adapters.bist_key(args["symbol"])
-    if tool_name == "data.market.istfin_news":
-        symbols = args.get("symbols") or []
-        key = adapters.bist_key(symbols[0]) if len(symbols) == 1 else "global:kap"
-        return "istfin", "istfin_news", key
+    if tool_name in {"data.market.kap_news", "data.market.kap_disclosure"}:
+        return "kap", "kap_disclosures", "global:kap"
+    if tool_name == "data.market.bist_ratios":
+        return "qua", "daily_ratios", adapters.bist_key(args["symbol"])
     return None
 
 
@@ -75,25 +68,6 @@ def _cache_fresh(
 ) -> FreshnessDecision:
     if row is None:
         return FreshnessDecision(False, "unchecked")
-    if dataset == "istfin_ratios":
-        as_of = row.get("as_of")
-        try:
-            day = date.fromisoformat(str(as_of)[:10])
-        except ValueError:
-            day = None
-        covered_through = (
-            datetime.combine(day, time.max, tzinfo=bist.istanbul()) if day is not None else None
-        )
-        return is_coverage_usable(
-            "daily_ratios",
-            {
-                **row,
-                "last_checked_at": row["fetched_at"],
-                "covered_through": covered_through,
-            },
-            now=now,
-            force_refresh=force,
-        )
     return is_coverage_fresh(
         dataset,
         row["fetched_at"],
@@ -111,18 +85,12 @@ class SourceRefresher:
         worker_db: AsyncEngine,
         *,
         fetchers: Mapping[str, Callable[[str], Awaitable[IngestBatch]]] | None = None,
-        enable_istfin: bool = True,
-        fetch_istfin_news: Callable[[istfin.NewsRequest], Awaitable[istfin.NewsOutput]]
-        | None = None,
-        fetch_istfin_ratios: Callable[[istfin.RatiosRequest], Awaitable[istfin.RatiosOutput]]
-        | None = None,
+        enable_kap: bool = True,
         max_concurrent_locks: int = 2,
     ) -> None:
         self.worker_db = worker_db
         self.fetchers = fetchers or {}
-        self.enable_istfin = enable_istfin
-        self.fetch_istfin_news = fetch_istfin_news
-        self.fetch_istfin_ratios = fetch_istfin_ratios
+        self.enable_kap = enable_kap
         self.ingestion = IngestionService()
         # Cap simultaneous advisory-lock connections so parallel dossier refreshes cannot
         # consume the whole DB pool and deadlock inner dataset queries.
@@ -182,7 +150,7 @@ class SourceRefresher:
         }
 
     def enabled(self, family: str) -> bool:
-        return self.enable_istfin or SOURCE_PROVIDERS[family] != "istfin"
+        return self.enable_kap or family not in {"kap_disclosures", "daily_ratios"}
 
     @staticmethod
     def fresh(family: str, row: Row, now: datetime, *, force: bool = False) -> FreshnessDecision:
@@ -201,31 +169,19 @@ class SourceRefresher:
         key: str,
         family: str,
         entity: Row,
-        coverage_row: Mapping[str, Any],
         deadline: float,
     ) -> IngestBatch | ToolError:
         fetch = self.fetchers.get(family)
         try:
-            if family == "kap_disclosures" and fetch is None:
-                # The pager retains verified pages when its remaining time expires.
-                remaining = deadline - asyncio.get_running_loop().time()
-                if remaining <= 0:
-                    raise TimeoutError
-                return await adapters.fetch_istfin_kap_batch(
-                    key,
-                    fetch=self.fetch_istfin_news,
-                    timeout_s=remaining,
-                    cursor_state=coverage_row.get("cursor_state"),
-                )
             async with asyncio.timeout_at(deadline):
                 if fetch is not None:
                     return await fetch(key)
                 if family == "daily_prices":
                     return await adapters.fetch_bist_prices_batch(key)
+                if family == "kap_disclosures":
+                    return await adapters.fetch_kap_batch(key)
                 if family == "daily_ratios":
-                    return await adapters.fetch_istfin_ratios_batch(
-                        key, fetch=self.fetch_istfin_ratios
-                    )
+                    return await adapters.fetch_qua_ratios_batch(key)
                 return await adapters.fetch_bist_statements_batch(
                     key,
                     financial_group=entity.get("financial_group"),
@@ -281,7 +237,7 @@ class SourceRefresher:
                         return None
                     return coverage.get("error_message") or coverage.get("status")
                 _, entity = await wiki_query.resolve_entity_key(conn, key)
-            batch = await self._fetch_batch(key, family, entity or {}, coverage, deadline)
+            batch = await self._fetch_batch(key, family, entity or {}, deadline)
             if isinstance(batch, IngestBatch) and batch.actor_kind != actor_kind:
                 batch = replace(batch, actor_kind=actor_kind)
             return await self._ingest_refresh(conn, key, family, batch, now)
@@ -293,14 +249,14 @@ class WikiService(WikiPort):
         worker_db: AsyncEngine,
         *,
         fetchers: Mapping[str, Callable[[str], Awaitable[IngestBatch]]] | None = None,
-        enable_istfin: bool = True,
+        enable_kap: bool = True,
     ) -> None:
         self.worker_db = worker_db
-        self.enable_istfin = enable_istfin
+        self.enable_kap = enable_kap
         self.sources = SourceRefresher(
             worker_db,
             fetchers=fetchers,
-            enable_istfin=enable_istfin,
+            enable_kap=enable_kap,
         )
 
     async def read_cached_fetch(self, tool_name: str, args: Row) -> Row | None:
@@ -381,15 +337,16 @@ class WikiService(WikiPort):
         financial_group: str | None = None,
     ) -> IngestBatch | None:
         match tool_name:
-            case "data.market.istfin_news":
-                symbols = args.get("symbols") or []
-                batch = adapters.normalize_istfin_disclosures(
-                    symbols[0] if len(symbols) == 1 else None, payload["items"]
+            case "data.market.kap_news":
+                batch = adapters.normalize_kap_disclosures(None, payload["items"], provider="kap")
+            case "data.market.kap_disclosure":
+                batch = adapters.normalize_kap_disclosures(
+                    None, [payload["disclosure"]], provider="kap"
                 )
-            case "data.market.istfin_disclosure":
-                batch = adapters.normalize_istfin_disclosures(None, [payload["disclosure"]])
-            case "data.market.istfin_ratios":
-                batch = adapters.normalize_istfin_ratios(payload["symbol"], payload["rows"])
+            case "data.market.bist_ratios":
+                batch = adapters.normalize_daily_ratios(
+                    payload["symbol"], payload["rows"], provider="qua"
+                )
             case "data.market.bist" if payload["dataset"] in (
                 "income_statement",
                 "balance_sheet",
@@ -575,7 +532,7 @@ class WikiService(WikiPort):
         view["freshness"]["daily_prices"] = asdict(
             is_coverage_usable("daily_prices", coverage.get("daily_prices", {}), now=now)
         )
-        if self.enable_istfin:
+        if self.enable_kap:
             view["freshness"]["daily_ratios"] = asdict(
                 is_coverage_usable("daily_ratios", coverage.get("daily_ratios", {}), now=now)
             )
@@ -655,7 +612,7 @@ class WikiService(WikiPort):
             force_refresh=force_refresh,
         ).fresh:
             missing.append("daily_prices")
-        if self.enable_istfin:
+        if self.enable_kap:
             if not is_coverage_usable(
                 "daily_ratios",
                 coverage.get("daily_ratios", {}),
@@ -676,10 +633,7 @@ class WikiService(WikiPort):
         if dataset in SOURCE_PROVIDERS:
             async with self.worker_db.connect() as conn:
                 _, entity = await wiki_query.resolve_entity_key(conn, key)
-                coverage_row = (await self.sources.coverage(conn, key)).get(dataset, {})
-            batch = await self.sources._fetch_batch(
-                key, dataset, entity or {}, coverage_row, deadline
-            )
+            batch = await self.sources._fetch_batch(key, dataset, entity or {}, deadline)
             async with self.worker_db.connect() as conn:
                 await self.sources._ingest_refresh(conn, key, dataset, batch, utc_now())
             if isinstance(batch, ToolError):

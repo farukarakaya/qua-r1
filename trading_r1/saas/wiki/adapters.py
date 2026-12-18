@@ -1,11 +1,10 @@
 # Copyright 2026 Tauric Research
 # SPDX-License-Identifier: Apache-2.0
 
-"""Normalize approved IstFin and borsapy data into wiki batches."""
+"""Normalize BIST data and historical references into wiki batches."""
 
 from __future__ import annotations
 
-import asyncio
 import calendar
 import logging
 import re
@@ -31,7 +30,7 @@ from trading_r1.saas.wiki.ingestion import (
     _hash,
 )
 from trading_r1.tools.data import bist
-from trading_r1.tools.data.market import bist_data, istfin
+from trading_r1.tools.data.market import bist_data
 from trading_r1.tools.data.market.snapshots import kap_flags
 
 _LOG = logging.getLogger(__name__)
@@ -835,132 +834,29 @@ async def fetch_bist_index_components(index_symbol: str = "XIST:XU100") -> list[
     return rows
 
 
-async def fetch_istfin_kap_batch(
-    symbol: str,
-    *,
-    fetch: Callable[[istfin.NewsRequest], Awaitable[istfin.NewsOutput]] | None = None,
-    timeout_s: float = 8,
-    cursor_state: Mapping[str, Any] | None = None,
-) -> IngestBatch:
-    fetch = fetch or istfin.fetch_news
-    checked_at = utc_now()
-    if (
-        isinstance(cursor_state, Mapping)
-        and cursor_state.get("next_cursor") is not None
-        and cursor_state.get("start")
-        and cursor_state.get("end")
-    ):
-        cursor: int | None = int(cursor_state["next_cursor"])
-        start = date.fromisoformat(str(cursor_state["start"]))
-        end = date.fromisoformat(str(cursor_state["end"]))
-    else:
-        end = checked_at.astimezone(bist.istanbul()).date()
-        start = end - timedelta(days=29)
-        cursor = None
-    items, error = [], None
-    more = False
-    try:
-        async with asyncio.timeout(timeout_s):
-            for _ in range(3):
-                page = await fetch(
-                    istfin.NewsRequest(
-                        symbols=[bist_key(symbol)], start=start, end=end, cursor=cursor, limit=100
-                    )
-                )
-                items.extend(row.model_dump(mode="json") for row in page.items)
-                more = page.next_cursor is not None
-                if not more:
-                    break
-                if cursor == page.next_cursor:
-                    raise ToolError("IstFin repeated a KAP page cursor.", code="wiki_partial")
-                cursor = page.next_cursor
-    except TimeoutError:
-        error = ToolError("IstFin KAP refresh timed out.", code="wiki_timeout", retry="later")
-    except Exception as exc:
-        error = (
-            exc if isinstance(exc, ToolError) else _provider_failure("IstFin", "KAP disclosures")
-        )
-    if error and not items:
-        raise error from None
-    if more and error is None:
-        error = ToolError("The KAP page limit was reached.", code="wiki_partial")
-    next_cursor_state = (
-        {"next_cursor": cursor, "start": start.isoformat(), "end": end.isoformat()} if error else {}
-    )
-    completed_through: datetime | None = None
-    if error is None:
-        today_trt = checked_at.astimezone(bist.istanbul()).date()
-        completed_through = (
-            datetime.combine(end, time(23, 59, 59), bist.istanbul()).astimezone(UTC)
-            if end < today_trt
-            else checked_at
-        )
-    try:
-        batch = normalize_istfin_disclosures(
-            symbol,
-            items,
-            covered_from=_stamp(start) if error is None else None,
-            covered_through=completed_through,
-            cursor_state=next_cursor_state,
-            checked_at=checked_at,
-        )
-    except (KeyError, TypeError, ValueError):
-        raise _provider_failure("IstFin", "KAP disclosures") from None
-    return (
-        replace(
-            batch,
-            coverage=replace(
-                batch.coverage,
-                error_code=error.code or "wiki_provider_error",
-                error_message=str(error),
-            ),
-        )
-        if error
-        else batch
+async def fetch_kap_batch(key: str) -> IngestBatch:
+    from trading_r1.tools.data.market.bist_schemas import ticker, window
+    from trading_r1.tools.data.market.kap import fetch_members
+
+    start, end = window(None, None, 30, 92)
+    checked = utc_now()
+    rows = await fetch_members([ticker(key)], start, end)
+    return normalize_kap_disclosures(
+        key,
+        rows,
+        provider="kap",
+        covered_from=_stamp(start),
+        covered_through=checked,
+        checked_at=checked,
     )
 
 
-async def fetch_istfin_ratios_batch(
-    symbol: str,
-    *,
-    fetch: Callable[[istfin.RatiosRequest], Awaitable[istfin.RatiosOutput]] | None = None,
-) -> IngestBatch:
-    fetch = fetch or istfin.fetch_ratios
-    checked_at = utc_now()
-    end = _latest_close(checked_at.astimezone(bist.istanbul())).date()
-    try:
-        req = istfin.RatiosRequest(
-            symbol=bist_key(symbol),
-            start=end - timedelta(days=7),
-            end=end,
-            metrics=list(_RATIO_KEYS),
-        )
-        out = await fetch(req)
-        batch = normalize_istfin_ratios(
-            symbol,
-            [row.model_dump(mode="json") for row in out.rows],
-            covered_from=_stamp(out.coverage.queried_from),
-            covered_through=_stamp(out.coverage.queried_to),
-            checked_at=checked_at,
-        )
-        if batch.observations:
-            latest_day = max(obs.period_end for obs in batch.observations)
-            coverage = replace(batch.coverage, covered_through=_stamp(latest_day))
-            if latest_day < end:
-                coverage = replace(
-                    coverage,
-                    error_code="missing_latest_session",
-                    error_message=(
-                        f"Latest BIST ratios for {end.isoformat()} are not yet available from "
-                        "IstFin."
-                    ),
-                )
-            return replace(batch, coverage=coverage)
-    except ToolError:
-        raise
-    except Exception:
-        raise _provider_failure("IstFin", "daily ratios") from None
-    raise ToolError(f"IstFin returned no supported daily ratios for {req.symbol}.")
+async def fetch_qua_ratios_batch(key: str) -> IngestBatch:
+    from trading_r1.tools.data.market.bist_ratios import calculate
+    from trading_r1.tools.data.market.bist_schemas import RatiosRequest
+
+    rows = await calculate(RatiosRequest(symbol=key))
+    return normalize_daily_ratios(key, rows, provider="qua")
 
 
 async def _fetch_statements(

@@ -518,7 +518,6 @@ async def admit_run_in_tx(
     profile_snap: dict[str, Any] = {
         "profile": config.model_profile,
         "reader_profile": config.reader_profile,
-        "enable_istfin": config.enable_istfin,
     }
     if config.allowed_tools is not None:
         profile_snap["allowed_tools"] = list(config.allowed_tools)

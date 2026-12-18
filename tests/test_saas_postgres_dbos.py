@@ -1211,8 +1211,7 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
 
         cfg = self._config(
             model_profile="gpt",
-            enable_istfin=True,
-            allowed_tools=("web.search", "web.visit", "core.calc", "data.market.istfin_news"),
+            allowed_tools=("web.search", "web.visit", "core.calc", "data.market.kap_news"),
             provider_credentials={"OPENAI_API_KEY": "tenant-openai-secret"},
         )
 
@@ -1252,7 +1251,7 @@ class SaasPostgresDbosTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("remember", observed_tool_names[0])
                 self.assertNotIn("read_doc", observed_tool_names[0])
                 self.assertNotIn("data_macro_turkey", observed_tool_names[0])
-                self.assertIn("data.market.istfin_news", observed_prompts[0])
+                self.assertIn("data.market.kap_news", observed_prompts[0])
                 self.assertNotIn("data.macro.turkey", observed_prompts[0])
 
                 rep = (await client.get(f"/api/v1/workspaces/{ws}/runs/{rid}/report")).json()[

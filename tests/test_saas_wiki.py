@@ -21,7 +21,6 @@ from trading_r1.saas.wiki.freshness import (
     is_refresh_due,
 )
 from trading_r1.tools.data import bist
-from trading_r1.tools.data.market import istfin
 
 
 class WikiFreshnessTests(unittest.TestCase):
@@ -139,7 +138,6 @@ class WikiCitationTests(unittest.IsolatedAsyncioTestCase):
             decision_checkpoint=None,
             model_profile="gpt",
             reader_profile="gpt-reader",
-            enable_istfin=False,
             allowed_tools=(),
             per_run_timeout_s=5,
             per_run_tool_limit=5,
@@ -635,36 +633,6 @@ class WikiAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(decision.fresh)
         self.assertEqual(decision.reason, "holiday_grace")
 
-    async def test_kap_later_page_error_preserves_verified_page_and_cursor(self) -> None:
-        disclosure = istfin.Disclosure(
-            id=912345,
-            type="FR",
-            title="Quarterly filing",
-            symbols=["THYAO"],
-            published_at="2026-10-15T14:00:00+03:00",
-            is_update=False,
-            is_correction=False,
-        )
-        page = istfin.NewsOutput(
-            items=[disclosure], next_cursor=42, coverage=istfin.Coverage(narrowed=False)
-        )
-        fetch = AsyncMock(
-            side_effect=[page, ToolError("IstFin is unavailable.", code="istfin_error")]
-        )
-        with patch(
-            "trading_r1.saas.wiki.adapters.utc_now",
-            return_value=datetime(2026, 11, 27, 12, 0, tzinfo=UTC),
-        ):
-            batch = await adapters.fetch_istfin_kap_batch("THYAO", fetch=fetch)
-        self.assertEqual(fetch.await_args.args[0].cursor, 42)
-        self.assertEqual(len(batch.events), 1)
-        self.assertEqual(batch.coverage.error_code, "istfin_error")
-        self.assertEqual(
-            batch.coverage.cursor_state,
-            {"next_cursor": 42, "start": "2026-10-29", "end": "2026-11-27"},
-        )
-        self.assertIsNone(batch.coverage.covered_through)
-
     async def test_bist_prices_behind_latest_session_marks_partial_and_preserves_bars(self) -> None:
         friday = datetime(2026, 11, 27, 16, 0, tzinfo=UTC)
         thursday_bar = {"date": "2026-11-26", "close": 312.5}
@@ -677,55 +645,3 @@ class WikiAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             batch.coverage.covered_through.astimezone(bist.istanbul()).date(), date(2026, 11, 26)
         )
-
-    async def test_kap_partial_cursor_resumes_with_original_window_and_clears(self) -> None:
-        def page_for(item_id: int, next_cursor: int | None) -> istfin.NewsOutput:
-            item = istfin.Disclosure(
-                id=item_id,
-                type="ODA",
-                title=f"Notice {item_id}",
-                symbols=["THYAO"],
-                published_at="2026-11-26T10:00:00+03:00",
-                is_update=False,
-                is_correction=False,
-            )
-            return istfin.NewsOutput(
-                items=[item], next_cursor=next_cursor, coverage=istfin.Coverage(narrowed=False)
-            )
-
-        requests: list[istfin.NewsRequest] = []
-
-        async def fake_fetch(req: istfin.NewsRequest) -> istfin.NewsOutput:
-            requests.append(req)
-            mapping = {
-                None: page_for(101, 200),
-                200: page_for(102, 300),
-                300: page_for(103, 400),
-                400: page_for(104, None),
-            }
-            return mapping[req.cursor]
-
-        day_one = datetime(2026, 11, 27, 12, 0, tzinfo=UTC)
-        day_two = day_one + timedelta(days=1)
-        with patch("trading_r1.saas.wiki.adapters.utc_now", return_value=day_one):
-            partial = await adapters.fetch_istfin_kap_batch("THYAO", fetch=fake_fetch)
-        self.assertEqual(partial.coverage.error_code, "wiki_partial")
-        self.assertIsNone(partial.coverage.covered_through)
-        self.assertEqual(
-            partial.coverage.cursor_state,
-            {"next_cursor": 400, "start": "2026-10-29", "end": "2026-11-27"},
-        )
-
-        with patch("trading_r1.saas.wiki.adapters.utc_now", return_value=day_two):
-            resumed = await adapters.fetch_istfin_kap_batch(
-                "THYAO", fetch=fake_fetch, cursor_state=partial.coverage.cursor_state
-            )
-        self.assertIsNone(resumed.coverage.error_code)
-        self.assertEqual(resumed.coverage.cursor_state, {})
-        self.assertEqual(
-            resumed.coverage.covered_through,
-            datetime(2026, 11, 27, 20, 59, 59, tzinfo=UTC),
-        )
-        self.assertEqual(requests[-1].cursor, 400)
-        self.assertEqual(requests[-1].start, date(2026, 10, 29))
-        self.assertEqual(requests[-1].end, date(2026, 11, 27))

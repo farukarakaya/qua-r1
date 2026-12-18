@@ -55,7 +55,6 @@ class EngineRunRequest:
     decision_checkpoint: dict[str, Any] | None
     model_profile: str
     reader_profile: str | None
-    enable_istfin: bool
     allowed_tools: tuple[str, ...] | None
     per_run_timeout_s: int
     per_run_tool_limit: int
@@ -304,7 +303,6 @@ class HostedResearchEngine:
                     policy=RunPolicy.HOSTED if interactive else RunPolicy.UNATTENDED,
                     sources=seed_sources,
                     turn_guidance=turn_guidance,
-                    use_istfin=req.enable_istfin,
                     use_wiki=use_wiki,
                     allowed_tools=req.allowed_tools,
                     skill_registry=builtin_skill_registry(),

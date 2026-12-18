@@ -1,13 +1,49 @@
-# Validate BIST data from snapshots
+# BIST disclosures and valuation
 
-Production routing stays unchanged during comparison. The validation tools read only
+Local and hosted research use public KAP data and Qua calculations on demand.
+No IstFin API key is required. The old `saas.enable_istfin` setting is ignored.
+If you restrict `allowed_tools`, replace each retired name with its equivalent.
+The same names with underscores work in wire allowlists.
+
+| Retired | Current |
+| --- | --- |
+| data.market.istfin_news | data.market.kap_news |
+| data.market.istfin_disclosure | data.market.kap_disclosure |
+| data.market.istfin_ratios | data.market.bist_ratios |
+
+KAP member searches use inclusive Istanbul dates. With qualified symbols the
+default is 30 days and the maximum is 92. Market searches cover at most two
+days. Filters use native disclosure types and Turkish title or summary text.
+Repeat the same query and dates with the returned cursor for the next page.
+Coverage is bounded. Read the detail to verify updates and corrections.
+An unknown flag stays null.
+
+The ratio tool requests historical TRY market values (PD) from İş Yatırım and
+reads up to five financial reports from the available KAP company page. It
+uses a cutoff of 18:15 Istanbul time. The default window is 120 calendar days
+with up to 60 observations. A request can span at most 366 days. Only supported
+calendar-year TRY corporate reports can be parsed. Each reporting vintage has
+its own monetary basis. Interim reports can supply P/B but cannot establish
+trailing earnings or enterprise multiples across different bases. Missing
+or incompatible values stay null. Missing history and unsupported reports can
+produce an explicit error. Do not interpret a missing multiple as zero.
+
+Hosted tools write through to the stock wiki. Filtered tool results do not
+mark a company's whole history fresh. Dossiers refresh recent disclosures and
+ratios on demand. Scheduled bulk refreshes skip both, including jobs queued
+before the switch. Scheduled deep dives do not enable these public tools.
+There is no automatic fallback to IstFin.
+
+## Offline validation
+
+The following commands are separate from live research. The validation tools read only
 the PostgreSQL schema `wiki_validation`. The importer uses the wiki tables, event
 keys and revision logic in that separate schema. It never writes to the hosted wiki.
 Use a disposable local PostgreSQL database and set `QUA_VALIDATION_DATABASE_URL`
 in the process environment. The validation user needs permission to create a schema.
 Keep credentials and provider responses outside the repository.
 
-## KAP
+### KAP
 
 The [borsapy branch](https://github.com/farukarakaya/borsapy/tree/feat/kap-disclosure-snapshots)
 adds `kap_disclosures`, `kap_disclosure` and `kap_attachments`. Company filters
@@ -52,7 +88,7 @@ explicit answers that are absent from company lists. Continue
 with the same query and its returned cursor. All results represent partial
 coverage. A missing disclosure body produces an explicit error.
 
-## Valuation inputs
+### Valuation inputs
 
 Extract a standalone filing object from a supported saved KAP statement.
 
@@ -135,4 +171,4 @@ uv run --locked python -m scripts.bist_snapshots query data.market.bist_ratios \
 Add `--reference ratios.json` to the query with a saved IstFin RatiosOutput
 for the same symbol, days and metrics. Review missing dates, null mismatches,
 reporting periods and differences above 1% of the reference magnitude.
-No comparison authorizes automatic cutover. See [the KAP audit](kap-feasibility.md).
+See [the KAP audit](kap-feasibility.md).

@@ -14,6 +14,7 @@ from borsapy.kap import parse_company, parse_disclosure
 
 from trading_r1.tools.data.bist import istanbul
 from trading_r1.tools.data.market.istfin import DisclosureDetail, NewsOutput
+from trading_r1.tools.data.market.kap import read_members
 from trading_r1.tools.data.market.snapshots import kap_flags
 
 
@@ -23,43 +24,6 @@ def read_list(html: str) -> dict[int, dict]:
     except DataNotAvailableError:
         raise ValueError("No valid KAP company rows found. Coverage is unknown.") from None
     return index_rows(rows)
-
-
-def read_members(data: str) -> list[dict]:
-    """Decode the Turkish member search response, including related tickers."""
-    records = json.loads(data)
-    if not isinstance(records, list):
-        raise ValueError("Expected a KAP member results array.")
-    rows = []
-    seen = set()
-    for record in records:
-        key = record["disclosureIndex"]
-        if type(key) is not int or key <= 0 or key in seen:
-            raise ValueError("Invalid or duplicate KAP member ID.")
-        seen.add(key)
-        stamp = datetime.strptime(record["publishDate"], "%d.%m.%Y %H:%M:%S")
-        symbols = {
-            code.strip()
-            for field in ("stockCodes", "relatedStocks")
-            for code in (record[field] or "").split(",")
-            if code.strip()
-        }
-        if not record["disclosureType"] or not record["disclosureClass"]:
-            raise ValueError(f"Missing KAP classification for {key}.")
-        rows.append(
-            {
-                "id": key,
-                "title": record["subject"],
-                "published_at": stamp.replace(tzinfo=istanbul()).isoformat(),
-                "type": record["disclosureType"],
-                "disclosure_class": record["disclosureClass"],
-                "symbols": sorted(symbols),
-                "change": record["modifyStatus"],
-                "summary": record["summary"],
-                "attachment_count": record["attachmentCount"],
-            }
-        )
-    return rows
 
 
 def index_rows(rows: list[dict]) -> dict[int, dict]:

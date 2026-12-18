@@ -22,7 +22,7 @@ Update an existing cached structural company dossier when a new quarterly financ
    - Identify exactly which sections could be affected (for example: a new quarterly `FR` updates recent operating margins, cash conversion, net debt, and dividend coverage; a dividend or M&A `ODA` updates capital allocation and payout; a regulatory change updates the structural bear case).
 
 2. **Inspect ONLY the new filings and footnotes verbatim.**
-   - Pull updated structured statements (`data_market_bist` `cadence="quarterly"` or `data_market_bist_dossier` if available) and open only the new material KAP disclosures (`data_market_istfin_disclosure` when available, else `data_market_bist` `dataset="disclosure"` or `search`).
+   - Pull updated structured statements (`data_market_bist` `cadence="quarterly"` or `data_market_bist_dossier` if available) and open only the new material KAP disclosures (`data_market_kap_disclosure` when available, else `data_market_bist` `dataset="disclosure"` or `search`).
    - When a new PDF attachment is present, use `visit(..., query="...")` in Turkish to jump straight to the new segment, cash-flow, debt, or footnote pages and read them verbatim with `visit(..., pages="...")`.
    - Do not re-fetch older annual reports or external regulator PDFs unless a new filing restates prior periods or materially shifts the structural bear case.
 

@@ -12,10 +12,10 @@ from pathlib import Path
 
 from borsapy.kap import parse_company, parse_disclosure
 
-from scripts.audit_kap import read_members
 from trading_r1.saas.db import create_hosted_async_engine
 from trading_r1.saas.wiki.snapshots import SnapshotWiki, ValuationSnapshot
 from trading_r1.tools.data.market.istfin import RatiosOutput
+from trading_r1.tools.data.market.kap import read_members
 from trading_r1.tools.data.market.kap_financials import (
     comparative_filing_from_kap,
     filing_from_kap,

@@ -10,7 +10,6 @@ env:
   OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
   GEMINI_API_KEY: ${GEMINI_API_KEY:-}
   ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
-  ISTFIN_API_KEY: ${ISTFIN_API_KEY:-}
   EVDS_API_KEY: ${EVDS_API_KEY:-}
   GATEWAY_API_KEY: ${GATEWAY_API_KEY:-}
   OPENCODE_API_KEY: ${OPENCODE_API_KEY:-}
@@ -135,7 +134,6 @@ saas:
 
   model_profile: gpt
   reader_profile: null
-  enable_istfin: false
   # null enables all registered tools; pass a list to restrict the tool catalog.
   allowed_tools: null
 

@@ -155,15 +155,15 @@ class SaasSeamsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(cache_calls, [])
 
-    async def test_assembly_allowed_tools_and_unattended_istfin(self) -> None:
+    async def test_assembly_allowed_tools_and_unattended_kap(self) -> None:
         reader = ModelProfile(name="gpt-reader", model="gpt-4o-mini", role="reader")
         reg = build_tool_registry(
             FetchCache(),
             reader,
-            use_istfin=True,
-            allowed_tools={"web.search", "core.calc", "data.market.istfin_news"},
+            use_kap=True,
+            allowed_tools={"web.search", "core.calc", "data.market.kap_news"},
         )
-        self.assertEqual(reg.names(), ["calc", "data_market_istfin_news", "search"])
+        self.assertEqual(reg.names(), ["calc", "data_market_kap_news", "search"])
 
         seen_prompts: list[str] = []
         seen_tools: list[list[str]] = []
@@ -184,8 +184,8 @@ class SaasSeamsTests(unittest.IsolatedAsyncioTestCase):
                 reader_profile=reader,
                 client=object(),
                 policy=RunPolicy.UNATTENDED,
-                use_istfin=True,
-                allowed_tools={"web.search", "core.calc", "data.market.istfin_news"},
+                use_kap=True,
+                allowed_tools={"web.search", "core.calc", "data.market.kap_news"},
                 skill_registry=builtin_skill_registry(),
                 engine=StubEngine(default=[]),
                 fetcher=lambda u: FetchedPage(url=u, text="", ok=False, error="skip"),
@@ -196,14 +196,14 @@ class SaasSeamsTests(unittest.IsolatedAsyncioTestCase):
                 reader_profile=reader,
                 client=object(),
                 policy=RunPolicy.UNATTENDED,
-                use_istfin=False,
-                allowed_tools={"web.search", "core.calc", "data.market.istfin_news"},
+                use_kap=False,
+                allowed_tools={"web.search", "core.calc", "data.market.kap_news"},
                 skill_registry=builtin_skill_registry(),
                 engine=StubEngine(default=[]),
                 fetcher=lambda u: FetchedPage(url=u, text="", ok=False, error="skip"),
             )
-        self.assertIn("data.market.istfin_news", seen_prompts[0])
-        self.assertNotIn("data.market.istfin_news", seen_prompts[1])
+        self.assertIn("data.market.kap_news", seen_prompts[0])
+        self.assertNotIn("data.market.kap_news", seen_prompts[1])
         self.assertNotIn("ask_user", seen_tools[0])
         self.assertNotIn("remember", seen_tools[0])
 

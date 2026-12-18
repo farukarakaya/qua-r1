@@ -30,7 +30,7 @@ dependencies = [
     "numpy>=2.5.4",
     "scipy>=1.18.1",
     "anthropic>=2.4.0",
-    "borsapy @ git+https://github.com/farukarakaya/borsapy.git@dbd5603142141108b908c77b7747d3d37332d60b",
+    "borsapy @ git+https://github.com/farukarakaya/borsapy.git@a1c512753d7c554727a1ff6eaf891aa9e7282530",
     "dbos>=3.7.0",
     "sqlalchemy[asyncio]>=2.1.9",
     "psycopg[binary]>=3.3.9",

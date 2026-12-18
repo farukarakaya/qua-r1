@@ -63,6 +63,11 @@ class CapitalChange(Evidence):
         return issued - self.treasury_shares
 
 
+class MarketValue(Evidence):
+    at: AwareDatetime
+    market_cap_try: float = Field(gt=0)
+
+
 class Close(Evidence):
     at: AwareDatetime
     unadjusted_try: float = Field(gt=0)
@@ -104,7 +109,7 @@ def _ttm(
 
 
 def multiples(
-    price: Close, filings: list[Filing], capital: list[ShareCount | CapitalChange]
+    price: Close | MarketValue, filings: list[Filing], capital: list[ShareCount | CapitalChange]
 ) -> dict:
     at = price.at.astimezone(_ISTANBUL)
     day = at.date()
@@ -119,12 +124,17 @@ def multiples(
     )
     current = visible[max(visible)] if visible else None
     inputs = [price]
-    if shares:
+    if isinstance(price, Close) and shares:
         inputs.append(shares)
     if current:
         inputs.append(current)
     values = dict.fromkeys(("pe", "pb", "evSales", "evEbitda", "peg"))
-    if shares and shares.shares and current:
+    cap = (
+        price.market_cap_try
+        if isinstance(price, MarketValue)
+        else (price.unadjusted_try * shares.shares if shares and shares.shares else None)
+    )
+    if cap and current:
         trailing, components = _ttm(visible, current, current.period)
         if current.period.month != 12 and components:
             inputs.extend([components[1], components[0]])
@@ -135,7 +145,6 @@ def multiples(
         def ratio(top: float, bottom: float | None) -> float | None:
             return top / bottom if top > 0 and bottom and bottom > 0 else None
 
-        cap = price.unadjusted_try * shares.shares
         values["pe"] = ratio(cap, ttm("earnings"))
         values["pb"] = ratio(cap, current.equity)
         if current.sector == "industrial" and current.net_debt is not None:

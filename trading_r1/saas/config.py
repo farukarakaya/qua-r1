@@ -34,7 +34,6 @@ _CREDENTIAL_KEYS = (
     "OPENROUTER_API_KEY",
     "ANTHROPIC_API_KEY",
     "GEMINI_API_KEY",
-    "ISTFIN_API_KEY",
     "EVDS_API_KEY",
     "GATEWAY_API_KEY",
     "OPENCODE_API_KEY",
@@ -43,6 +42,7 @@ _CREDENTIAL_KEYS = (
 )
 
 _RETIRED_YAML_KEYS = (
+    "enable_istfin",
     "engine_mode",
     "per_run_token_limit",
     "wiki_news_fetch_bodies",
@@ -112,7 +112,6 @@ class HostedConfig(BaseModel):
 
     model_profile: str = "gpt"
     reader_profile: str | None = None
-    enable_istfin: bool = False
     # None enables all registered tools; set an explicit tuple to restrict the run catalog.
     allowed_tools: tuple[str, ...] | None = None
 

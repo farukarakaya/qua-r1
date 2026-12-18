@@ -1,9 +1,10 @@
 # KAP feasibility audit, 2026-12-18
 
-**Decision.** Use native KAP member search types for market snapshot validation.
-Keep hosted routing unchanged. The sampled lists cover every IstFin ID, but
-update flags need detail reads and older history lacks an independent reference.
-Valuation remains a separate validation track.
+**Decision.** Use [bounded public queries](bist-snapshots.md) on demand for
+hosted and local research. Keep scheduled bulk collection off. IstFin is
+available for manual comparisons only. Live checks for GARAN 1712776 returned
+CA and confirmed an update. The 2026-12-10 NTGAZ close returned P/B of 0.8848
+using the dated İş Yatırım market value and filing 1691844. P/E stayed null.
 
 ## Market and historical checks, 2026-12-18
 
@@ -255,7 +256,7 @@ last index, blocked disclosures, details and attachments for hosted ingestion.
 Confirm historical coverage, permitted storage and redistribution, quota and
 hosted access before scheduling collection. No load testing was performed.
 
-Before switching, verify archive coverage independently, validate update flags
+Before scheduling bulk collection, verify archive coverage independently, validate update flags
 and detail bodies at scale, and resolve the EPS extraction gaps. Use native types
 for market ingestion. Company HTML alone still requires inference. Historical
 ratios require comparable statement bases because IstFin revises history.

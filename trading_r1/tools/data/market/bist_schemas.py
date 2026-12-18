@@ -10,8 +10,27 @@ from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
+from trading_r1.contract.spec import ToolError
 from trading_r1.contract.units import Code, Multiple, Text
+from trading_r1.tools.data import bist
 from trading_r1.tools.data.common import Symbol, SymbolList
+
+
+def ticker(symbol: str) -> str:
+    code = bist.bist_ticker(symbol)
+    if not code:
+        raise ToolError("Use a BIST ticker like XIST:THYAO or THYAO.IS.")
+    return code
+
+
+def window(
+    start: dt.date | None, end: dt.date | None, default: int, maximum: int
+) -> tuple[dt.date, dt.date]:
+    last = end or dt.datetime.now(bist.istanbul()).date()
+    first = start or last - dt.timedelta(days=default - 1)
+    if not 0 <= (last - first).days < maximum:
+        raise ToolError(f"Use a date range of 1 to {maximum} calendar days.")
+    return first, last
 
 
 class BistRequest(BaseModel):
