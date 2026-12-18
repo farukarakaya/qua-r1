@@ -226,6 +226,7 @@ class GeminiProvider(Provider):
             getattr(meta, "prompt_token_count", None),
             (getattr(meta, "candidates_token_count", None) or 0)
             + (getattr(meta, "thoughts_token_count", None) or 0),
+            cached_prompt=getattr(meta, "cached_content_token_count", None),
         )
         fr = getattr(finish, "value", finish)
         if calls:

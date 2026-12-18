@@ -180,7 +180,12 @@ def _record(profile: ModelProfile, msg: Any) -> None:
         + (getattr(usage, "cache_read_input_tokens", None) or 0)
         + (getattr(usage, "cache_creation_input_tokens", None) or 0)
     )
-    record(profile.name, prompt, getattr(usage, "output_tokens", None))
+    record(
+        profile.name,
+        prompt,
+        getattr(usage, "output_tokens", None),
+        cached_prompt=getattr(usage, "cache_read_input_tokens", None),
+    )
 
 
 class AnthropicProvider(Provider):

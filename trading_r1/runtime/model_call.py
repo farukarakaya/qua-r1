@@ -148,6 +148,7 @@ class ModelCaller:
         """Execute one backbone turn with retry, compaction, escalation, and blank-turn recovery."""
         loop = asyncio.get_running_loop()
         cfg = self.cfg
+        self.last_failure = ""
         research = purpose is Purpose.RESEARCH
         keep = (
             cfg.recovery.compaction_keep_recent_tool_results if keep_recent is None else keep_recent
@@ -184,16 +185,21 @@ class ModelCaller:
             try:
                 response = await self._attempt(work, tools, max_tokens, cap)
             except Exception as err:  # noqa: BLE001
+                if purpose is Purpose.OPTIONAL:
+                    self.last_failure = f"error_{type(err).__name__}"
+                    status = getattr(err, "status_code", None)
+                    if isinstance(status, int):
+                        self.last_failure += f"_http_{status}"
+                    code = str(getattr(err, "code", ""))
+                    if re.fullmatch(r"[0-9]{1,6}", code):
+                        self.last_failure += f"_code_{code}"
+                    return None
                 if isinstance(err, usage.TokenBudgetExceeded):
-                    if purpose is Purpose.OPTIONAL:
-                        return None
                     raise
                 if isinstance(err, TimeoutError):
                     if bounded:
                         raise WrapUpDue from None
                     _LOG.warning("model call to %s timed out; retrying", self.profile.name)
-                if purpose is Purpose.OPTIONAL:
-                    return None
                 step = budget.after_error(err)
                 if step.action == "stop":
                     self.last_failure = failure_text(err)
@@ -226,7 +232,14 @@ class ModelCaller:
                 not response.tool_calls and has_tool_markup
             )
             if invalid_tool_reply or not response.is_actionable:
-                if purpose is not Purpose.OPTIONAL and budget.after_blank():
+                if purpose is Purpose.OPTIONAL:
+                    self.last_failure = (
+                        "unexpected_tool_call" if invalid_tool_reply else "empty_reply"
+                    )
+                    if response.finish_reason != "stop":
+                        self.last_failure = f"finish_{response.finish_reason}"
+                    return None
+                if budget.after_blank():
                     if invalid_tool_reply and not tools:
                         reminder = harness_note(
                             "Write the report in Markdown using existing evidence and citations. "

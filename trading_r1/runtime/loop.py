@@ -124,7 +124,7 @@ class Run:
             if turn.tool_calls:
                 await self.tool_step(turn)
                 continue
-            await self.finish(turn)
+            state.termination = Termination.of_finish(turn.finish_reason)
             return
 
     def _on_trim(self, trimmed: Trimmed) -> None:
@@ -288,26 +288,32 @@ class Run:
             self.send(events.DataRecord(call_id=tc.id, **record))
         return result
 
-    async def finish(self, turn: AssistantTurn) -> None:
+    async def verify_answer(self) -> None:
+        """Review either kind of completed report within the remaining run deadline."""
         state = self.state
-        text = turn.content.strip()
-        state.termination = Termination.of_finish(turn.finish_reason)
-        if (
-            state.termination is Termination.COMPLETED
-            and text
-            and self.cfg.verify.enabled
-            and any(t.get("evidence") for t in state.tool_log)
-        ):
-            checked = await self.verify(text)
-            if checked is not None:
-                state.verified = checked != text
+        if not state.termination.completed:
+            state.verification = f"skipped_{state.termination.value}"
+            return
+        draft = state.messages[-1].get("content", "").strip()
+        if not draft:
+            state.verification = "empty_draft"
+            return
+        if not any(t.get("evidence") for t in state.tool_log):
+            state.verification = "no_evidence"
+            return
+        state.original_draft = draft
+        checked = await self.verify(draft)
+        if checked is None:
+            if state.verification == "disabled":
+                state.verification = "empty_reply"
+        elif checked == "INSUFFICIENT_EVIDENCE":
+            state.verification = "insufficient_evidence"
+        else:
+            state.verification = "unchanged" if checked == draft else "revised"
 
     async def verify(self, draft: str) -> str | None:
         """Check report numbers against recorded evidence and recompute derived values."""
         state = self.state
-        loop = asyncio.get_running_loop()
-        if loop.time() >= state.wrap_up_at:
-            return None
         self.send(events.Phase(label="verify"))
         before = list(state.messages)
         report: str | None = None
@@ -315,24 +321,39 @@ class Run:
         try:
             state.messages.append({"role": "user", "content": VERIFY_PROMPT})
             for step in range(self.cfg.verify.max_rounds + 1):
-                last = step == self.cfg.verify.max_rounds
+                last = step == self.cfg.verify.max_rounds or self._tool_limit_reached()
                 if last:
-                    state.messages.append({"role": "user", "content": "Write the report now."})
+                    state.messages.append({"role": "user", "content": "Finish verification now."})
                 try:
                     turn = await self.agent.caller.turn(
                         self.model_messages(),
                         None if last else self.session_state.visible_schemas(self.registry),
                         purpose=Purpose.OPTIONAL,
                     )
-                except Exception:  # noqa: BLE001
-                    turn = None
-                if turn is None or loop.time() >= state.wrap_up_at:
+                except Exception as exc:
+                    state.verification = f"error_{type(exc).__name__}"
+                    break
+                if turn is None:
+                    state.verification = self.agent.caller.last_failure or "no_reply"
+                    break
+                if turn.finish_reason not in ("stop", "tool_calls"):
+                    state.verification = f"finish_{turn.finish_reason}"
                     break
                 state.messages.append(turn.to_message())
                 if turn.tool_calls:
+                    if last:
+                        state.verification = "unexpected_tool_call"
+                        break
                     await self.tool_step(turn)
                     continue
+                if turn.finish_reason != "stop":
+                    state.verification = "missing_tool_call"
+                    break
                 report = turn.content.strip() or None
+                if report == "VERIFIED_UNCHANGED":
+                    return draft
+                if report == "INSUFFICIENT_EVIDENCE":
+                    return report
                 if report:
                     report_turn = turn
                 break

@@ -110,5 +110,10 @@ class RunState:
     turn_from: int = 0
     termination: Termination = Termination.ERROR
     error: str = ""
-    verified: bool = False
     checkpoint: DecisionCheckpoint | None = None
+    verification: str = "disabled"
+    original_draft: str | None = None
+
+    @property
+    def verified(self) -> bool:
+        return self.verification in ("unchanged", "revised")

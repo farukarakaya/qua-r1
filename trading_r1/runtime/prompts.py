@@ -229,7 +229,9 @@ recompute it with `calc` from the recorded values and compare. Where a figure di
 correct it; where a figure rests on no result, say what it rests on. If numbered sources are \
 available, call `compose_citations` if it has not been called and tools are available. \
 Check that each material claim backed by a numbered source has the matching `[N]` marker, \
-including dossier figures. Then write the complete report again with those corrections."""
+including dossier figures. If evidence is insufficient to check material claims, return only \
+INSUFFICIENT_EVIDENCE. If no corrections are needed, return only VERIFIED_UNCHANGED. Otherwise \
+write the complete corrected report preserving the original format and section headings."""
 
 
 CHAINING_PROMPT_BLOCK = """\

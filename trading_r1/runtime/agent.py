@@ -118,7 +118,15 @@ class Agent:
         session_state.load(loaded_earlier(history, self.skill_registry), self.registry)
         limits = self.config.limits
         loop = asyncio.get_running_loop()
-        wrap_up_at = loop.time() + wrap_up_offset(limits)
+        # Keep the full report-writing window and reserve half as much time for review.
+        reserve = (
+            min(limits.wrap_up_reserve_s / 2, limits.run_timeout_s / 4)
+            if self.config.verify.enabled
+            else 0
+        )
+        start = loop.time()
+        deadline = start + limits.run_timeout_s
+        wrap_up_at = start + wrap_up_offset(limits) - reserve
         wait_for_answers = self._wait_for_answers
 
         async def ask_questions(questions: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -161,12 +169,18 @@ class Agent:
         started = time.monotonic()
 
         with metered() as usage:
+            run = Run(self, state, registry, session_state, emit)
             try:
-                async with asyncio.timeout(limits.run_timeout_s):
-                    await Run(self, state, registry, session_state, emit).drive()
+                async with asyncio.timeout_at(deadline - reserve):
+                    await run.drive()
             except TimeoutError:
-                if state.termination is not Termination.COMPLETED:
-                    state.termination = Termination.TIMEOUT
+                state.termination = Termination.TIMEOUT
+            if self.config.verify.enabled:
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        await run.verify_answer()
+                except TimeoutError:
+                    state.verification = "timeout"
 
         if (
             state.termination in (Termination.TIMEOUT, Termination.MAX_ROUNDS)
@@ -210,6 +224,8 @@ class Agent:
             "tool_log": state.tool_log,
             "citation_stats": citation_stats,
             "verified": state.verified,
+            "verification": state.verification,
+            "original_draft": state.original_draft,
             "checkpoint": state.checkpoint,
             "elapsed_s": elapsed_s,
             "model": self.profile.model,

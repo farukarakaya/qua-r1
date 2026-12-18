@@ -22,7 +22,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
-Usage = dict[str, dict[str, int]]  # profile -> {"calls", "prompt", "completion"}
+Usage = dict[str, dict[str, int]]  # Per profile. cached_prompt is a subset of prompt.
 
 # the meters open in this context, outermost first: a call is counted in every one
 _meter: ContextVar[tuple[Usage, ...]] = ContextVar("tr1_usage", default=())
@@ -151,7 +151,9 @@ def metered() -> Iterator[Usage]:
         _meter.reset(token)
 
 
-def record(profile: str, prompt: int | None, completion: int | None) -> None:
+def record(
+    profile: str, prompt: int | None, completion: int | None, *, cached_prompt: int | None = None
+) -> None:
     """Add one call's counts to the active meter."""
     if (request_usage := _request_usage.get()) is not None:
         request_usage.append(
@@ -162,6 +164,8 @@ def record(profile: str, prompt: int | None, completion: int | None) -> None:
         row["calls"] += 1
         row["prompt"] += prompt or 0
         row["completion"] += completion or 0
+        if cached_prompt is not None:
+            row["cached_prompt"] = row.get("cached_prompt", 0) + cached_prompt
 
 
 def record_openai(profile: str, response: Any) -> None:
@@ -173,4 +177,7 @@ def record_openai(profile: str, response: Any) -> None:
         prompt = getattr(usage, "input_tokens", None)
     if completion is None:
         completion = getattr(usage, "output_tokens", None)
-    record(profile, prompt, completion)
+    details = getattr(usage, "prompt_tokens_details", None) or getattr(
+        usage, "input_tokens_details", None
+    )
+    record(profile, prompt, completion, cached_prompt=getattr(details, "cached_tokens", None))
